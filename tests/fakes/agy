@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""A stand-in for `agy acp` (ACP JSON-RPC over stdio)."""
+import json, sys, urllib.request
+
+assert sys.argv[1:] == ["acp"], sys.argv
+mcp_url = None
+session = None
+
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def read():
+    line = sys.stdin.readline()
+    if not line:
+        sys.exit(0)
+    return json.loads(line)
+
+
+def update(u):
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session, "update": u}})
+
+
+def mcp(method, params, mid=[0]):
+    mid[0] += 1
+    req = urllib.request.Request(mcp_url, data=json.dumps({"jsonrpc": "2.0", "id": mid[0], "method": method,
+                                                            "params": params}).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.loads(r.read())["result"]
+
+
+MODELS = {"availableModels": [{"modelId": "gemini-fake", "name": "Gemini Fake"}], "currentModelId": "gemini-fake"}
+
+while True:
+    m = read()
+    method, mid, p = m.get("method"), m.get("id"), m.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+    elif method in ("session/new", "session/load"):
+        if method == "session/load" and p["sessionId"] != "agy-fake-1":
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32002, "message": "session not found"}})
+            continue
+        mcp_url = p["mcpServers"][0]["url"]
+        assert "notebook" in json.dumps(p["_meta"]) or p["_meta"]["antigravity"]["systemPrompt"]["append"]
+        session = "agy-fake-1"
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": session, "models": MODELS}})
+    elif method == "session/set_model":
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+    elif method == "session/prompt":
+        update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Looking.\n"}})
+        # it tries to edit a file itself: the client must refuse
+        send({"jsonrpc": "2.0", "id": 9001, "method": "session/request_permission", "params": {
+            "sessionId": session,
+            "toolCall": {"toolCallId": "t1", "kind": "execute", "title": "rm -rf out", "rawInput": {}},
+            "options": [{"optionId": "yes", "kind": "allow_once", "name": "Allow"},
+                        {"optionId": "no", "kind": "reject_once", "name": "Reject"}]}})
+        while True:
+            r = read()
+            if r.get("id") == 9001 and "method" not in r:
+                break
+        perm = r["result"]["outcome"].get("optionId")
+        update({"sessionUpdate": "tool_call", "toolCallId": "t2", "kind": "edit", "title": "edit analysis.py"})
+        update({"sessionUpdate": "tool_call", "toolCallId": "t3", "kind": "other", "title": "notebook/run_cell",
+                "rawInput": {"ServerName": "notebook"}})
+        mcp("initialize", {"protocolVersion": "2025-06-18"})
+        res = mcp("tools/call", {"name": "run_cell", "arguments": {"code": "print(1 + 1)"}})
+        update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text",
+                "text": f"PERM={perm}\nRESULT={res['content'][0]['text']!r}\n"}})
+        update({"sessionUpdate": "usage_update", "used": 5000, "size": 1000000})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+    elif method == "session/cancel":
+        pass
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"no {method}"}})

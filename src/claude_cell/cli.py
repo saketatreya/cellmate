@@ -161,8 +161,8 @@ def ensure_kernel(root: Path, explicit_python: str | None) -> str:
     kdir.mkdir(parents=True, exist_ok=True)
     (kdir / "kernel.json").write_text(json.dumps(spec, indent=1))
     if general:
-        return f"Python {ver}, general env (no venv in {root.name}: numpy, pandas, matplotlib only)"
-    return f"Python {ver}, {label}" + ("" if has_ipykernel else " via overlay")
+        return f"no venv in {root.name}: shared env with numpy, pandas, matplotlib (Python {ver})"
+    return f"{root.name}/{label} (Python {ver})"
 
 
 # ----------------------------------------------------------------- server --

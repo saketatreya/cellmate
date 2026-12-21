@@ -217,6 +217,7 @@ export class NotebookAgent {
 
     this.unsubscribe = conn.onNotebook(this.nbid, m => this.onMessage(m));
     NotebookActions.executed.connect(this.onExecuted, this);
+    NotebookActions.executionScheduled.connect(this.onScheduled, this);
     panel.sessionContext.statusChanged.connect((_, status) => {
       if (status === 'restarting' || status === 'autorestarting') {
         this.restarted = true;
@@ -565,28 +566,72 @@ export class NotebookAgent {
     });
   }
 
+  /**
+   * Cells run in one go (Run All, a multi-cell selection) are scheduled or, for
+   * markdown, executed synchronously in one tick. Count them, so a request cell
+   * is sent only when it was run on its own (Shift+Enter on it), and never by
+   * Run All.
+   */
+  private batchFor(): { count: number; prompts: { cell: Cell; active: boolean }[] } {
+    if (!this.batch) {
+      const b = { count: 0, prompts: [] as { cell: Cell; active: boolean }[] };
+      this.batch = b;
+      window.setTimeout(() => {
+        this.batch = null;
+        this.flushBatch(b);
+      }, 0);
+    }
+    return this.batch;
+  }
+
+  private onScheduled(_: any, args: { notebook: any; cell: Cell }): void {
+    if (args.notebook === this.nb) {
+      this.batchFor().count++;
+    }
+  }
+
   private onExecuted(_: any, args: { notebook: any; cell: Cell; success: boolean }): void {
     if (args.notebook !== this.nb) {
       return;
     }
     const cell = args.cell;
     const m = meta(cell);
-    if (m.role === 'prompt' && cell.model.type === 'markdown') {
-      const src = cell.model.sharedModel.getSource().trim();
-      if (!src || src === m.sent) {
+    if (cell.model.type === 'markdown') {
+      const b = this.batchFor();
+      b.count++;
+      if (m.role === 'prompt') {
+        const src = cell.model.sharedModel.getSource().trim();
+        if (src && src !== m.sent) {
+          b.prompts.push({ cell, active: this.nb.activeCell === cell });
+        }
         return;
       }
-      if (this.turn) {
-        this.composer.setStatus('Still working on the last request. Stop it first.', 'warn');
-        return;
-      }
-      if ((m.cells || []).length || Object.keys(m.edits || {}).length) {
-        this.undo(cell, true);
-      }
-      void this.ask(src, [], { fromCell: cell });
-      return;
     }
     this.ranSince.add(cell.model.id);
+  }
+
+  private flushBatch(b: { count: number; prompts: { cell: Cell; active: boolean }[] }): void {
+    if (!b.prompts.length) {
+      return;
+    }
+    const only = b.prompts[0];
+    if (b.count > 1 || b.prompts.length > 1 || !only.active || only.cell.isDisposed) {
+      this.composer.setStatus(
+        'Requests are only sent one at a time: press Shift+Enter on the request cell itself.',
+        'warn'
+      );
+      return;
+    }
+    const cell = only.cell;
+    const m = meta(cell);
+    if (this.turn) {
+      this.composer.setStatus('Still working on the last request. Stop it first.', 'warn');
+      return;
+    }
+    if ((m.cells || []).length || Object.keys(m.edits || {}).length) {
+      this.undo(cell, true);
+    }
+    void this.ask(cell.model.sharedModel.getSource().trim(), [], { fromCell: cell });
   }
 
   /** Ctrl+K: ask about the active cell. */
@@ -810,6 +855,10 @@ export class NotebookAgent {
     }
     if (!mine && !(cid in t.edits)) {
       t.edits[cid] = before;
+      if (cell.model.type === 'code') {
+        const cm = (cell as CodeCell).model;
+        this.beforeEdit.set(`${t.id}:${cid}`, { outputs: cm.outputs.toJSON(), count: cm.executionCount });
+      }
     }
     cell.model.sharedModel.setSource(code);
     if (cell.model.type === 'markdown') {
@@ -988,8 +1037,22 @@ export class NotebookAgent {
     });
     for (const [id, before] of Object.entries(m.edits || {})) {
       const c = this.cellById(id);
-      if (c) {
-        c.model.sharedModel.setSource(before);
+      if (!c) {
+        continue;
+      }
+      c.model.sharedModel.setSource(before);
+      if (c.model.type === 'code') {
+        // Its outputs came from the agent's version; put back the researcher's,
+        // or clear them if this page no longer remembers what they were.
+        const cm = (c as CodeCell).model;
+        const snap = this.beforeEdit.get(`${m.turn}:${id}`);
+        cm.outputs.clear();
+        cm.executionCount = null;
+        if (snap) {
+          cm.outputs.fromJSON(snap.outputs);
+          cm.executionCount = snap.count;
+          this.beforeEdit.delete(`${m.turn}:${id}`);
+        }
       }
     }
     setMeta(prompt, { cells: [], edits: {}, status: quiet ? m.status : 'undone' });
@@ -1261,6 +1324,7 @@ export class NotebookAgent {
     this.conn.send({ type: 'detach', nb: this.nbid });
     this.unsubscribe();
     NotebookActions.executed.disconnect(this.onExecuted, this);
+    NotebookActions.executionScheduled.disconnect(this.onScheduled, this);
     if (this.timer !== null) {
       window.clearInterval(this.timer);
     }
@@ -1274,6 +1338,8 @@ export class NotebookAgent {
   private renameOffered = false;
   private watched = new WeakSet<CodeCell>();
   private pendingReady = new WeakSet<Cell>();
+  private batch: { count: number; prompts: { cell: Cell; active: boolean }[] } | null = null;
+  private beforeEdit = new Map<string, { outputs: any[]; count: number | null }>();
   private lastActivity = new Map<string, IActivity[]>();
   private unsubscribe: () => void;
 }

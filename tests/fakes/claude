@@ -37,16 +37,27 @@ for line in sys.stdin:
         out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"]}})
         continue
     prompt = m["message"]["content"][0]["text"]
+    request = prompt.split("</notebook_context>")[-1]
     out({"type": "system", "subtype": "init", "session_id": session, "model": "fake-model"})
     mcp("initialize", {"protocolVersion": "2025-06-18"})
-    names = [t["name"] for t in mcp("tools/list", {})["tools"]]
-    text("Checking the notebook.\n")
-    out({"type": "stream_event", "event": {"type": "content_block_start", "content_block": {"type": "tool_use", "name": "mcp__notebook__run_cell"}}})
-    r = mcp("tools/call", {"name": "run_cell", "arguments": {"code": "print(1 + 1)"}})
-    risky = mcp("tools/call", {"name": "run_cell", "arguments": {"code": "!rm -rf build/"}})
-    peek = mcp("tools/call", {"name": "peek", "arguments": {"code": "import shutil; shutil.rmtree('x')"}})
-    text(f"TOOLS={','.join(sorted(names))}\nRESULT={r['content'][0]['text']!r}\n"
-         f"RISKY={risky['content'][0]['text']!r}\nPEEK_REFUSED={peek['isError']}\n"
-         f"CONTEXT_OK={'<notebook_context>' in prompt}\n")
+    if "SLOW" in request:
+        r = mcp("tools/call", {"name": "run_cell", "arguments": {"code": "import time\nfor i in range(60):\n    time.sleep(0.5)"}})
+        text(f"SLOW_RESULT={r['content'][0]['text'][:200]!r}\n")
+    elif "Fix the error" in request:
+        import re
+        about = prompt.split("The researcher is asking about this cell:")[-1]
+        cid = re.search(r"\[cell ([0-9a-f]{8})", about).group(1)
+        r = mcp("tools/call", {"name": "edit_cell", "arguments": {"cell_id": cid, "code": "x = 1 / 1\nprint('fixed', x)"}})
+        text(f"FIX_RESULT={r['content'][0]['text'][:200]!r}\n")
+    else:
+        names = [t["name"] for t in mcp("tools/list", {})["tools"]]
+        text("Checking the notebook.\n")
+        out({"type": "stream_event", "event": {"type": "content_block_start", "content_block": {"type": "tool_use", "name": "mcp__notebook__run_cell"}}})
+        r = mcp("tools/call", {"name": "run_cell", "arguments": {"code": "print(1 + 1)"}})
+        risky = mcp("tools/call", {"name": "run_cell", "arguments": {"code": "!rm -rf build/"}})
+        peek = mcp("tools/call", {"name": "peek", "arguments": {"code": "import shutil; shutil.rmtree('x')"}})
+        text(f"TOOLS={','.join(sorted(names))}\nRESULT={r['content'][0]['text']!r}\n"
+             f"RISKY={risky['content'][0]['text']!r}\nPEEK_REFUSED={peek['isError']}\n"
+             f"CONTEXT_OK={'<notebook_context>' in prompt}\n")
     out({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "unifiedWindows": {"five_hour": {"utilization": 0.42}, "seven_day": {"utilization": 0.1}}}})
     out({"type": "result", "subtype": "success", "is_error": False, "result": "ok", "session_id": session})

@@ -33,14 +33,14 @@ def server(tmp_path, monkeypatch):
     time.sleep(0.5)
 
 
-async def run_turn(info, sessions=None, answer_risky="declined"):
+async def run_turn(info, sessions=None, answer_risky="declined", agent="claude", nb="n1"):
     ws = await websocket_connect(f"ws://127.0.0.1:{info['port']}/claude-cell/ws?token={info['token']}")
     hello = json.loads(await ws.read_message())
     assert hello["type"] == "hello" and {a["id"] for a in hello["agents"]} == {"claude", "agy"}
-    ws.write_message(json.dumps({"type": "attach", "nb": "n1", "path": "a.ipynb", "sessions": sessions or {}}))
-    ws.write_message(json.dumps({"type": "prompt", "nb": "n1", "turn": "t1", "agent": "claude",
+    ws.write_message(json.dumps({"type": "attach", "nb": nb, "path": "a.ipynb", "sessions": sessions or {}}))
+    ws.write_message(json.dumps({"type": "prompt", "nb": nb, "turn": "t1", "agent": agent,
                                  "text": "add one and one", "context": {"variables": "- x: int"}}))
-    seen = {"text": "", "tools": [], "events": []}
+    seen = {"text": "", "tools": [], "events": [], "activity": []}
     while True:
         m = json.loads(await asyncio.wait_for(ws.read_message(), 30))
         seen["events"].append(m["type"])
@@ -50,13 +50,15 @@ async def run_turn(info, sessions=None, answer_risky="declined"):
             seen["session"] = m["id"]
         elif m["type"] == "usage":
             seen["usage"] = m
+        elif m["type"] == "activity":
+            seen["activity"].append(m)
         elif m["type"] == "tool":
             seen["tools"].append(m)
             if m["risk"]:
-                ws.write_message(json.dumps({"type": "tool_result", "nb": "n1", "call": m["call"],
+                ws.write_message(json.dumps({"type": "tool_result", "nb": nb, "call": m["call"],
                                              "status": answer_risky, "note": "not now"}))
             else:
-                ws.write_message(json.dumps({"type": "tool_result", "nb": "n1", "call": m["call"], "status": "ok",
+                ws.write_message(json.dumps({"type": "tool_result", "nb": nb, "call": m["call"], "status": "ok",
                                              "cell_id": "c0ffee00aa", "outputs": [
                                                  {"output_type": "stream", "name": "stdout", "text": "2\n"}]}))
         elif m["type"] == "done":
@@ -93,3 +95,27 @@ def test_open_without_window_falls_back(server):
     info, _ = server
     from claude_cell import cli
     assert cli._request(info, "/claude-cell/open", "POST", {"path": "a.ipynb"}) == {"opened": False}
+
+
+def test_antigravity_turn(server):
+    info, _ = server
+    seen = asyncio.run(run_turn(info, agent="agy"))
+    assert seen["done"]["status"] == "ok", seen["done"]
+    assert seen["session"] == "agy-fake-1"
+    assert "PERM=no" in seen["text"]  # its own shell command was refused
+    assert "RESULT='[cell c0ffee00]\\n2'" in seen["text"]
+    warns = [a["title"] for a in seen["activity"] if a.get("warn")]
+    assert any("blocked rm -rf out" in w for w in warns), warns
+    assert any("changed a file directly: edit analysis.py" in w for w in warns), warns
+    assert seen["usage"]["context_used"] == 5000
+
+
+def test_antigravity_resumes_or_starts_fresh(server):
+    info, _ = server
+    # a reopened notebook (new page, so a new id) resumes its conversation...
+    seen = asyncio.run(run_turn(info, agent="agy", sessions={"agy": "agy-fake-1"}, nb="n2"))
+    assert seen["done"]["status"] == "ok" and "session" not in seen
+    # ...or, when Antigravity no longer has it, says so and starts a new one
+    seen = asyncio.run(run_turn(info, agent="agy", sessions={"agy": "expired"}, nb="n3"))
+    assert seen["done"]["status"] == "ok" and seen["session"] == "agy-fake-1"
+    assert "notice" in seen["events"]
