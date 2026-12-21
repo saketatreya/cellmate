@@ -177,6 +177,19 @@ TOOLS = [
 
 TOOL_NAMES = {t["name"] for t in TOOLS}
 
+CHAT_TOOLS = [t for t in TOOLS if t["name"] in ("peek", "read_notebook")]
+CHAT_TOOL_NAMES = {t["name"] for t in CHAT_TOOLS}
+
+CHAT_SYSTEM = """You are a research and coding partner in a side-by-side chat window \
+inside JupyterLab. Answer directly in markdown (use $...$ and $$...$$ for math, and \
+fenced ```python blocks for runnable snippets—the researcher has 1-click buttons to \
+insert or run any code block in their notebook).
+
+You do NOT modify notebook cells or project files from this chat. When an active \
+notebook's <notebook_context> is attached, you may call `read_notebook` or read-only \
+`peek(code)` to inspect live variables, shapes, dataframes, or outputs before answering, \
+and you may read/search project files or documentation."""
+
 INTERRUPTED = ("The researcher interrupted this code (KeyboardInterrupt). Stop here and "
                "wait for their instructions.")
 CANCELLED = "Not run: the researcher stopped this turn."

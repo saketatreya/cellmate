@@ -458,3 +458,110 @@ def test_workbench_multimodal_thoughts_tools_notes_and_verify(server):
         ws.close()
 
     asyncio.run(flow())
+
+
+def test_antigravity_account_quota_tier_and_general_research_chat(server):
+    info, _ = server
+
+    async def flow():
+        ws = await websocket_connect(f"ws://127.0.0.1:{info['port']}/cellmate/ws?token={info['token']}")
+        hello = json.loads(await ws.read_message())
+
+        # Trigger explicit quota refresh and verify Antigravity 5h/weekly buckets arrive
+        ws.write_message(json.dumps({"type": "usage_refresh"}))
+        quota = next((u for u in hello.get("usage", []) if u.get("agent") == "agy_quota"), None)
+        while quota is None:
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 10))
+            if m.get("type") == "usage" and m.get("agent") == "agy_quota":
+                quota = m
+        assert quota["five_hour"] == 0.56
+        assert quota["weekly"] == 0.38
+        assert len(quota["groups"]) == 2
+
+        # Attach an active notebook so Research Chat can peek & read_notebook read-only
+        ws.write_message(json.dumps({"type": "attach", "nb": "nbChat", "path": "study.ipynb", "sessions": {}}))
+        ws.write_message(json.dumps({"type": "chat_attach", "chat": "main"}))
+        hist0 = None
+        while hist0 is None:
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 10))
+            if m.get("type") == "chat_history":
+                hist0 = m
+        assert hist0["messages"] == []
+
+        # Warm Antigravity from Chat and verify tier ("Google AI Pro") enriches agy_quota
+        ws.write_message(json.dumps({"type": "chat_warm", "chat": "main", "agent": "agy"}))
+        tiered_quota = None
+        while tiered_quota is None:
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 15))
+            if m.get("type") == "usage" and m.get("agent") == "agy_quota" and m.get("tier"):
+                tiered_quota = m
+        assert tiered_quota["tier"] == "Google AI Pro"
+
+        # Send a Research Chat prompt with active notebook context attached
+        ws.write_message(json.dumps({
+            "type": "chat_prompt",
+            "chat": "main",
+            "turn": "ct1",
+            "agent": "claude",
+            "nb": "nbChat",
+            "text": "CHAT_CHECK inspect x_arr distribution",
+            "context": {"variables": "- x_arr: ndarray shape=(128, 16) dtype=float32"},
+        }))
+        chat_reply = ""
+        chat_thought = ""
+        chat_acts = []
+        ro_tools = []
+        while True:
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 30))
+            if m.get("type") == "chat_text":
+                chat_reply += m["text"]
+            elif m.get("type") == "chat_thought":
+                chat_thought += m["text"]
+            elif m.get("type") == "chat_activity":
+                chat_acts.append(m["title"])
+            elif m.get("type") == "tool":
+                ro_tools.append((m["name"], m.get("chat_ro")))
+                if m["name"] == "peek":
+                    ws.write_message(json.dumps({
+                        "type": "tool_result", "nb": "nbChat", "call": m["call"], "status": "ok",
+                        "outputs": [{"output_type": "stream", "name": "stdout", "text": "(128, 16)\n"}],
+                    }))
+                elif m["name"] == "read_notebook":
+                    ws.write_message(json.dumps({
+                        "type": "tool_result", "nb": "nbChat", "call": m["call"], "status": "ok",
+                        "cells": [{"id": "feedface", "cell_type": "code", "source": "x_arr = np.zeros((128, 16))", "outputs": []}],
+                    }))
+            elif m.get("type") == "chat_done":
+                assert m["status"] == "ok", m
+                break
+
+        assert "Inspecting kernel context" in chat_thought
+        assert "CHAT_TOOLS=peek,read_notebook" in chat_reply
+        assert "MUTATE_BLOCKED=True" in chat_reply
+        assert "(128, 16)" in chat_reply
+        assert "[cell feedface]" in chat_reply
+        assert "CTX=True" in chat_reply
+        assert ro_tools == [("peek", True), ("read_notebook", True)]
+        assert any("peeked at" in a for a in chat_acts)
+
+        # Re-attaching chat replays conversation history; chat_reset clears it
+        ws.write_message(json.dumps({"type": "chat_attach", "chat": "main"}))
+        replayed = None
+        while replayed is None:
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 10))
+            if m.get("type") == "chat_history":
+                replayed = m
+        assert len(replayed["messages"]) == 2
+        assert replayed["messages"][0]["role"] == "user"
+        assert replayed["messages"][1]["role"] == "assistant"
+
+        ws.write_message(json.dumps({"type": "chat_reset", "chat": "main"}))
+        cleared = None
+        while cleared is None:
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 10))
+            if m.get("type") == "chat_history":
+                cleared = m
+        assert cleared["messages"] == []
+        ws.close()
+
+    asyncio.run(flow())

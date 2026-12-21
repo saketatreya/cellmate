@@ -2,6 +2,39 @@
 """A stand-in for `agy acp` (ACP JSON-RPC over stdio)."""
 import json, sys, time, urllib.request
 
+if sys.argv[1:] == ["usage", "--json"]:
+    sys.stdout.write(json.dumps({
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "description": "Shared quota for Gemini models",
+                        "buckets": [
+                            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.62,
+                             "reset_time": "2026-12-28T06:00:00Z"},
+                            {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.44,
+                             "reset_time": "2026-12-21T20:00:00Z"},
+                        ],
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "description": "Shared quota for third-party models",
+                        "buckets": [
+                            {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.85,
+                             "reset_time": "2026-12-28T06:00:00Z"},
+                            {"id": "3p-5h", "window": "5h", "remaining_fraction": 0.90,
+                             "reset_time": "2026-12-21T20:00:00Z"},
+                        ],
+                    },
+                ],
+            },
+        },
+    }) + "\n")
+    sys.exit(0)
+
 assert sys.argv[1:] == ["acp"], sys.argv
 mcp_url = None
 mcp_name = "notebook"
@@ -79,8 +112,12 @@ while True:
         assert p["_meta"]["antigravity"]["systemPrompt"]["append"]
         time.sleep(0.4)  # like the real one, a session takes a moment to start
         session = "agy-fake-1"
-        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": session, "models": MODELS,
-                                                      "configOptions": config_options()}})
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "sessionId": session,
+            "models": MODELS,
+            "configOptions": config_options(),
+            "_meta": {"antigravity": {"tier": {"id": "g1-pro-tier", "name": "Google AI Pro"}}},
+        }})
     elif method in ("session/set_config_option", "session/prompt") and p.get("sessionId") != session:
         send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "Missing sessionId"}})
     elif method == "session/set_config_option":
@@ -126,6 +163,10 @@ while True:
                     "rawInput": {"ServerName": "notebook"}})
             tool_name = "run_cell"
         mcp("initialize", {"protocolVersion": "2025-06-18"})
+        if mcp_name != "kernel":
+            listed = [t["name"] for t in (mcp("tools/list", {}).get("tools") or [])]
+            if "run_cell" not in listed and "peek" in listed:
+                tool_name = "peek"
         res = mcp("tools/call", {"name": tool_name, "arguments": {"code": "print(1 + 1)"}})
         update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text",
                 "text": f"PERM={perm}\nRESULT={res['content'][0]['text']!r}\nCONFIG={config['model']}/{config['thought_level']}\nIMAGES={n_imgs}\n"}})

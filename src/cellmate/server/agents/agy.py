@@ -181,6 +181,9 @@ class Antigravity:
                 self.session_id = r["sessionId"]
                 emit({"type": "session", "id": self.session_id})
             self._read_config(r)
+            tier = ((r.get("_meta") or {}).get("antigravity") or {}).get("tier")
+            if isinstance(tier, dict) and tier.get("name"):
+                emit({"type": "tier", "agent": "agy", "tier": tier["name"]})
             for k in ("model", "thought_level"):
                 if k in self.config and k not in self.defaults:
                     self.defaults[k] = self.config[k]

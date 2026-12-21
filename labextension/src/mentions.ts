@@ -72,6 +72,12 @@ export const SLASH_COMMANDS: ISlashCommand[] = [
     summary: 'Export a clean Markdown research report (with figures) or runnable .py script'
   },
   {
+    name: 'chat',
+    args: '[question]',
+    summary: 'Open the General Research Chat panel (or send a question there without adding cells)',
+    immediate: true
+  },
+  {
     name: 'drawer',
     summary: 'Toggle the right-side Research Drawer (Ctrl/Cmd+Shift+L)',
     immediate: true

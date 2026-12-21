@@ -24,8 +24,8 @@ from . import export as nb_export
 from . import outputs as out
 from . import risk
 from .agents import agy, claude_code
-from .prompts import (AGY_EXTRA, CANCELLED, CLAUDE_EXTRA, CLOSED, INTERRUPTED, SYSTEM, TARGET_NOTE,
-                      TOOL_NAMES, VERIFY_NOTE)
+from .prompts import (AGY_EXTRA, CANCELLED, CHAT_SYSTEM, CHAT_TOOL_NAMES, CHAT_TOOLS, CLAUDE_EXTRA,
+                      CLOSED, INTERRUPTED, SYSTEM, TARGET_NOTE, TOOL_NAMES, VERIFY_NOTE)
 
 log = logging.getLogger("cellmate")
 DETACHED_GRACE = 600  # keep a notebook's agents this long after its window goes away
@@ -156,6 +156,8 @@ class NotebookSession:
             self.turn = None
             self._cancel_calls(CANCELLED)
         res["model_label"] = self.hub.model_label(name, res.get("model"))
+        if name == "agy":
+            asyncio.ensure_future(self.hub.refresh_agy_quota())
         self.send({"type": "done", "turn": tid, "agent": name,
                    "elapsed": round(time.monotonic() - t0, 1), **res})
 
@@ -166,6 +168,9 @@ class NotebookSession:
             else:
                 self.session_ids.pop(name, None)
             return self.send({"type": "session", "agent": name, "id": ev.get("id")})
+        if ev.get("type") == "tier":
+            self.hub.set_agy_tier(ev.get("tier"))
+            return
         if ev.get("type") == "usage":
             if name == "claude":
                 self.hub.usage[name] = ev
@@ -332,21 +337,278 @@ class NotebookSession:
         return {"content": content, "isError": status == "interrupted" or bool(out.error_of(outputs))}
 
 
+class ChatSession:
+    """General side-panel research chat: read-only access to the active notebook
+    (read_notebook + peek) and project files without inserting or mutating cells."""
+
+    mcp_tools = CHAT_TOOLS
+
+    def __init__(self, hub: "Hub", cid: str, window):
+        self.hub, self.cid, self.window = hub, cid, window
+        self.token = secrets.token_hex(16)
+        hub.by_token[self.token] = self
+        self.agents: dict = {}
+        self.session_ids: dict = {}
+        self.history: list[dict] = []
+        self.turn = None            # {"id", "agent", "stopping", "nb"}
+        self._reaper = None
+
+    def send(self, msg: dict):
+        if self.window is not None:
+            self.window.send({**msg, "chat": self.cid})
+
+    def attach(self, window):
+        self.window = window
+        if self._reaper is not None:
+            self._reaper.cancel()
+            self._reaper = None
+        self.send({"type": "chat_history", "messages": self.history[-60:]})
+
+    def detach(self):
+        self.window = None
+        if self.turn:
+            asyncio.ensure_future(self.stop(self.turn["id"]))
+        loop = asyncio.get_running_loop()
+        self._reaper = loop.call_later(DETACHED_GRACE, lambda: asyncio.ensure_future(self.close()))
+
+    async def close(self):
+        if self._reaper is not None:
+            self._reaper.cancel()
+        for a in self.agents.values():
+            try:
+                await a.close()
+            except Exception:
+                log.exception("closing chat agent")
+        self.agents.clear()
+        self.hub.by_token.pop(self.token, None)
+        if self.hub.chats.get(self.cid) is self:
+            del self.hub.chats[self.cid]
+
+    def agent(self, name: str):
+        if name not in self.agents:
+            url = f"{self.hub.mcp_base}{self.token}"
+            sid = self.session_ids.get(name)
+            if name == "claude":
+                self.agents[name] = claude_code.ClaudeCode(
+                    self.hub.root, url, CHAT_SYSTEM + CLAUDE_EXTRA, sid
+                )
+            elif name == "agy":
+                self.agents[name] = agy.Antigravity(
+                    self.hub.root, url, CHAT_SYSTEM + AGY_EXTRA, sid,
+                    on_catalog=lambda c: self.hub.set_catalog("agy", c),
+                )
+            else:
+                raise ValueError(f"unknown agent {name!r}")
+        return self.agents[name]
+
+    async def run_turn(self, msg: dict):
+        tid, name = msg.get("turn"), msg.get("agent") or "claude"
+        if self.turn is not None:
+            return self.send({"type": "chat_done", "turn": tid, "status": "error",
+                              "error": "still answering the previous message"})
+        nbid = msg.get("nb")
+        nb_sess = self.hub.sessions.get(nbid) if nbid else None
+        self.turn = {"id": tid, "agent": name, "stopping": False, "nb": nbid}
+        t0 = time.monotonic()
+        raw_text = msg.get("text", "")
+        images = []
+        for img in (msg.get("images") or [])[:6]:
+            if isinstance(img, dict) and isinstance(img.get("data"), str) and img["data"]:
+                mime = img.get("media_type") or out.image_mime(img["data"])
+                if mime in _ALLOWED_IMAGE_MIMES:
+                    data = img["data"].split(",", 1)[-1] if img["data"].startswith("data:") else img["data"]
+                    images.append({"media_type": mime, "data": data.strip(), "name": img.get("name") or "image"})
+        self.history.append({
+            "role": "user",
+            "turn": tid,
+            "text": raw_text,
+            "images": [{"media_type": x["media_type"], "data": x["data"], "name": x["name"]} for x in images],
+        })
+        reply_buf: list[str] = []
+        thought_buf: list[str] = []
+        activities: list[str] = []
+        res = {"status": "error", "error": "unknown"}
+
+        def on_ev(ev: dict):
+            et = ev.get("type")
+            if et == "session":
+                if ev.get("id"):
+                    self.session_ids[name] = ev["id"]
+                else:
+                    self.session_ids.pop(name, None)
+            elif et == "tier":
+                self.hub.set_agy_tier(ev.get("tier"))
+            elif et == "usage":
+                if name == "claude":
+                    self.hub.usage[name] = ev
+                    self.hub.broadcast({**ev, "type": "usage"})
+            elif et == "text":
+                chunk = ev.get("text", "")
+                reply_buf.append(chunk)
+                self.send({"type": "chat_text", "turn": tid, "agent": name, "text": chunk})
+            elif et == "thought":
+                chunk = ev.get("text", "")
+                thought_buf.append(chunk)
+                self.send({"type": "chat_thought", "turn": tid, "agent": name, "text": chunk})
+            elif et == "activity":
+                title = ev.get("title") or ""
+                if title:
+                    activities.append(title)
+                self.send({"type": "chat_activity", "turn": tid, "agent": name,
+                           "title": title, "warn": ev.get("warn")})
+
+        try:
+            agent = self.agent(name)
+            first = not agent.session_id
+            prompt = raw_text
+            if msg.get("context") and nb_sess is not None:
+                ctx = out.context_block(
+                    msg["context"], path=nb_sess.path, kernel_cwd=nb_sess.kernel_cwd,
+                    root=self.hub.root, first_turn=first, prompt_text=raw_text
+                )
+                prompt = f"{ctx}\n\n{raw_text}"
+            elif first:
+                rel_notes, notes_text = out.read_notes(self.hub.root)
+                if notes_text.strip():
+                    prompt = (f"<project_research_notes path={rel_notes!r}>\n"
+                              f"{out.clean_text(notes_text.strip(), 4000)}\n</project_research_notes>\n\n{raw_text}")
+            model = msg.get("model")
+            if name == "claude" and model == "default":
+                model = None
+            res = await agent.turn(prompt, model=model, effort=msg.get("effort"),
+                                   images=images, emit=on_ev)
+        except Exception as e:  # noqa: BLE001
+            log.exception("chat turn failed")
+            res = {"status": "error", "error": str(e) or type(e).__name__}
+        finally:
+            self.turn = None
+        label = self.hub.model_label(name, res.get("model"))
+        elapsed = round(time.monotonic() - t0, 1)
+        full_reply = "".join(reply_buf).strip()
+        if full_reply or res.get("status") == "error":
+            self.history.append({
+                "role": "assistant",
+                "turn": tid,
+                "agent": name,
+                "model": label or name,
+                "elapsed": elapsed,
+                "text": full_reply,
+                "thought": "".join(thought_buf).strip()[:4000],
+                "activities": activities,
+                "status": res.get("status"),
+                "error": res.get("error"),
+            })
+        if name == "agy":
+            asyncio.ensure_future(self.hub.refresh_agy_quota())
+        self.send({"type": "chat_done", "turn": tid, "agent": name,
+                   "elapsed": elapsed, "model_label": label, **res})
+
+    async def stop(self, tid):
+        if not self.turn or (tid and self.turn["id"] != tid) or self.turn["stopping"]:
+            return
+        self.turn["stopping"] = True
+        agent = self.agents.get(self.turn["agent"])
+        if agent is not None:
+            await agent.stop()
+
+    async def warm(self, name: str):
+        a = self.agent(name)
+        if name == "agy" and not a.alive():
+            try:
+                await a.start(lambda ev: self.hub.set_agy_tier(ev.get("tier")) if ev.get("type") == "tier" else None)
+            except Exception as e:  # noqa: BLE001
+                self.send({"type": "chat_notice", "text": f"Antigravity didn't start: {e}"})
+
+    async def reset(self):
+        if self.turn:
+            await self.stop(self.turn["id"])
+        for a in list(self.agents.values()):
+            try:
+                await a.close()
+            except Exception:
+                log.exception("closing chat agent on reset")
+        self.agents.clear()
+        self.session_ids.clear()
+        self.history.clear()
+        self.send({"type": "chat_history", "messages": []})
+
+    async def call_tool(self, name: str, args: dict) -> dict:
+        if name not in CHAT_TOOL_NAMES:
+            return _text(f"tool {name!r} is not available in general chat (read-only)", True)
+        if self.window is None or self.turn is None or self.turn["stopping"]:
+            return _text(CANCELLED, True)
+        nbid = self.turn.get("nb")
+        nb_sess = self.hub.sessions.get(nbid) if nbid else None
+        if nb_sess is None or nb_sess.window is None:
+            return _text("No active notebook is attached to this chat message.", True)
+        if name == "peek":
+            code = args.get("code")
+            if not isinstance(code, str) or not code.strip():
+                return _text("`code` must be a non-empty string", True)
+            risks, new_files = risk.check(code, nb_sess.kernel_cwd, nb_sess.created_files, allow_append=False)
+            if risks or new_files:
+                why = "; ".join(r["detail"] for r in risks) or "it writes files"
+                return _text(f"peek is strictly read-only ({why}).", True)
+            first = code.strip().splitlines()[0][:50]
+            self.send({"type": "chat_activity", "turn": self.turn["id"],
+                       "agent": self.turn["agent"], "title": f"peeked at {first}"})
+        elif name == "read_notebook":
+            self.send({"type": "chat_activity", "turn": self.turn["id"],
+                       "agent": self.turn["agent"], "title": "read active notebook"})
+        call_id = secrets.token_hex(6)
+        fut = asyncio.get_running_loop().create_future()
+        nb_sess.calls[call_id] = fut
+        nb_sess.send({"type": "tool", "turn": f"chat:{self.turn['id']}", "chat_ro": True,
+                      "call": call_id, "name": name, "args": args, "risk": []})
+        try:
+            res = await fut
+        finally:
+            nb_sess.calls.pop(call_id, None)
+        return nb_sess._to_mcp(name, args, res)
+
+
 class Hub:
     def __init__(self, serverapp):
         self.app = serverapp
         self.root = os.path.realpath(os.path.expanduser(serverapp.root_dir))
         self.windows: list = []     # most recently focused last
         self.sessions: dict = {}    # nbid -> NotebookSession
-        self.by_token: dict = {}    # MCP token -> NotebookSession
+        self.chats: dict = {}       # chat_id -> ChatSession
+        self.by_token: dict = {}    # MCP token -> NotebookSession | ChatSession
         self.usage: dict = {}
+        self.agy_tier: str | None = None
         self.hardware: dict = {}
         self.catalog: dict = catalog.load()  # last known; refreshed from the CLIs below
         self.fresh: set = set()  # agents whose list was confirmed since this server started
         self._open_waits: dict = {}
+        self._agy_quota_lock = asyncio.Lock()
         self._hw_task = asyncio.ensure_future(self._hardware_loop())
         if claude_code.available():
             asyncio.ensure_future(self._refresh_claude_catalog())
+        if agy.available():
+            asyncio.ensure_future(self.refresh_agy_quota())
+
+    def set_agy_tier(self, tier: str | None):
+        if tier and tier != self.agy_tier:
+            self.agy_tier = tier
+            if "agy_quota" in self.usage:
+                self.usage["agy_quota"] = {**self.usage["agy_quota"], "tier": tier}
+                self.broadcast({**self.usage["agy_quota"], "type": "usage"})
+
+    async def refresh_agy_quota(self):
+        if not agy.available() or self._agy_quota_lock.locked():
+            return
+        async with self._agy_quota_lock:
+            try:
+                q = await catalog.agy_quota()
+            except Exception:  # noqa: BLE001
+                log.exception("cellmate: reading Antigravity usage failed")
+                return
+            if q:
+                if self.agy_tier:
+                    q["tier"] = self.agy_tier
+                self.usage["agy_quota"] = q
+                self.broadcast({**q, "type": "usage"})
 
     async def _refresh_claude_catalog(self):
         try:
@@ -654,6 +916,9 @@ class Hub:
         for s in list(self.sessions.values()):
             if s.window is w:
                 s.detach()
+        for cs in list(self.chats.values()):
+            if cs.window is w:
+                cs.detach()
         for fut in list(self._open_waits.values()):
             if not fut.done() and getattr(fut, "window", None) is w:
                 fut.set_result(False)
@@ -732,6 +997,32 @@ class Hub:
                 s.send({"type": "forked", "path": fork_rel})
             except Exception as e:  # noqa: BLE001
                 s.send({"type": "notice", "text": f"Fork failed: {e}"})
+        elif t == "usage_refresh":
+            await self._refresh_hardware()
+            await self.refresh_agy_quota()
+        elif t in ("chat_attach", "chat_prompt", "chat_stop", "chat_reset", "chat_warm"):
+            cid = msg.get("chat") or "main"
+            cs = self.chats.get(cid)
+            if t == "chat_attach":
+                if cs is None:
+                    cs = self.chats[cid] = ChatSession(self, cid, w)
+                cs.attach(w)
+            elif t == "chat_prompt":
+                if cs is None:
+                    cs = self.chats[cid] = ChatSession(self, cid, w)
+                else:
+                    cs.window = w
+                await cs.run_turn(msg)
+            elif t == "chat_warm":
+                if cs is None:
+                    cs = self.chats[cid] = ChatSession(self, cid, w)
+                else:
+                    cs.window = w
+                await cs.warm(msg.get("agent") or "claude")
+            elif t == "chat_stop" and cs is not None:
+                await cs.stop(msg.get("turn"))
+            elif t == "chat_reset" and cs is not None:
+                await cs.reset()
         elif t == "focus":
             if w in self.windows:
                 self.windows.remove(w)
@@ -765,3 +1056,5 @@ class Hub:
             self._hw_task.cancel()
         for s in list(self.sessions.values()):
             await s.close()
+        for cs in list(self.chats.values()):
+            await cs.close()

@@ -88,6 +88,14 @@ export class Connection {
     };
   }
 
+  /** Messages for a general chat panel; returns an unsubscribe function. */
+  onChat(chatId: string, h: Handler): () => void {
+    this.chatHandlers.set(chatId, h);
+    return () => {
+      this.chatHandlers.delete(chatId);
+    };
+  }
+
   /** Combined global usage (Claude rate limits) + a specific notebook's usage (Antigravity context). */
   usageFor(nb?: string): Record<string, Msg> {
     const local = nb ? this.nbUsage.get(nb) : undefined;
@@ -164,12 +172,17 @@ export class Connection {
       }
       if (m.nb) {
         this.nbHandlers.get(m.nb)?.(m);
+      } else if (m.chat) {
+        this.chatHandlers.get(m.chat)?.(m);
       } else {
         for (const h of this.globalHandlers) {
           h(m);
         }
         if (m.type === 'hello' || m.type === 'agents') {
           for (const h of this.nbHandlers.values()) {
+            h(m);
+          }
+          for (const h of this.chatHandlers.values()) {
             h(m);
           }
         }
@@ -184,6 +197,9 @@ export class Connection {
       for (const h of this.nbHandlers.values()) {
         h(down);
       }
+      for (const h of this.chatHandlers.values()) {
+        h(down);
+      }
       const delay = Math.min(10000, 500 * 2 ** this.retry++);
       setTimeout(() => this.connect(), delay);
     };
@@ -194,6 +210,7 @@ export class Connection {
   private filesAt = 0;
   private fileWaiters: ((files: string[]) => void)[] = [];
   private nbHandlers = new Map<string, Handler>();
+  private chatHandlers = new Map<string, Handler>();
   private nbUsage = new Map<string, Record<string, Msg>>();
   private globalHandlers: Handler[] = [];
 }

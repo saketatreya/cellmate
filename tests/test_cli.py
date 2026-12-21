@@ -169,3 +169,13 @@ def test_explicit_python_conda_base_opening_grace_and_cli_flags(cli, tmp_path, m
     with pytest.raises(SystemExit) as exc:
         cli.main(["--check", "pinned-branch"])
     assert exc.value.code == 1
+
+    # 8) cm --usage prints Antigravity quota & agent status
+    import os
+    fakes = Path(__file__).parent / "fakes"
+    monkeypatch.setenv("PATH", f"{fakes}{os.pathsep}{os.environ['PATH']}")
+    cli.main(["--usage"])
+    usage_out = capsys.readouterr().out
+    assert "Antigravity quota:" in usage_out
+    assert "Gemini Models" in usage_out and "56% used" in usage_out
+    assert "Claude and GPT models" in usage_out

@@ -1,4 +1,4 @@
-"use strict";(self.rspackChunkcellmate=self.rspackChunkcellmate||[]).push([[232],{475(e,o,r){var t=r(601),a=r.n(t),n=r(314),i=(r.n(n))()(a());i.push([e.id,`/*
+"use strict";(self.rspackChunkcellmate=self.rspackChunkcellmate||[]).push([[232],{475(e,o,r){var t=r(601),a=r.n(t),i=r(314),n=(r.n(i))()(a());n.push([e.id,`/*
  * cellmate: the agent and research workbench as part of the notebook.
  *
  * One mark of its own: the thread. A request and the cells its turn made share a
@@ -824,15 +824,439 @@
 }
 
 .mate-usage {
-  padding: 0 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  padding: 0 8px;
   line-height: 24px;
   font-size: var(--jp-ui-font-size1);
   color: var(--jp-ui-font-color2);
   white-space: nowrap;
+  cursor: pointer;
+  border-radius: 3px;
+}
+
+.mate-usage-seg + .mate-usage-seg {
+  padding-left: 14px;
+  border-left: 1px solid var(--jp-border-color2);
+  line-height: 14px;
+}
+
+.mate-usage:hover {
+  background: var(--jp-layout-color3);
+  color: var(--jp-ui-font-color0);
 }
 
 .mate-usage.mate-warn {
   color: var(--jp-warn-color0);
+}
+
+/* ---- clickable Usage & Quota popover ----------------------------------------- */
+
+.mate-usage-popover {
+  position: fixed;
+  z-index: 10000;
+  width: 340px;
+  max-height: 80vh;
+  overflow-y: auto;
+  border: var(--jp-border-width) solid var(--jp-border-color1);
+  border-radius: 6px;
+  background: var(--jp-layout-color1);
+  color: var(--jp-ui-font-color1);
+  box-shadow: var(--jp-elevation-z6);
+  font-family: var(--jp-ui-font-family);
+  font-size: var(--jp-ui-font-size1);
+}
+
+.mate-usage-pop-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border-bottom: var(--jp-border-width) solid var(--jp-border-color2);
+  background: var(--jp-layout-color2);
+}
+
+.mate-usage-pop-title {
+  font-weight: 600;
+  color: var(--jp-ui-font-color0);
+}
+
+.mate-usage-pop-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mate-usage-pop-sec {
+  padding: 10px 12px;
+  border-bottom: var(--jp-border-width) solid var(--jp-border-color2);
+}
+
+.mate-usage-pop-sec:last-child {
+  border-bottom: none;
+}
+
+.mate-usage-sec-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.mate-usage-sec-title {
+  font-weight: 600;
+  color: var(--jp-ui-font-color0);
+}
+
+.mate-usage-group-name {
+  margin: 6px 0 3px;
+  font-size: var(--jp-ui-font-size0);
+  font-weight: 600;
+  color: var(--jp-ui-font-color2);
+}
+
+.mate-meter-row {
+  margin-bottom: 7px;
+}
+
+.mate-meter-row:last-child {
+  margin-bottom: 0;
+}
+
+.mate-meter-hdr {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--jp-ui-font-size0);
+  margin-bottom: 3px;
+}
+
+.mate-meter-lbl {
+  color: var(--jp-ui-font-color1);
+}
+
+.mate-meter-val {
+  color: var(--jp-ui-font-color2);
+  font-variant-numeric: tabular-nums;
+}
+
+.mate-meter-track {
+  height: 5px;
+  border-radius: 3px;
+  background: var(--jp-layout-color3);
+  overflow: hidden;
+}
+
+.mate-meter-fill {
+  height: 100%;
+  border-radius: 3px;
+  background: var(--jp-brand-color1);
+  transition: width 0.2s ease;
+}
+
+.mate-meter-fill.mate-warn {
+  background: var(--jp-warn-color1);
+}
+
+.mate-meter-fill.mate-danger {
+  background: var(--jp-error-color1);
+}
+
+.mate-meter-sub {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--jp-ui-font-color3);
+}
+
+/* ---- General Research Chat panel --------------------------------------------- */
+
+.mate-chat {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-width: 280px;
+  background: var(--jp-layout-color1);
+  color: var(--jp-ui-font-color1);
+  font-family: var(--jp-ui-font-family);
+  font-size: var(--jp-ui-font-size1);
+}
+
+.mate-chat-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 7px 10px;
+  border-bottom: var(--jp-border-width) solid var(--jp-border-color2);
+  background: var(--jp-layout-color1);
+  flex: none;
+}
+
+.mate-chat-title {
+  font-size: var(--jp-ui-font-size0);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--jp-ui-font-color2);
+}
+
+.mate-chat-controls {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.mate-chat-ctx-btn {
+  padding: 0 8px;
+  border: var(--jp-border-width) solid var(--jp-border-color1);
+  border-radius: 10px;
+  background: var(--jp-layout-color2);
+  color: var(--jp-ui-font-color2);
+  font-family: var(--jp-ui-font-family);
+  font-size: var(--jp-ui-font-size0);
+  line-height: 20px;
+  cursor: pointer;
+  max-width: 14em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mate-chat-ctx-btn.mate-active {
+  border-color: var(--jp-brand-color1);
+  background: color-mix(in srgb, var(--jp-brand-color1) 13%, var(--jp-layout-color1));
+  color: var(--jp-brand-color1);
+  font-weight: 500;
+}
+
+.mate-chat-ctx-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.mate-chat-list {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mate-chat-empty {
+  margin: auto 0;
+  padding: 16px 8px;
+  color: var(--jp-ui-font-color2);
+}
+
+.mate-chat-empty[hidden],
+.mate-chat-steps[hidden],
+.mate-chat-error[hidden],
+.mate-chat-note-btn[hidden] {
+  display: none !important;
+}
+
+.mate-chat-empty-lead {
+  font-weight: 500;
+  color: var(--jp-ui-font-color1);
+  margin-bottom: 8px;
+  line-height: 1.4;
+}
+
+.mate-chat-empty-tips {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--jp-ui-font-size0);
+  color: var(--jp-ui-font-color3);
+  line-height: 1.4;
+}
+
+.mate-chat-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mate-chat-user {
+  align-self: flex-end;
+  max-width: 90%;
+  padding: 7px 10px;
+  border-radius: 6px;
+  border: var(--jp-border-width) solid var(--jp-border-color2);
+  background: var(--jp-layout-color2);
+  color: var(--jp-content-font-color0);
+}
+
+.mate-chat-user-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.45;
+}
+
+.mate-chat-imgs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.mate-chat-img {
+  max-height: 110px;
+  max-width: 100%;
+  border-radius: 3px;
+  border: var(--jp-border-width) solid var(--jp-border-color2);
+}
+
+.mate-chat-assistant {
+  padding-bottom: 8px;
+  border-bottom: var(--jp-border-width) solid var(--jp-border-color2);
+}
+
+.mate-chat-assistant:last-child {
+  border-bottom: none;
+}
+
+.mate-chat-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: var(--jp-ui-font-size0);
+  color: var(--jp-ui-font-color2);
+}
+
+.mate-chat-who {
+  font-weight: 600;
+  color: var(--jp-ui-font-color1);
+}
+
+.mate-chat-elapsed {
+  color: var(--jp-ui-font-color3);
+  font-variant-numeric: tabular-nums;
+}
+
+.mate-chat-note-btn {
+  margin-left: auto;
+}
+
+.mate-chat-steps {
+  font-size: var(--jp-ui-font-size0);
+  color: var(--jp-ui-font-color2);
+  border-left: 2px solid var(--jp-border-color2);
+  padding-left: 8px;
+  margin: 2px 0;
+}
+
+.mate-chat-steps summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.mate-chat-steps-body {
+  margin-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mate-chat-thought {
+  margin: 2px 0 4px;
+  padding: 4px 6px;
+  max-height: 10em;
+  overflow: auto;
+  background: var(--jp-layout-color2);
+  font-family: var(--jp-code-font-family);
+  font-size: 11px;
+  white-space: pre-wrap;
+}
+
+.mate-chat-body {
+  font-size: var(--jp-content-font-size1);
+  line-height: 1.5;
+  color: var(--jp-content-font-color1);
+  overflow-x: auto;
+}
+
+.mate-chat-body > :first-child {
+  margin-top: 2px;
+}
+
+.mate-chat-body > :last-child {
+  margin-bottom: 0;
+}
+
+.mate-chat-codewrap {
+  margin: 6px 0;
+  border: var(--jp-border-width) solid var(--jp-border-color2);
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--jp-cell-editor-background);
+}
+
+.mate-chat-codewrap pre {
+  margin: 0 !important;
+  padding: 8px 10px !important;
+  border: none !important;
+  background: transparent !important;
+  overflow-x: auto;
+}
+
+.mate-chat-codebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 8px;
+  background: var(--jp-layout-color2);
+  border-bottom: var(--jp-border-width) solid var(--jp-border-color2);
+  font-family: var(--jp-ui-font-family);
+  font-size: var(--jp-ui-font-size0);
+}
+
+.mate-chat-codelang {
+  font-family: var(--jp-code-font-family);
+  color: var(--jp-ui-font-color2);
+}
+
+.mate-chat-codebtns {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.mate-chat-error {
+  padding: 5px 8px;
+  border-left: 2px solid var(--jp-error-color1);
+  background: color-mix(in srgb, var(--jp-error-color1) 10%, transparent);
+  color: var(--jp-error-color1);
+  font-size: var(--jp-ui-font-size0);
+}
+
+.mate-chat-composer {
+  flex: none;
+  padding: 8px 10px 10px;
+  border-top: var(--jp-border-width) solid var(--jp-border-color2);
+  background: var(--jp-layout-color1);
+}
+
+.mate-ask-chat {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  margin: 0;
+}
+
+.mate-ask-chat .mate-bead {
+  display: none;
+}
+
+.mate-ask-chat .mate-ask-live,
+.mate-ask-chat .mate-queue,
+.mate-ask-chat .mate-ask-box {
+  width: 100%;
 }
 
 /* ---- right-side Research Drawer --------------------------------------------- */
@@ -1114,4 +1538,4 @@
 .mate-notes-editor:focus {
   border-color: var(--jp-brand-color1);
 }
-`,""]),r.d(o,{},{A:i})},314(e){e.exports=function(e){var o=[];return o.toString=function(){return this.map(function(o){var r="",t=void 0!==o[5];return o[4]&&(r+="@supports (".concat(o[4],") {")),o[2]&&(r+="@media ".concat(o[2]," {")),t&&(r+="@layer".concat(o[5].length>0?" ".concat(o[5]):""," {")),r+=e(o),t&&(r+="}"),o[2]&&(r+="}"),o[4]&&(r+="}"),r}).join("")},o.i=function(e,r,t,a,n){"string"==typeof e&&(e=[[null,e,void 0]]);var i={};if(t)for(var l=0;l<this.length;l++){var p=this[l][0];null!=p&&(i[p]=!0)}for(var d=0;d<e.length;d++){var c=[].concat(e[d]);t&&i[c[0]]||(void 0!==n&&(void 0===c[5]||(c[1]="@layer".concat(c[5].length>0?" ".concat(c[5]):""," {").concat(c[1],"}")),c[5]=n),r&&(c[2]&&(c[1]="@media ".concat(c[2]," {").concat(c[1],"}")),c[2]=r),a&&(c[4]?(c[1]="@supports (".concat(c[4],") {").concat(c[1],"}"),c[4]=a):c[4]="".concat(a)),o.push(c))}},o}},601(e){e.exports=function(e){return e[1]}},72(e){var o=[];function r(e){for(var r=-1,t=0;t<o.length;t++)if(o[t].identifier===e){r=t;break}return r}function t(e,t){for(var a={},n=[],i=0;i<e.length;i++){var l=e[i],p=t.base?l[0]+t.base:l[0],d=a[p]||0,c="".concat(p," ").concat(d);a[p]=d+1;var s=r(c),m={css:l[1],media:l[2],sourceMap:l[3],supports:l[4],layer:l[5]};if(-1!==s)o[s].references++,o[s].updater(m);else{var u=function(e,o){var r=o.domAPI(o);return r.update(e),function(o){o?(o.css!==e.css||o.media!==e.media||o.sourceMap!==e.sourceMap||o.supports!==e.supports||o.layer!==e.layer)&&r.update(e=o):r.remove()}}(m,t);t.byIndex=i,o.splice(i,0,{identifier:c,updater:u,references:1})}n.push(c)}return n}e.exports=function(e,a){var n=t(e=e||[],a=a||{});return function(e){e=e||[];for(var i=0;i<n.length;i++){var l=r(n[i]);o[l].references--}for(var p=t(e,a),d=0;d<n.length;d++){var c=r(n[d]);0===o[c].references&&(o[c].updater(),o.splice(c,1))}n=p}}},659(e){var o={};e.exports=function(e,r){var t=function(e){if(void 0===o[e]){var r=document.querySelector(e);if(window.HTMLIFrameElement&&r instanceof window.HTMLIFrameElement)try{r=r.contentDocument.head}catch(e){r=null}o[e]=r}return o[e]}(e);if(!t)throw Error("Couldn't find a style target. This probably means that the value for the 'insert' parameter is invalid.");t.appendChild(r)}},540(e){e.exports=function(e){var o=document.createElement("style");return e.setAttributes(o,e.attributes),e.insert(o,e.options),o}},56(e,o,r){e.exports=function(e){var o=r.nc;o&&e.setAttribute("nonce",o)}},825(e){e.exports=function(e){if("u"<typeof document)return{update:function(){},remove:function(){}};var o=e.insertStyleElement(e);return{update:function(r){var t,a,n;t="",r.supports&&(t+="@supports (".concat(r.supports,") {")),r.media&&(t+="@media ".concat(r.media," {")),(a=void 0!==r.layer)&&(t+="@layer".concat(r.layer.length>0?" ".concat(r.layer):""," {")),t+=r.css,a&&(t+="}"),r.media&&(t+="}"),r.supports&&(t+="}"),(n=r.sourceMap)&&"u">typeof btoa&&(t+="\n/*# sourceMappingURL=data:application/json;base64,".concat(btoa(unescape(encodeURIComponent(JSON.stringify(n))))," */")),e.styleTagTransform(t,o,e.options)},remove:function(){var e;null===(e=o).parentNode||e.parentNode.removeChild(e)}}}},113(e){e.exports=function(e,o){if(o.styleSheet)o.styleSheet.cssText=e;else{for(;o.firstChild;)o.removeChild(o.firstChild);o.appendChild(document.createTextNode(e))}}},579(e,o,r){var t=r(72),a=r.n(t),n=r(825),i=r.n(n),l=r(659),p=r.n(l),d=r(56),c=r.n(d),s=r(540),m=r.n(s),u=r(113),f=r.n(u),v=r(475),b={};b.styleTagTransform=f(),b.setAttributes=c(),b.insert=p().bind(null,"head"),b.domAPI=i(),b.insertStyleElement=m(),a()(v.A,b),v.A&&v.A.locals&&v.A.locals}}]);
+`,""]),r.d(o,{},{A:n})},314(e){e.exports=function(e){var o=[];return o.toString=function(){return this.map(function(o){var r="",t=void 0!==o[5];return o[4]&&(r+="@supports (".concat(o[4],") {")),o[2]&&(r+="@media ".concat(o[2]," {")),t&&(r+="@layer".concat(o[5].length>0?" ".concat(o[5]):""," {")),r+=e(o),t&&(r+="}"),o[2]&&(r+="}"),o[4]&&(r+="}"),r}).join("")},o.i=function(e,r,t,a,i){"string"==typeof e&&(e=[[null,e,void 0]]);var n={};if(t)for(var l=0;l<this.length;l++){var p=this[l][0];null!=p&&(n[p]=!0)}for(var c=0;c<e.length;c++){var d=[].concat(e[c]);t&&n[d[0]]||(void 0!==i&&(void 0===d[5]||(d[1]="@layer".concat(d[5].length>0?" ".concat(d[5]):""," {").concat(d[1],"}")),d[5]=i),r&&(d[2]&&(d[1]="@media ".concat(d[2]," {").concat(d[1],"}")),d[2]=r),a&&(d[4]?(d[1]="@supports (".concat(d[4],") {").concat(d[1],"}"),d[4]=a):d[4]="".concat(a)),o.push(d))}},o}},601(e){e.exports=function(e){return e[1]}},72(e){var o=[];function r(e){for(var r=-1,t=0;t<o.length;t++)if(o[t].identifier===e){r=t;break}return r}function t(e,t){for(var a={},i=[],n=0;n<e.length;n++){var l=e[n],p=t.base?l[0]+t.base:l[0],c=a[p]||0,d="".concat(p," ").concat(c);a[p]=c+1;var s=r(d),m={css:l[1],media:l[2],sourceMap:l[3],supports:l[4],layer:l[5]};if(-1!==s)o[s].references++,o[s].updater(m);else{var u=function(e,o){var r=o.domAPI(o);return r.update(e),function(o){o?(o.css!==e.css||o.media!==e.media||o.sourceMap!==e.sourceMap||o.supports!==e.supports||o.layer!==e.layer)&&r.update(e=o):r.remove()}}(m,t);t.byIndex=n,o.splice(n,0,{identifier:d,updater:u,references:1})}i.push(d)}return i}e.exports=function(e,a){var i=t(e=e||[],a=a||{});return function(e){e=e||[];for(var n=0;n<i.length;n++){var l=r(i[n]);o[l].references--}for(var p=t(e,a),c=0;c<i.length;c++){var d=r(i[c]);0===o[d].references&&(o[d].updater(),o.splice(d,1))}i=p}}},659(e){var o={};e.exports=function(e,r){var t=function(e){if(void 0===o[e]){var r=document.querySelector(e);if(window.HTMLIFrameElement&&r instanceof window.HTMLIFrameElement)try{r=r.contentDocument.head}catch(e){r=null}o[e]=r}return o[e]}(e);if(!t)throw Error("Couldn't find a style target. This probably means that the value for the 'insert' parameter is invalid.");t.appendChild(r)}},540(e){e.exports=function(e){var o=document.createElement("style");return e.setAttributes(o,e.attributes),e.insert(o,e.options),o}},56(e,o,r){e.exports=function(e){var o=r.nc;o&&e.setAttribute("nonce",o)}},825(e){e.exports=function(e){if("u"<typeof document)return{update:function(){},remove:function(){}};var o=e.insertStyleElement(e);return{update:function(r){var t,a,i;t="",r.supports&&(t+="@supports (".concat(r.supports,") {")),r.media&&(t+="@media ".concat(r.media," {")),(a=void 0!==r.layer)&&(t+="@layer".concat(r.layer.length>0?" ".concat(r.layer):""," {")),t+=r.css,a&&(t+="}"),r.media&&(t+="}"),r.supports&&(t+="}"),(i=r.sourceMap)&&"u">typeof btoa&&(t+="\n/*# sourceMappingURL=data:application/json;base64,".concat(btoa(unescape(encodeURIComponent(JSON.stringify(i))))," */")),e.styleTagTransform(t,o,e.options)},remove:function(){var e;null===(e=o).parentNode||e.parentNode.removeChild(e)}}}},113(e){e.exports=function(e,o){if(o.styleSheet)o.styleSheet.cssText=e;else{for(;o.firstChild;)o.removeChild(o.firstChild);o.appendChild(document.createTextNode(e))}}},579(e,o,r){var t=r(72),a=r.n(t),i=r(825),n=r.n(i),l=r(659),p=r.n(l),c=r(56),d=r.n(c),s=r(540),m=r.n(s),u=r(113),f=r.n(u),v=r(475),b={};b.styleTagTransform=f(),b.setAttributes=d(),b.insert=p().bind(null,"head"),b.domAPI=n(),b.insertStyleElement=m(),a()(v.A,b),v.A&&v.A.locals&&v.A.locals}}]);

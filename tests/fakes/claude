@@ -70,6 +70,15 @@ def handle_prompt(prompt: str, n_images: int = 0):
     elif "READ_NB" in request:
         r = mcp("tools/call", {"name": "read_notebook", "arguments": {"include_outputs": True}})
         text(f"NB_READ={r['content'][0]['text'][:300]!r}\n")
+    elif "CHAT_CHECK" in request:
+        names = [t["name"] for t in mcp("tools/list", {})["tools"]]
+        bad = mcp("tools/call", {"name": "run_cell", "arguments": {"code": "print(1)"}})
+        pk = mcp("tools/call", {"name": "peek", "arguments": {"code": "print(x_arr.shape)"}})
+        rn = mcp("tools/call", {"name": "read_notebook", "arguments": {"include_outputs": True}})
+        text(f"CHAT_TOOLS={','.join(sorted(names))}\nMUTATE_BLOCKED={bad['isError']}\n"
+             f"PEEK={pk['content'][0]['text']!r}\nNB={rn['content'][0]['text'][:120]!r}\n"
+             f"CTX={'<notebook_context' in prompt}\n\n"
+             f"```python\nz_score = (x_arr - x_arr.mean()) / x_arr.std()\nprint('z_mean', round(float(z_score.mean()), 4))\n```\n")
     elif "WORKBENCH" in request:
         q = mcp("tools/call", {"name": "ask_researcher", "arguments": {
             "question": "Which lr schedule?", "options": ["cosine", "constant"]}})

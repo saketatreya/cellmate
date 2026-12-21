@@ -30,6 +30,7 @@
     "@jupyterlab/coreutils": "^6.2.0",
     "@jupyterlab/nbformat": "^4.2.0",
     "@jupyterlab/notebook": "^4.2.0",
+    "@jupyterlab/rendermime": "^4.2.0",
     "@jupyterlab/services": "^7.2.0",
     "@jupyterlab/settingregistry": "^4.2.0",
     "@jupyterlab/statusbar": "^4.2.0",
@@ -52,7 +53,7 @@
     "outputDir": "../src/cellmate/labextension",
     "schemaDir": "schema",
     "_build": {
-      "load": "static/remoteEntry.76c6b4511971e684.js",
+      "load": "static/remoteEntry.807648702ce5826f.js",
       "extension": "./extension",
       "style": "./style"
     }

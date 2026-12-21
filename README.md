@@ -24,7 +24,8 @@ The agent's code arrives as ordinary, rerunnable cells along a thread in the mar
   - [Inline Cell Prompts (`Ctrl/Cmd+K`), Error Fixes & Diffs](#4-inline-cell-prompts-ctrlcmdk-error-fixes--diffs)
   - [Long Runs, Prompt Queueing, Choice Chips & Thread Folding](#5-long-runs-prompt-queueing-choice-chips--thread-folding)
   - [Cross-Agent Peer Review & The Research Drawer (`Ctrl/Cmd+Shift+L`)](#6-cross-agent-peer-review--the-research-drawer-ctrlcmdshiftl)
-  - [Reproducibility Doctor, Branching (`Fork`) & Distillation](#7-reproducibility-doctor-branching-fork--distillation)
+  - [General Research Chat Window (`Ctrl/Cmd+Shift+I`) & Live Quota Meters](#7-general-research-chat-window-ctrlcmdshifti--live-quota-meters)
+  - [Reproducibility Doctor, Branching (`Fork`) & Distillation](#8-reproducibility-doctor-branching-fork--distillation)
 - [Keyboard Shortcuts](#keyboard-shortcuts)
 - [Asking Before Risky Code & Settings](#asking-before-risky-code--settings)
 - [Architecture & Development](#architecture--development)
@@ -59,6 +60,7 @@ cm --fork eda ablation-b   # branch eda.ipynb into ablation-b.ipynb (add --up-to
 cm --check [eda]           # audit reproducibility, ghost variables, and out-of-order runs
 cm --export md eda         # distill eda.ipynb to eda-report.md + eda-report_figures/
 cm --export py eda         # distill eda.ipynb to a runnable `# %%` Python script (eda.py)
+cm --usage                 # print Antigravity 5h/weekly quota buckets & installed agent status
 cm --python /path/to/env   # use a specific Python interpreter or virtualenv directory
 cm --port 8888             # run this project's server on a fixed localhost port
 cm --no-open               # start/reuse the server and print the URL without opening a browser
@@ -119,6 +121,7 @@ Type `/` at the start of the ask line to open the keyboard-navigable research co
 | `/distill` | Synthesizes experiments, metrics, and caveats so far into a concise markdown executive summary cell. |
 | `/fork [name]` | Branches the notebook up to the active cell into a new `.ipynb` tab with outputs preserved and fresh agent sessions. |
 | `/export [md\|py]` | Exports a clean Markdown research report (`<stem>-report.md` + extracted figures) or a runnable `# %%` Python script (`<stem>.py`). |
+| `/chat [question]` | Opens the General Research Chat window (`Ctrl/Cmd+Shift+I`), or sends `<question>` there directly without adding cells. |
 | `/drawer` | Toggles the right-side Research Drawer (`Ctrl/Cmd+Shift+L`). |
 | `/reset` | Starts a new agent conversation in this notebook (cells and kernel state are kept). |
 
@@ -171,13 +174,29 @@ Type `/` at the start of the ask line to open the keyboard-navigable research co
   2. **Turns & Outline**: Jump to any markdown heading or agent turn, or **Fold turns** / **Expand turns** across the whole notebook.
   3. **Pinned Results**: Click **Pin** below any figure or table output to keep a baseline chart visible in the right drawer while you scroll down to cell `[45]` to run new ablations. Click **Compare** on a pin to attach its image and `@[cell]` reference straight into the ask line.
   4. **Project Lab Notes & Notebooks**: Auto-saving shared research log (`RESEARCH.md` at project root if present, otherwise `.cellmate/notes.md`), also updated when the agent calls `log_finding`. Included automatically on the first turn of every new notebook in the project so tomorrow's dated notebook remembers today's findings.
-- **Live hardware & quota status bar**: Shows live GPU utilization & VRAM (`nvidia-smi`, highlighting amber at ≥90% VRAM before OOM) or system RAM, Claude 5-hour/weekly subscription usage, and the active notebook's Antigravity context usage.
 
 ![Research Drawer open alongside a cross-agent peer verification turn and pinned chart](docs/research-drawer.png)
 
 ---
 
-### 7. Reproducibility Doctor, Branching (`Fork`) & Distillation
+### 7. General Research Chat Window (`Ctrl/Cmd+Shift+I`) & Live Quota Meters
+
+- **General Research Chat (`Ctrl/Cmd+Shift+I` or `/chat`)**: Brainstorm hypotheses, derive equations in LaTeX, or ask questions about your live dataset **without inserting or mutating notebook cells**:
+  - **1-click `Split` or `Sidebar` docking**: Opens in the right sidebar or docks 50/50 side-by-side next to your active notebook.
+  - **`+ Notebook` read-only grounding**: When toggled on (default when a notebook is open), shares your active/selected cell, live kernel variable shapes, and `@`-mentions, and grants the chat agent strictly read-only `peek()` and `read_notebook()` tools.
+  - **Notebook bridge actions**: Every code block in a chat reply includes **`Copy`**, **`Insert cell`**, and **`Run in notebook`**; every assistant reply includes **`Insert as note`** to promote a derivation straight into a markdown cell.
+
+![Side-by-side Research Chat window with LaTeX math, read-only kernel peek, and Run in notebook action](docs/research-chat.png)
+
+- **Antigravity Quota, Claude Rate Limits & Hardware Popover**:
+  - The JupyterLab status bar continuously shows GPU utilization & VRAM (or system RAM), **Claude Code** 5-hour / weekly utilization, and **Antigravity** 5-hour / weekly account quota (`agy usage --json`) alongside active notebook context usage (`2% ctx`).
+  - **Click the status bar item** to open the **Quota & System Usage** popover with progress bars and reset countdowns for both Antigravity quota pools (`Gemini Models` and `Claude and GPT models`), subscription tier badge, active notebook context tokens, Claude Code windows, GPU/RAM meters, and a live **Refresh** button (also available in the terminal via `cm --usage`).
+
+![Clickable Quota & System Usage popover above the status bar](docs/usage-popover.png)
+
+---
+
+### 8. Reproducibility Doctor, Branching (`Fork`) & Distillation
 
 - **Reproducibility & Hidden-State Doctor**: Static AST + execution-order + live kernel audit (`Check` in the drawer, `/clean`, `check_reproducibility` MCP tool, or `cm --check`) detects:
   - **Ghost variables**: names used by a cell that only exist in `user_ns` memory from a deleted or overwritten earlier cell.
@@ -197,6 +216,7 @@ Type `/` at the start of the ask line to open the keyboard-navigable research co
 |---|---|---|
 | `Ctrl/Cmd + Shift + K` | Anywhere in notebook | Focus the ask line at the end of the notebook |
 | `Ctrl/Cmd + K` | Active cell or multi-cell selection | Open inline ask line on the cell(s) |
+| `Ctrl/Cmd + Shift + I` | Anywhere in JupyterLab | Toggle the General Research Chat window |
 | `Ctrl/Cmd + Shift + L` | Anywhere in JupyterLab | Toggle the right-side Research Drawer |
 | `P` | Notebook command mode | Turn the active cell into an editable request cell |
 | `Enter` / `Shift + Enter` | Inside `AskLine` | Send (or queue) request / Insert newline |
@@ -233,12 +253,12 @@ ln -sfn "$PWD/../src/cellmate/labextension" ../.venv/share/jupyter/labextensions
 cd .. && pytest -v
 ```
 
-- **`src/cellmate/cli.py`** — `cm` launcher, virtualenv/Conda/`ipykernel`-overlay setup, per-project server lifecycle, `--list`/`--search`/`--check`/`--export`/`--fork`, and SSH tunnel detection.
+- **`src/cellmate/cli.py`** — `cm` launcher, virtualenv/Conda/`ipykernel`-overlay setup, per-project server lifecycle, `--list`/`--search`/`--check`/`--export`/`--fork`/`--usage`, and SSH tunnel detection.
 - **`src/cellmate/server/`** — `jupyter_server` extension:
-  - `hub.py`, `handlers.py`, `mcp.py` — per-window WebSocket, per-notebook `/cellmate/mcp/<token>` streamable HTTP MCP endpoint, project index, lab notes, fork/export handlers, and GPU/RAM telemetry.
-  - `agents/claude_code.py`, `agents/agy.py`, `catalog.py` — persistent `claude -p` (`stream-json`) and `agy acp` (JSON-RPC) adapters with live CLI model discovery, multimodal prompts, and thinking streams.
+  - `hub.py`, `handlers.py`, `mcp.py` — per-window WebSocket, per-notebook and read-only chat `/cellmate/mcp/<token>` streamable HTTP MCP endpoints, project index, lab notes, fork/export handlers, Antigravity quota polling, and GPU/RAM telemetry.
+  - `agents/claude_code.py`, `agents/agy.py`, `catalog.py` — persistent `claude -p` (`stream-json`) and `agy acp` (JSON-RPC) adapters with live CLI model & quota discovery, multimodal prompts, and thinking streams.
   - `risk.py`, `doctor.py`, `export.py`, `outputs.py`, `prompts.py` — static risk checker, AST reproducibility doctor, Markdown/Python distiller, rich HTML/Styler/SVG/Plotly output parser, and tool schemas.
-- **`labextension/`** — JupyterLab 4 prebuilt extension (`agent.ts`, `askline.ts`, `mentions.ts`, `drawer.ts`, `mergediff.ts`, `modelmenu.ts`, `catalog.ts`, `connection.ts`, `util.ts`).
+- **`labextension/`** — JupyterLab 4 prebuilt extension (`agent.ts`, `askline.ts`, `chat.ts`, `usage.ts`, `mentions.ts`, `drawer.ts`, `mergediff.ts`, `modelmenu.ts`, `catalog.ts`, `connection.ts`, `util.ts`).
 - **`src/cellmate/magics.py` & `bridge.py`** — Legacy IPython `%load_ext cellmate` (`%%claude`, `%%agy`) magics for terminal IPython or VS Code notebooks.
 
 ## License

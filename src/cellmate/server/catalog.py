@@ -134,3 +134,84 @@ def agy_from_session(r: dict) -> dict | None:
                 "default": {"model": r["models"].get("currentModelId") or flat[0], "effort": ""},
                 "effort_label": "Thinking"}
     return None
+
+
+def parse_agy_usage(payload: dict) -> dict | None:
+    """Normalize `agy usage --json` output into used/remaining fractions and reset times."""
+    if not isinstance(payload, dict) or payload.get("status") not in (None, "SUCCESS"):
+        return None
+    data = ((payload.get("command") or {}).get("data")) or payload.get("data") or {}
+    raw_groups = data.get("groups")
+    if not isinstance(raw_groups, list) or not raw_groups:
+        return None
+    groups = []
+    for g in raw_groups:
+        if not isinstance(g, dict):
+            continue
+        buckets: dict[str, dict] = {}
+        for b in g.get("buckets") or []:
+            if not isinstance(b, dict):
+                continue
+            win = b.get("window")
+            rem = b.get("remaining_fraction")
+            if win in ("5h", "weekly") and isinstance(rem, (int, float)):
+                rem_f = max(0.0, min(1.0, float(rem)))
+                buckets[win] = {
+                    "remaining": round(rem_f, 4),
+                    "used": round(1.0 - rem_f, 4),
+                    "reset_time": b.get("reset_time") or "",
+                    "description": b.get("description") or "",
+                }
+        if buckets:
+            groups.append({
+                "name": g.get("name") or "Models",
+                "description": g.get("description") or "",
+                "five_hour": buckets.get("5h"),
+                "weekly": buckets.get("weekly"),
+            })
+    if not groups:
+        return None
+    primary = groups[0]
+    return {
+        "agent": "agy_quota",
+        "groups": groups,
+        "five_hour": (primary.get("five_hour") or {}).get("used"),
+        "weekly": (primary.get("weekly") or {}).get("used"),
+        "resets_at": (primary.get("five_hour") or {}).get("reset_time") or "",
+    }
+
+
+async def agy_quota(timeout: float = 25) -> dict | None:
+    """Query `agy usage --json` for Antigravity account quota buckets."""
+    exe = shutil.which("agy")
+    if not exe:
+        return None
+    proc = await asyncio.create_subprocess_exec(
+        exe, "usage", "--json",
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        env=child_env(),
+        start_new_session=True,
+    )
+    try:
+        raw, _ = await asyncio.wait_for(proc.communicate(), timeout)
+    except (asyncio.TimeoutError, OSError) as e:
+        log.warning("cellmate: couldn't read Antigravity usage: %r", e)
+        if proc.returncode is None:
+            proc.kill()
+        await proc.wait()
+        return None
+    if proc.returncode != 0 or not raw:
+        return None
+    for line in raw.decode(errors="replace").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            parsed = parse_agy_usage(json.loads(line))
+            if parsed:
+                return parsed
+        except ValueError:
+            continue
+    return None

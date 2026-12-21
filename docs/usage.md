@@ -78,6 +78,9 @@ cm --export py ablation.ipynb -o train.py     # -> runnable `# %%` script train.
 
 # Branch an existing notebook up to cell 8 and open the branch
 cm --fork ablation.ipynb ablation-rope --up-to 8
+
+# Inspect Antigravity 5-hour & weekly subscription quota buckets + installed agent CLIs
+cm --usage
 ```
 
 ---
@@ -124,6 +127,7 @@ Typing `/` at the start of the end-of-notebook ask line opens the command menu (
 - **`/distill`**: Synthesizes the notebook's experiments, key metrics, and caveats into a concise markdown summary cell.
 - **`/fork [branch-name]`**: Branches the notebook up to the currently active cell into `<branch-name>.ipynb` and opens it in a new tab.
 - **`/export [md|py]`**: Immediately exports `<notebook>-report.md` (default) or `<notebook>.py` and offers an **Open** toast button.
+- **`/chat [question]`**: Toggles the General Research Chat window (`Ctrl/Cmd+Shift+I`), or opens it and immediately submits `<question>` without adding cells to the notebook.
 - **`/drawer`**: Toggles the right-side Research Drawer (`Ctrl/Cmd+Shift+L`).
 - **`/reset`**: Starts a new agent conversation in the current notebook.
 
@@ -220,7 +224,43 @@ Press `Ctrl/Cmd+Shift+L` (or type `/drawer`, or click the thread icon in Jupyter
 
 ---
 
-## 7. Reproducibility Doctor, Forking & Distilling Artifacts
+## 7. General Research Chat Window & Live Quota / Hardware Telemetry
+
+### General Research Chat (`Ctrl/Cmd+Shift+I` or `/chat`)
+
+![Side-by-side Research Chat window with LaTeX math, read-only kernel peek, and Run in notebook action](research-chat.png)
+
+When you want to brainstorm experimental designs, ask conceptual or mathematical questions, or explore hypotheses about your live kernel variables **without creating request/code cells in your notebook**, open **Research Chat**:
+
+- **Opening & Docking**:
+  - Press `Ctrl/Cmd+Shift+I`, type `/chat [question]` in the notebook's ask line, or click the chat bubble icon in JupyterLab's right sidebar strip.
+  - Click **`Split`** in the chat header to dock Research Chat 50/50 side-by-side next to your active notebook in the main work area; click **`Sidebar`** (or close the split tab) to return it to the right sidebar.
+- **`+ Notebook` Read-Only Context Toggle**:
+  - Enabled by default whenever a notebook is open (displaying `+ <notebook-name>`).
+  - Attaches `<notebook_context>` (your active/selected cell, live kernel variable shapes/dtypes/VRAM, and any `@[cell]` or `@notebook.ipynb` mentions) and exposes **strictly read-only** `peek()` and `read_notebook()` MCP tools—mutating tools (`run_cell`, `edit_cell`, `delete_cell`, `move_cell`, `insert_markdown`) are absent from the chat agent's MCP schema and blocked on the server.
+  - Click the `+ <notebook-name>` pill to toggle notebook attachment off for pure general Q&A.
+- **Native Markdown, LaTeX & 1-Click Notebook Bridge**:
+  - Responses stream through JupyterLab's native Markdown + MathJax/LaTeX renderer alongside a collapsible **`Thinking · N lookups`** trace.
+  - Every code block features **`Copy`**, **`Insert cell`** (inserts below the active notebook cell without executing), and **`Run in notebook`** (inserts below the active cell and executes immediately in the kernel).
+  - Click **`Insert as note`** on any assistant reply to insert the full formatted Markdown derivation into your active notebook.
+  - Supports the same model & effort/thinking selector, `@`-mention autocomplete, and pasted/dropped images as `AskLine`. Click **`Clear`** to reset the chat conversation.
+
+### Antigravity Quota, Claude Rate Limits & System Usage Popover
+
+![Clickable Quota & System Usage popover above the status bar](usage-popover.png)
+
+- **Status bar summary**: Displays concise live telemetry at the bottom left of JupyterLab—for example:
+  `GPU 68% · 14.2/24.0 GB    Claude 34% 5h · 12% wk    Antigravity 44% 5h · 28% wk · 2% ctx`
+  (turning amber when any 5-hour quota reaches ≥80%, weekly quota reaches ≥90%, or GPU VRAM reaches ≥90%).
+- **Detailed Quota Popover**: Click the status bar item to open the **Quota & System Usage** popover:
+  - **Antigravity**: Queries `agy usage --json` (on startup, after Antigravity turns, and when clicking **Refresh**) to render 5-hour and weekly progress bars, `% used / % left`, and relative reset countdowns for both **`Gemini Models`** and **`Claude and GPT models`**, plus your subscription tier badge (from `agy acp`) and the active notebook's context token meter.
+  - **Claude Code**: Shows 5-hour and 7-day rate-limit utilization bars and reset time.
+  - **Compute & Memory**: Shows per-GPU VRAM and compute utilization meters (`nvidia-smi`) and System RAM usage.
+- **Terminal check**: Run `cm --usage` from any shell to print Antigravity's 5-hour and weekly quota pools and agent CLI availability without opening a browser.
+
+---
+
+## 8. Reproducibility Doctor, Forking & Distilling Artifacts
 
 ![Reproducibility Doctor catching an edited-since-run cell, ghost variable, and missing seed](reproducibility-doctor.png)
 
@@ -243,7 +283,7 @@ Clicking any issue card in the drawer jumps straight to the offending cell; clic
 
 ---
 
-## 8. Configuration Settings & Troubleshooting
+## 9. Configuration Settings & Troubleshooting
 
 ### Settings (`Settings → Settings Editor → Cellmate`)
 

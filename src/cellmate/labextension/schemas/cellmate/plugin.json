@@ -29,6 +29,13 @@
         "Accel Shift L"
       ],
       "selector": "body"
+    },
+    {
+      "command": "cellmate:chat",
+      "keys": [
+        "Accel Shift I"
+      ],
+      "selector": "body"
     }
   ],
   "type": "object",

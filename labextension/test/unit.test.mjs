@@ -116,8 +116,14 @@ test('@-mention query detection, candidate ranking, and cell reference extractio
   assert.deepEqual(activeSlashQuery('/ver', 4), { mode: 'slash', start: 0, end: 4, query: 'ver' });
   assert.equal(activeSlashQuery('path/to/file', 12), null);
   assert.deepEqual(parseSlashSubmission('/ablate weight_decay=0.05'), { cmd: 'ablate', rest: 'weight_decay=0.05' });
+  assert.deepEqual(parseSlashSubmission('/chat why is grad norm spiking?'), {
+    cmd: 'chat',
+    rest: 'why is grad norm spiking?'
+  });
+  assert.deepEqual(parseSlashSubmission('/chat'), { cmd: 'chat', rest: '' });
   assert.equal(parseSlashSubmission('/unknown foo'), null);
   assert.equal(filterMentions(slashCandidates(), 'cl')[0].token, 'clean');
+  assert.equal(filterMentions(slashCandidates(), 'ch')[0].token, 'chat');
 
   const cands = [
     { kind: 'var', token: 'train_loss', label: 'train_loss', detail: 'Tensor shape=(100,)' },

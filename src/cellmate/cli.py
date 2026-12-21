@@ -9,6 +9,7 @@
     cm --search Q   search requests, notes, code and outputs across notebooks
     cm --port PORT  run (or reuse) this project's server on a fixed port
     cm --status     running notebook servers
+    cm --usage      subscription quota usage (Antigravity & Claude)
     cm --logs       recent server log output for this project
     cm --stop       stop this project's server and its kernels (--stop all: every server)
 
@@ -685,6 +686,32 @@ def _logs(root: Path, lines: int = 60):
         print("\n".join(tail))
 
 
+def _usage_cli():
+    import asyncio
+    from .server import catalog
+
+    shown = False
+    if shutil.which("agy"):
+        q = asyncio.run(catalog.agy_quota(timeout=20))
+        if q and q.get("groups"):
+            shown = True
+            print("Antigravity quota:")
+            for g in q["groups"]:
+                parts = []
+                fh = g.get("five_hour")
+                wk = g.get("weekly")
+                if fh:
+                    rst = f" (resets {fh['reset_time']})" if fh.get("reset_time") else ""
+                    parts.append(f"5h: {round(fh['used'] * 100)}% used / {round(fh['remaining'] * 100)}% left{rst}")
+                if wk:
+                    rst = f" (resets {wk['reset_time']})" if wk.get("reset_time") else ""
+                    parts.append(f"weekly: {round(wk['used'] * 100)}% used / {round(wk['remaining'] * 100)}% left{rst}")
+                print(f"  {g['name']}: " + " · ".join(parts))
+    if not shown:
+        print("cm: no Antigravity quota reported (ensure `agy` is on PATH and logged in; "
+              "Claude Code usage appears in the JupyterLab status bar after a Claude turn)")
+
+
 def _status():
     regs = sorted((STATE / "servers").glob("*.json")) if (STATE / "servers").exists() else []
     shown = False
@@ -774,6 +801,7 @@ def main(argv=None):
     ap.add_argument("--fork", metavar="SOURCE", help="fork SOURCE.ipynb into a new notebook (optional NAME)")
     ap.add_argument("--up-to", type=int, metavar="N", help="with --fork: keep only the first N cells")
     ap.add_argument("--status", action="store_true", help="list running notebook servers")
+    ap.add_argument("--usage", action="store_true", help="show Antigravity subscription quota usage")
     ap.add_argument("--logs", action="store_true", help="print recent server log output for this project")
     ap.add_argument("--stop", nargs="?", const="here", metavar="all",
                     help="stop this project's server (or `all`)")
@@ -783,6 +811,8 @@ def main(argv=None):
     _migrate_v2()
     cwd = Path.cwd().resolve()
     root = _project_root(cwd).resolve()
+    if a.usage:
+        return _usage_cli()
     if a.check is not None:
         return _check_notebooks(root, cwd, a.name if (a.check == "__ALL__" and a.name) else a.check)
     if a.export:

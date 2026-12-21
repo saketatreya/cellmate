@@ -63,7 +63,7 @@ class MCPHandler(web.RequestHandler):
         if method == "ping":
             return ok({})
         if method == "tools/list":
-            return ok({"tools": TOOLS})
+            return ok({"tools": getattr(session, "mcp_tools", TOOLS)})
         if method == "tools/call":
             p = msg.get("params") or {}
             args = p.get("arguments") or {}

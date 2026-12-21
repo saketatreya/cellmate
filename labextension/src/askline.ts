@@ -32,10 +32,10 @@ export interface IAskHandlers {
 const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 
 export class AskLine extends Widget {
-  constructor(private h: IAskHandlers, readonly where: 'end' | 'cell', private history: string[] = []) {
+  constructor(private h: IAskHandlers, readonly where: 'end' | 'cell' | 'chat', private history: string[] = []) {
     super();
     this.addClass('mate-ask');
-    this.addClass(where === 'end' ? 'mate-ask-end' : 'mate-ask-cell');
+    this.addClass(where === 'end' ? 'mate-ask-end' : where === 'chat' ? 'mate-ask-chat' : 'mate-ask-cell');
     const n = this.node;
     n.setAttribute('data-lm-suppress-shortcuts', '');
     for (const ev of ['keydown', 'keyup', 'keypress', 'focusin', 'focusout', 'mousedown', 'dblclick', 'paste', 'copy', 'cut']) {
@@ -319,7 +319,11 @@ export class AskLine extends Widget {
   }
 
   private updatePlaceholder(): void {
-    if (this.running) {
+    if (this.where === 'chat') {
+      this.input.placeholder = this.running
+        ? `${this.agentLabel} is answering…`
+        : `Ask ${this.agentLabel} anything (@ mention files/vars, paste plots or equations)`;
+    } else if (this.running) {
       this.input.placeholder = `Queue the next step while ${this.agentLabel} works (Enter to queue, @ mention, / commands)`;
     } else if (this.where === 'end') {
       this.input.placeholder = `Ask ${this.agentLabel} for the next step (@ files/vars, / commands, paste images)`;

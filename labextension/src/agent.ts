@@ -159,6 +159,7 @@ function latestThoughtLine(raw: string): string {
 export interface IHostHooks {
   openDoc?: (path: string) => void;
   toggleDrawer?: () => void;
+  openChat?: (initialPrompt?: string) => void;
 }
 
 export class NotebookAgent implements IDrawerNotebook {
@@ -227,6 +228,73 @@ export class NotebookAgent implements IDrawerNotebook {
 
   get path(): string {
     return this.panel.context.path;
+  }
+
+  get title(): string {
+    return (
+      this.panel.title.label.replace(TAB_PREFIX_RE, '').trim() ||
+      this.path.split('/').pop() ||
+      'Notebook'
+    );
+  }
+
+  /** Expose @-mention candidates (live kernel variables, cells, project files) to Research Chat. */
+  chatMentions(): Promise<IMentionCandidate[]> {
+    return this.mentionCandidates();
+  }
+
+  /** Gather read-only notebook + active/selected cell + kernel variable context for Research Chat. */
+  async chatContext(promptText: string): Promise<any> {
+    const selected = this.nb.widgets
+      .filter(w => this.nb.isSelectedOrActive(w) && meta(w).role !== 'prompt')
+      .map(w => w.model.id);
+    const mentioned = this.resolveMentionedCells(promptText);
+    const attached = [...new Set([...selected, ...mentioned])];
+    return this.gatherContext(attached);
+  }
+
+  /** Insert a code snippet or markdown note from Research Chat into this notebook (and optionally execute it). */
+  async insertFromChat(source: string, type: 'code' | 'markdown', run = false): Promise<void> {
+    if (!this.nb.model) {
+      return;
+    }
+    const active = this.nb.activeCell;
+    let cell: Cell;
+    let idx: number;
+    if (type === 'code' && active && this.isBlank(active)) {
+      cell = active;
+      idx = this.indexOf(active.model.id);
+      cell.model.sharedModel.setSource(source);
+    } else {
+      if (active) {
+        idx = this.indexOf(active.model.id) + 1;
+        const m = meta(active);
+        if (m.role === 'prompt' && m.turn) {
+          for (let j = idx; j < this.nb.widgets.length; j++) {
+            if (meta(this.nb.widgets[j]).turn === m.turn) {
+              idx = j + 1;
+            }
+          }
+        }
+      } else {
+        idx = this.nb.widgets.length;
+      }
+      if (idx < 0 || idx > this.nb.widgets.length) {
+        idx = this.nb.widgets.length;
+      }
+      cell = this.insertCell(idx, type, source, {});
+    }
+    this.nb.activeCellIndex = idx;
+    this.scrollTo(cell);
+    if (type === 'code' && run) {
+      const sc = this.panel.sessionContext;
+      await sc.ready;
+      if (!sc.session?.kernel) {
+        Notification.warning('Inserted cell, but this notebook has no running kernel yet.', { autoClose: 4000 });
+        return;
+      }
+      await CodeCell.execute(cell as CodeCell, sc);
+    }
   }
 
   get forkedFrom(): string | null {
@@ -656,6 +724,10 @@ export class NotebookAgent implements IDrawerNotebook {
         this.hooks.openDoc?.(m.path);
         return;
     }
+    if (m.type === 'tool' && m.chat_ro) {
+      void this.runReadOnlyChatTool(m);
+      return;
+    }
     if (!t || m.turn !== t.id) {
       if (m.type === 'tool') {
         this.conn.send({ type: 'tool_result', nb: this.nbid, call: m.call, status: 'failed', note: 'That turn is over.' });
@@ -720,6 +792,10 @@ export class NotebookAgent implements IDrawerNotebook {
   }
 
   private handleImmediateSlash(cmd: string, rest: string): boolean {
+    if (cmd === 'chat') {
+      this.hooks.openChat?.(rest || undefined);
+      return true;
+    }
     if (cmd === 'drawer') {
       this.hooks.toggleDrawer?.();
       return true;
@@ -1309,6 +1385,50 @@ export class NotebookAgent implements IDrawerNotebook {
   }
 
   // ---- tools -------------------------------------------------------------------
+
+  private async runReadOnlyChatTool(m: Msg): Promise<void> {
+    let res: IToolResult;
+    try {
+      if (m.name === 'read_notebook') {
+        res = this.toolRead(m.args?.cell_ids, m.args?.include_outputs !== false);
+      } else if (m.name === 'peek') {
+        const sc = this.panel.sessionContext;
+        await sc.ready;
+        const k = sc.session?.kernel;
+        if (!k) {
+          res = { status: 'failed', note: 'This notebook has no kernel running.' };
+        } else {
+          const outputs: any[] = [];
+          const f = k.requestExecute({
+            code: String(m.args?.code || ''),
+            silent: false,
+            store_history: false,
+            allow_stdin: false,
+            stop_on_error: false
+          });
+          f.onIOPub = msg => {
+            const ty = msg.header.msg_type;
+            const c: any = msg.content;
+            if (ty === 'stream') {
+              outputs.push({ output_type: 'stream', name: c.name, text: c.text });
+            } else if (ty === 'display_data' || ty === 'execute_result') {
+              outputs.push({ output_type: ty, data: c.data, metadata: c.metadata });
+            } else if (ty === 'error') {
+              outputs.push({ output_type: 'error', ename: c.ename, evalue: c.evalue, traceback: c.traceback });
+            }
+          };
+          const reply: any = await f.done;
+          const interrupted = outputs.some(o => o.output_type === 'error' && o.ename === 'KeyboardInterrupt');
+          res = { status: interrupted ? 'interrupted' : reply?.content?.status === 'ok' ? 'ok' : 'error', outputs };
+        }
+      } else {
+        res = { status: 'failed', note: 'Only read-only tools are available from Research Chat.' };
+      }
+    } catch (e) {
+      res = { status: 'failed', note: `Read-only lookup failed: ${e}` };
+    }
+    this.conn.send({ type: 'tool_result', nb: this.nbid, call: m.call, ...res });
+  }
 
   private async runTool(t: Turn, m: Msg): Promise<void> {
     let res: IToolResult;

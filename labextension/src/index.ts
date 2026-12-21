@@ -4,93 +4,37 @@
  * Ask on the line at the end of a notebook, or on any cell with Ctrl/Cmd+K. The
  * agent's code and notes arrive as ordinary cells; its changes to your cells
  * show as diffs inside them; a toggleable Research Drawer (Ctrl/Cmd+Shift+L)
- * holds the turn outline, pinned comparison figures, and shared project notes.
+ * holds the turn outline, pinned comparison figures, and shared project notes;
+ * and a General Research Chat window (Ctrl/Cmd+Shift+I) lets you brainstorm or
+ * inspect the active notebook read-only without adding cells.
  */
 import { ILabShell, JupyterFrontEnd, JupyterFrontEndPlugin } from '@jupyterlab/application';
 import { INotebookTracker, NotebookPanel } from '@jupyterlab/notebook';
+import { IRenderMimeRegistry } from '@jupyterlab/rendermime';
 import { ISettingRegistry } from '@jupyterlab/settingregistry';
 import { IStatusBar } from '@jupyterlab/statusbar';
-import { Widget } from '@lumino/widgets';
 
 import { DEFAULT_SETTINGS, ISettings, NotebookAgent } from './agent';
-import { Connection, IHardwareInfo, Msg } from './connection';
+import { ChatPanel, chatIcon } from './chat';
+import { Connection } from './connection';
 import { ResearchDrawer, drawerIcon } from './drawer';
+import { UsageItem } from './usage';
 
 const PLUGIN = 'cellmate:plugin';
-
-function formatResetTime(raw: unknown): string | null {
-  if (raw === null || raw === undefined || raw === '') {
-    return null;
-  }
-  const d =
-    typeof raw === 'number'
-      ? new Date(raw < 1e12 ? raw * 1000 : raw)
-      : typeof raw === 'string'
-        ? new Date(raw)
-        : null;
-  return d && !Number.isNaN(d.getTime()) ? d.toLocaleTimeString() : null;
-}
-
-class UsageItem extends Widget {
-  constructor() {
-    super();
-    this.addClass('mate-usage');
-  }
-  setUsage(usage: Record<string, Msg>, hw: IHardwareInfo = {}): void {
-    const parts: string[] = [];
-    const tips: string[] = [];
-    let warn = false;
-    if (hw.gpus && hw.gpus.length) {
-      const g = hw.gpus[0];
-      const prefix = hw.gpus.length > 1 ? `${hw.gpus.length}×GPU ` : 'GPU ';
-      parts.push(`${prefix}${g.util_pct}% · ${g.vram_used_gb}/${g.vram_total_gb} GB`);
-      warn = warn || hw.gpus.some(x => x.vram_pct >= 90);
-      for (const x of hw.gpus) {
-        tips.push(`GPU ${x.index} (${x.name}): ${x.util_pct}% util, ${x.vram_used_gb}/${x.vram_total_gb} GB VRAM (${x.vram_pct}%)`);
-      }
-      if (hw.ram_total_gb) {
-        tips.push(`System RAM: ${hw.ram_used_gb}/${hw.ram_total_gb} GB (${hw.ram_pct}%)`);
-      }
-    } else if (hw.ram_total_gb) {
-      parts.push(`RAM ${hw.ram_used_gb}/${hw.ram_total_gb} GB`);
-      warn = warn || (hw.ram_pct ?? 0) >= 92;
-      tips.push(`System RAM: ${hw.ram_used_gb}/${hw.ram_total_gb} GB (${hw.ram_pct}%)`);
-    }
-    const c = usage['claude'];
-    if (c && typeof c.five_hour === 'number') {
-      const five = Math.round(c.five_hour * 100);
-      const week = typeof c.seven_day === 'number' ? Math.round(c.seven_day * 100) : null;
-      parts.push(`Claude ${five}% of 5-hour limit${week !== null ? `, ${week}% of week` : ''}`);
-      warn = warn || c.five_hour >= 0.8 || (c.seven_day ?? 0) >= 0.9 || (c.status && c.status !== 'allowed');
-      const resets = formatResetTime(c.resets_at);
-      tips.push(
-        resets
-          ? `Claude subscription usage. The 5-hour window resets at ${resets}.`
-          : 'Claude subscription usage.'
-      );
-    }
-    const a = usage['agy'];
-    if (a && a.context_used && a.context_size) {
-      parts.push(`Antigravity ${Math.round((100 * a.context_used) / a.context_size)}% of context`);
-    }
-    this.node.textContent = parts.join('    ');
-    this.node.title = tips.join('\n');
-    this.node.classList.toggle('mate-warn', !!warn);
-  }
-}
 
 const plugin: JupyterFrontEndPlugin<void> = {
   id: PLUGIN,
   description: 'Claude Code and Antigravity research agents that work in your notebooks.',
   autoStart: true,
   requires: [INotebookTracker],
-  optional: [ISettingRegistry, IStatusBar, ILabShell],
+  optional: [ISettingRegistry, IStatusBar, ILabShell, IRenderMimeRegistry],
   activate: (
     app: JupyterFrontEnd,
     tracker: INotebookTracker,
     registry: ISettingRegistry | null,
     statusBar: IStatusBar | null,
-    labShell: ILabShell | null
+    labShell: ILabShell | null,
+    rendermime: IRenderMimeRegistry | null
   ) => {
     let settings: ISettings = { ...DEFAULT_SETTINGS };
     if (registry) {
@@ -119,13 +63,73 @@ const plugin: JupyterFrontEndPlugin<void> = {
     };
 
     let drawer: ResearchDrawer | null = null;
+    let chatPanel: ChatPanel | null = null;
+    let chatDockMode: 'sidebar' | 'split' = 'sidebar';
+
     if (labShell) {
+      const wasRightCollapsed = labShell.rightCollapsed;
+
+      const closeSplitToSidebar = () => {
+        if (!chatPanel || chatDockMode !== 'split') {
+          return;
+        }
+        chatDockMode = 'sidebar';
+        chatPanel.syncDockChrome('sidebar');
+        labShell.add(chatPanel, 'right', { rank: 100 });
+        labShell.collapseRight();
+      };
+
+      const setChatDockMode = (mode: 'sidebar' | 'split') => {
+        if (!chatPanel || mode === chatDockMode) {
+          return;
+        }
+        chatDockMode = mode;
+        chatPanel.syncDockChrome(mode);
+        if (mode === 'split') {
+          if (!labShell.rightCollapsed && drawer?.isHidden !== false) {
+            labShell.collapseRight();
+          }
+          labShell.add(chatPanel, 'main', { mode: 'split-right' });
+          labShell.activateById(chatPanel.id);
+          chatPanel.focusInput();
+        } else {
+          labShell.add(chatPanel, 'right', { rank: 100 });
+          labShell.activateById(chatPanel.id);
+          chatPanel.focusInput();
+        }
+      };
+
+      chatPanel = new ChatPanel({
+        conn,
+        settings: () => settings,
+        rendermime,
+        activeNotebook: current,
+        dockMode: () => chatDockMode,
+        setDockMode: setChatDockMode,
+        closeSplit: closeSplitToSidebar
+      });
+      labShell.add(chatPanel, 'right', { rank: 100 });
+
       drawer = new ResearchDrawer(conn, openDoc);
       labShell.add(drawer, 'right', { rank: 200 });
-      if (labShell.rightCollapsed) {
+      if (wasRightCollapsed) {
         labShell.collapseRight();
       }
     }
+
+    const openChat = (initialPrompt?: string) => {
+      if (!labShell || !chatPanel) {
+        return;
+      }
+      if (!initialPrompt) {
+        void app.commands.execute('cellmate:chat');
+        return;
+      }
+      chatPanel.refreshContextPill();
+      labShell.activateById(chatPanel.id);
+      chatPanel.focusInput();
+      void chatPanel.submitPrompt(initialPrompt);
+    };
 
     tracker.widgetAdded.connect((_, panel) => {
       const nbAgent = new NotebookAgent(
@@ -135,19 +139,21 @@ const plugin: JupyterFrontEndPlugin<void> = {
         () => {
           if (tracker.currentWidget === panel) {
             drawer?.refreshNotebook();
+            chatPanel?.refreshContextPill();
           }
         },
-        { openDoc, toggleDrawer }
+        { openDoc, toggleDrawer, openChat }
       );
       agents.set(panel, nbAgent);
       if (tracker.currentWidget === panel) {
         drawer?.setNotebook(nbAgent);
+        chatPanel?.refreshContextPill();
       }
     });
 
     let usage: UsageItem | null = null;
     if (statusBar) {
-      usage = new UsageItem();
+      usage = new UsageItem(conn);
       statusBar.registerStatusItem('cellmate:usage', { item: usage, align: 'left', rank: 50 });
     }
 
@@ -155,6 +161,7 @@ const plugin: JupyterFrontEndPlugin<void> = {
       const cur = current();
       usage?.setUsage(conn.usageFor(cur?.nbid), conn.hardware);
       drawer?.setNotebook(cur ?? null);
+      chatPanel?.refreshContextPill();
     };
     tracker.currentChanged.connect(refreshActive);
 
@@ -231,6 +238,35 @@ const plugin: JupyterFrontEndPlugin<void> = {
         }
       },
       isEnabled: () => !!drawer
+    });
+    app.commands.addCommand('cellmate:chat', {
+      label: 'Toggle Cellmate Research Chat',
+      icon: chatIcon,
+      execute: () => {
+        if (!labShell || !chatPanel) {
+          return;
+        }
+        chatPanel.refreshContextPill();
+        if (chatDockMode === 'sidebar') {
+          if (!labShell.rightCollapsed && !chatPanel.isHidden) {
+            labShell.collapseRight();
+          } else {
+            labShell.activateById(chatPanel.id);
+            chatPanel.focusInput();
+          }
+        } else {
+          if (!chatPanel.isHidden && chatPanel.node.contains(document.activeElement)) {
+            chatDockMode = 'sidebar';
+            chatPanel.syncDockChrome('sidebar');
+            labShell.add(chatPanel, 'right', { rank: 100 });
+            labShell.collapseRight();
+          } else {
+            labShell.activateById(chatPanel.id);
+            chatPanel.focusInput();
+          }
+        }
+      },
+      isEnabled: () => !!chatPanel
     });
 
     // The notebook's own interrupt (the toolbar's stop button, I I) also stops the agent.
