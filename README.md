@@ -120,6 +120,7 @@ Type `/` at the start of the ask line to open the keyboard-navigable research co
 | `/clean` | Calls `check_reproducibility()` and fixes ghost variables, out-of-order cells, stale edits, or missing random seeds so the notebook runs top to bottom. |
 | `/distill` | Synthesizes experiments, metrics, and caveats so far into a concise markdown executive summary cell. |
 | `/fork [name]` | Branches the notebook up to the active cell into a new `.ipynb` tab with outputs preserved and fresh agent sessions. |
+| `/checkpoint [label]` | Saves a restorable out-of-band snapshot of the notebook into the Drawer's Checkpoints timeline. |
 | `/export [md\|py]` | Exports a clean Markdown research report (`<stem>-report.md` + extracted figures) or a runnable `# %%` Python script (`<stem>.py`). |
 | `/chat [question]` | Opens the General Research Chat window (`Ctrl/Cmd+Shift+I`), or sends `<question>` there directly without adding cells. |
 | `/drawer` | Toggles the right-side Research Drawer (`Ctrl/Cmd+Shift+L`). |
@@ -146,7 +147,8 @@ Type `/` at the start of the ask line to open the keyboard-navigable research co
 ### 4. Inline Cell Prompts (`Ctrl/Cmd+K`), Error Fixes & Diffs
 
 - **Ask on a cell (or selection)**: Press `Ctrl/Cmd+K` on any cell—or select multiple cells in command mode (`Shift+↓`) and press `Ctrl/Cmd+K`—to open an inline ask line right in the cell header.
-- **In-editor unified merge diffs**: When an agent proposes changing one of your cells, the change renders inside the cell's own CodeMirror editor as a word-level red/green unified diff with **Accept and run** (or **Accept**), **Reject**, and an optional reason box. You can edit the code directly inside the cell before accepting, or click **Undo the change** in the cell footer afterwards.
+- **Highlight-to-Ask & Plot Region Cropping**: Highlight any text in a cell output, table, traceback, or rendered Markdown cell to pop a floating **`Ask inline` · `Ask in Chat`** pill; hold **`Alt` + drag** over any plot (or click **`Crop & Ask`**) to draw a region rectangle and attach the cropped PNG straight to your prompt.
+- **Keyboard-first unified merge diffs & hunk controls**: Proposed edits to your cells render inside CodeMirror as word-level unified diffs (collapsing long unchanged stretches) with per-hunk **`Revert hunk`** buttons, **`Alt+Enter`** (or `Ctrl/Cmd+Enter` inside the waiting cell) to **Accept and run**, and **`Alt+Backspace`** to **Reject**.
 - **1-click error recovery**: Every code cell that raises an exception gets **Fix with Claude / Antigravity** and **Ask about it** buttons right below the traceback.
 - **Command-mode request cells (`P`)**: Press `P` in command mode to turn any cell into an editable markdown request cell (`Shift+Enter` sends it; editing an earlier request and pressing `Shift+Enter` undoes its previous answer and re-asks). **Run All** never triggers request cells.
 
@@ -157,7 +159,8 @@ Type `/` at the start of the ask line to open the keyboard-navigable research co
 ### 5. Long Runs, Prompt Queueing, Choice Chips & Thread Folding
 
 - **Non-blocking prompt queue**: While a multi-minute training loop or sweep cell executes, the ask line stays open above a slim live status strip. Type your next thought and press `Enter` to queue it (`Queued #1`, with **Edit** and **Remove** buttons). Queued prompts run automatically when the active turn succeeds, and pause safely (with **Send now**) if the turn stops or errors.
-- **Inline clarifying choice chips (`ask_researcher`)**: When a paper leaves a hyperparameter ambiguous or an analysis hits a methodological fork, the agent presents clickable choice chips (plus a custom answer input) inline on the request—avoiding permanent Q&A chat prose in your notebook.
+- **Inline clarifying choice chips (`ask_researcher`)**: When a paper leaves a hyperparameter ambiguous or an analysis hits a methodological fork, the agent presents clickable choice chips (with **`1`–`6` number-key shortcuts** and a custom answer input) inline on the request—avoiding permanent Q&A chat prose in your notebook.
+- **Per-cell runtime, peak ΔVRAM & `>20s` OS notifications**: Every executed code cell records a subtle footer pill showing wall-clock runtime and active CUDA memory (`3.40 s · peak 14.2 GB (+1.6 GB VRAM)`), persisted in cell metadata. Runs taking `>= 20 s` that finish while JupyterLab is backgrounded trigger an OS desktop notification.
 - **Live thinking & `N steps`**: Model reasoning (`thinking_delta` / `agent_thought_chunk`) streams live in the status line and is stored alongside `peek()` inspections and file reads under `N steps` on the request.
 - **Background tab badges**: Browser tab titles show `●` while running, `?` when waiting on an approval or choice chip, `✓` when finished in a background tab, and `!` on error.
 - **Foldable margin threads & full Undo**: Click **Collapse** on any multi-cell request to fold intermediate code cells while keeping the concluding markdown note visible. **Undo** removes cells a turn created and restores cells it edited, moved, or deleted (including original code outputs); **Retry** undoes and asks again.
@@ -169,22 +172,24 @@ Type `/` at the start of the ask line to open the keyboard-navigable research co
 ### 6. Cross-Agent Peer Review & The Research Drawer (`Ctrl/Cmd+Shift+L`)
 
 - **1-click cross-agent verification**: Every completed turn offers **Verify with Claude** (on Antigravity turns) or **Verify with Antigravity** (on Claude turns). The second frontier model audits the turn by running live `peek()` checks in your kernel—verifying tensor shapes, broadcasting semantics, train/val/test leakage, silent NaNs or `dropna`, `model.eval()` / `torch.no_grad()`, and fidelity to equations.
-- **Toggleable Research Drawer (`Ctrl/Cmd+Shift+L`)**: Closed by default so the notebook stays distraction-free. Opening it reveals:
-  1. **Quick Actions**: **Check** (reproducibility audit), **Fork**, **Report `.md`**, and **Script `.py`**.
-  2. **Turns & Outline**: Jump to any markdown heading or agent turn, or **Fold turns** / **Expand turns** across the whole notebook.
-  3. **Pinned Results**: Click **Pin** below any figure or table output to keep a baseline chart visible in the right drawer while you scroll down to cell `[45]` to run new ablations. Click **Compare** on a pin to attach its image and `@[cell]` reference straight into the ask line.
-  4. **Project Lab Notes & Notebooks**: Auto-saving shared research log (`RESEARCH.md` at project root if present, otherwise `.cellmate/notes.md`), also updated when the agent calls `log_finding`. Included automatically on the first turn of every new notebook in the project so tomorrow's dated notebook remembers today's findings.
+- **Toggleable 3-Tab Research Drawer (`Ctrl/Cmd+Shift+L`)**: Closed by default so the notebook stays distraction-free. A fixed top Quick Actions bar (**Check**, **Fork**, **+ Snapshot**, **Report `.md`**, **Script `.py`**) sits above three focused tabs:
+  1. **`Notebook` tab (Turns & Outline + Checkpoints Timeline)**: Jump to any heading or turn, fold/expand turns, and scrub across out-of-band **Checkpoints** (`~/.local/state/cellmate/...`—auto-saved before `/clean` and multi-cell edits, or manually via `+ Snapshot` / `/checkpoint`), with 1-click **Restore** (auto-saves `"Before restore"` first) and **Fork**.
+  2. **`Inspect` tab (Live Variables + Pinned A/B Figure Comparator)**: Expand any live tensor/array for min/mean/std/quantiles + an inline **SVG histogram sparkline** (or DataFrame column types/nulls + 3-row preview—also shown on **~450ms dwell hover** over variable tokens in code cells!), and compare any 2 pinned plots via **Swipe** split-curtain, **Blend** opacity slider, **Diff** pixel-difference heatmap, or full-resolution **Expand** lightbox.
+  3. **`Project` tab (Lab Notes & Notebooks)**: Auto-saving shared research log (`RESEARCH.md` or `.cellmate/notes.md`) and project notebook switcher.
 
-![Research Drawer open alongside a cross-agent peer verification turn and pinned chart](docs/research-drawer.png)
+![Dwell DataFrame hover card alongside the Inspect tab's SVG variable sparkline and A/B Figure Swipe Comparator](docs/inspector-and-comparator.png)
+
+![Checkpoints timeline in the Research Drawer's Notebook tab](docs/checkpoints-drawer.png)
 
 ---
 
 ### 7. General Research Chat Window (`Ctrl/Cmd+Shift+I`) & Live Quota Meters
 
-- **General Research Chat (`Ctrl/Cmd+Shift+I` or `/chat`)**: Brainstorm hypotheses, derive equations in LaTeX, or ask questions about your live dataset **without inserting or mutating notebook cells**:
+- **Multi-Tab General Research Chat (`Ctrl/Cmd+Shift+I` or `/chat`)**: Brainstorm hypotheses, derive equations in LaTeX, or ask questions about your live dataset **without inserting or mutating notebook cells**:
+  - **Persisted auto-titled chat tabs & `Open as notebook`**: Create multiple threads (`+`), double-click a tab to rename (persisted under `~/.local/state/cellmate/...` so `git status` stays clean), and click **`Open as notebook`** to promote a productive chat thread into a runnable `.ipynb` with alternating Markdown derivations and Python code cells.
   - **1-click `Split` or `Sidebar` docking**: Opens in the right sidebar or docks 50/50 side-by-side next to your active notebook.
   - **`+ Notebook` read-only grounding**: When toggled on (default when a notebook is open), shares your active/selected cell, live kernel variable shapes, and `@`-mentions, and grants the chat agent strictly read-only `peek()` and `read_notebook()` tools.
-  - **Notebook bridge actions**: Every code block in a chat reply includes **`Copy`**, **`Insert cell`**, and **`Run in notebook`**; every assistant reply includes **`Insert as note`** to promote a derivation straight into a markdown cell.
+  - **Notebook bridge actions**: Every code block in a chat reply includes **`Copy`**, **`Insert cell`**, and **`Run in notebook`**; every assistant reply includes **`Insert as note`**.
 
 ![Side-by-side Research Chat window with LaTeX math, read-only kernel peek, and Run in notebook action](docs/research-chat.png)
 
@@ -219,6 +224,10 @@ Type `/` at the start of the ask line to open the keyboard-navigable research co
 | `Ctrl/Cmd + Shift + I` | Anywhere in JupyterLab | Toggle the General Research Chat window |
 | `Ctrl/Cmd + Shift + L` | Anywhere in JupyterLab | Toggle the right-side Research Drawer |
 | `P` | Notebook command mode | Turn the active cell into an editable request cell |
+| `Alt + Enter` (or `Ctrl/Cmd + Enter` in waiting cell) | Active diff / risky-run approval | Accept & run proposed cell change or command |
+| `Alt + Backspace` | Active diff / risky-run approval | Reject / skip proposed cell change or command |
+| `1` – `6` | Active `ask_researcher` choice chips | Pick option chip `1`–`6` directly from keyboard |
+| `Alt + Drag` | Any figure / image output | Crop a plot region and open `Ask inline · Ask in Chat` |
 | `Enter` / `Shift + Enter` | Inside `AskLine` | Send (or queue) request / Insert newline |
 | `Alt + ↑` / `Alt + ↓` | Inside `AskLine` | Recall previous / next request in history |
 | `@` / `/` | Inside `AskLine` | Open `@`-mention autocomplete / `/` slash commands |
@@ -255,10 +264,10 @@ cd .. && pytest -v
 
 - **`src/cellmate/cli.py`** — `cm` launcher, virtualenv/Conda/`ipykernel`-overlay setup, per-project server lifecycle, `--list`/`--search`/`--check`/`--export`/`--fork`/`--usage`, and SSH tunnel detection.
 - **`src/cellmate/server/`** — `jupyter_server` extension:
-  - `hub.py`, `handlers.py`, `mcp.py` — per-window WebSocket, per-notebook and read-only chat `/cellmate/mcp/<token>` streamable HTTP MCP endpoints, project index, lab notes, fork/export handlers, Antigravity quota polling, and GPU/RAM telemetry.
+  - `hub.py`, `handlers.py`, `mcp.py`, `state.py` — per-window WebSocket, per-notebook and read-only chat `/cellmate/mcp/<token>` streamable HTTP MCP endpoints, out-of-band multi-tab chat & checkpoint persistence, project index, lab notes, fork/export/promote handlers, Antigravity quota polling, and GPU/RAM telemetry.
   - `agents/claude_code.py`, `agents/agy.py`, `catalog.py` — persistent `claude -p` (`stream-json`) and `agy acp` (JSON-RPC) adapters with live CLI model & quota discovery, multimodal prompts, and thinking streams.
-  - `risk.py`, `doctor.py`, `export.py`, `outputs.py`, `prompts.py` — static risk checker, AST reproducibility doctor, Markdown/Python distiller, rich HTML/Styler/SVG/Plotly output parser, and tool schemas.
-- **`labextension/`** — JupyterLab 4 prebuilt extension (`agent.ts`, `askline.ts`, `chat.ts`, `usage.ts`, `mentions.ts`, `drawer.ts`, `mergediff.ts`, `modelmenu.ts`, `catalog.ts`, `connection.ts`, `util.ts`).
+  - `risk.py`, `doctor.py`, `export.py`, `outputs.py`, `prompts.py` — static risk checker, AST reproducibility doctor, Markdown/Python/Chat-to-Notebook distiller, rich HTML/Styler/SVG/Plotly output parser, and tool schemas.
+- **`labextension/`** — JupyterLab 4 prebuilt extension (`agent.ts`, `askline.ts`, `chat.ts`, `usage.ts`, `drawer.ts`, `inspector.ts`, `comparator.ts`, `selection.ts`, `mentions.ts`, `mergediff.ts`, `modelmenu.ts`, `catalog.ts`, `connection.ts`, `util.ts`).
 - **`src/cellmate/magics.py` & `bridge.py`** — Legacy IPython `%load_ext cellmate` (`%%claude`, `%%agy`) magics for terminal IPython or VS Code notebooks.
 
 ## License

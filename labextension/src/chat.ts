@@ -1,10 +1,10 @@
 /**
- * General Research Chat Window (Ctrl/Cmd+Shift+I).
+ * Multi-Tab General Research Chat Window (Ctrl/Cmd+Shift+I).
  *
- * A dedicated side-by-side or right-sidebar conversation surface for
- * brainstorming, literature/equation Q&A, debugging hypotheses, and asking
- * about the active notebook (with read-only kernel `peek` and `read_notebook`)
- * without inserting or mutating notebook cells.
+ * Persisted auto-titled chat tabs (`~/.local/state/cellmate/...`) for
+ * brainstorming, literature/equation derivations, and read-only kernel
+ * inquiries (`peek` + `read_notebook`), plus 1-click "Open as notebook"
+ * promotion into alternating Markdown & runnable Python code cells.
  */
 import { Notification } from '@jupyterlab/apputils';
 import { IRenderMimeRegistry } from '@jupyterlab/rendermime';
@@ -15,7 +15,7 @@ import { Widget } from '@lumino/widgets';
 import { ISettings, NotebookAgent } from './agent';
 import { AskLine } from './askline';
 import { agentLabel, IChoice, modelName, modelOf } from './catalog';
-import { Connection, Msg } from './connection';
+import { Connection, IChatTabMeta, Msg } from './connection';
 import { IMentionCandidate } from './mentions';
 import { openModelMenu } from './modelmenu';
 import { IImageAttachment, el } from './util';
@@ -39,6 +39,7 @@ export interface IChatHost {
   settings: () => ISettings;
   rendermime: IRenderMimeRegistry | null;
   activeNotebook: () => NotebookAgent | undefined;
+  openDoc: (path: string) => void;
   dockMode: () => 'sidebar' | 'split';
   setDockMode: (mode: 'sidebar' | 'split') => void;
   closeSplit: () => void;
@@ -73,11 +74,14 @@ interface IChatEntry {
 }
 
 export class ChatPanel extends Widget {
-  readonly chatId = 'main';
+  private activeChatId = 'main';
+  private tabs: IChatTabMeta[] = [];
+  private tabsRow: HTMLDivElement;
   private askLine: AskLine;
   private listNode: HTMLDivElement;
   private emptyNode: HTMLDivElement;
   private ctxBtn: HTMLButtonElement;
+  private promoteBtn: HTMLButtonElement;
   private dockBtn: HTMLButtonElement;
   private clearBtn: HTMLButtonElement;
   private entries: IChatEntry[] = [];
@@ -108,6 +112,11 @@ export class ChatPanel extends Widget {
       this.refreshContextPill();
     });
 
+    this.promoteBtn = el('button', 'mate-btn', 'Open as notebook');
+    this.promoteBtn.type = 'button';
+    this.promoteBtn.title = 'Promote this chat thread into a clean .ipynb notebook with Markdown & Python cells';
+    this.promoteBtn.addEventListener('click', () => this.promoteToNotebook());
+
     this.dockBtn = el('button', 'mate-btn');
     this.dockBtn.type = 'button';
     this.dockBtn.addEventListener('click', () => {
@@ -117,11 +126,14 @@ export class ChatPanel extends Widget {
 
     this.clearBtn = el('button', 'mate-btn', 'Clear');
     this.clearBtn.type = 'button';
-    this.clearBtn.title = 'Clear chat history and start a fresh chat session';
+    this.clearBtn.title = 'Clear messages in this chat tab';
     this.clearBtn.addEventListener('click', () => this.resetChat());
 
-    controls.append(this.ctxBtn, this.dockBtn, this.clearBtn);
+    controls.append(this.ctxBtn, this.promoteBtn, this.dockBtn, this.clearBtn);
     top.append(titleWrap, controls);
+
+    // Multi-tab strip
+    this.tabsRow = el('div', 'mate-chat-tabs');
 
     this.listNode = el('div', 'mate-chat-list');
     this.emptyNode = el('div', 'mate-chat-empty');
@@ -133,8 +145,8 @@ export class ChatPanel extends Widget {
     const tips = el('div', 'mate-chat-empty-tips');
     tips.append(
       el('div', '', '• + Notebook attaches active cell & kernel shapes read-only (with peek)'),
-      el('div', '', '• @ mentions files, live variables, @[cell], or prior notebooks'),
-      el('div', '', '• Every code snippet includes Copy, Insert cell, and Run in notebook')
+      el('div', '', '• Create multiple auto-titled tabs (+), double-click a tab to rename'),
+      el('div', '', '• Click "Open as notebook" to turn a chat exploration into a runnable .ipynb')
     );
     this.emptyNode.append(lead, tips);
     this.listNode.append(this.emptyNode);
@@ -155,14 +167,20 @@ export class ChatPanel extends Widget {
     );
     composer.append(this.askLine.node);
 
-    this.node.append(top, this.listNode, composer);
+    this.node.append(top, this.tabsRow, this.listNode, composer);
 
-    this.unsubscribe = host.conn.onChat(this.chatId, m => this.onMessage(m));
+    this.unsubscribe = host.conn.onChatStream(m => this.onMessage(m));
     this.syncDockChrome(host.dockMode());
     this.refreshContextPill();
     this.showChoice();
+    if (host.conn.chatTabs.tabs.length) {
+      this.activeChatId = host.conn.chatTabs.active || 'main';
+      this.tabs = host.conn.chatTabs.tabs;
+      this.renderTabs();
+    }
+    this.syncEmpty();
     if (host.conn.connected) {
-      host.conn.send({ type: 'chat_attach', chat: this.chatId });
+      host.conn.send({ type: 'chat_attach', chat: this.activeChatId });
     }
   }
 
@@ -201,6 +219,20 @@ export class ChatPanel extends Widget {
     this.askLine.focusInput();
   }
 
+  /** Pre-fill composer text/images from Highlight-to-Ask, Variable Hover, or A/B Figure Comparator. */
+  prefillPrompt(text: string, images: IImageAttachment[] = []): void {
+    if (images.length) {
+      for (const img of images) {
+        this.askLine.addImageAttachment(img);
+      }
+    }
+    if (text) {
+      const cur = this.askLine.text.trim();
+      this.askLine.setText(cur ? `${cur}\n\n${text}` : text);
+    }
+    this.askLine.focusInput();
+  }
+
   refreshContextPill(): void {
     const nb = this.host.activeNotebook();
     if (!nb) {
@@ -213,7 +245,7 @@ export class ChatPanel extends Widget {
     this.ctxBtn.disabled = false;
     if (this.includeNotebook) {
       const name = nb.title;
-      const short = name.length > 20 ? name.slice(0, 19) + '…' : name;
+      const short = name.length > 18 ? name.slice(0, 17) + '…' : name;
       this.ctxBtn.textContent = `+ ${short}`;
       this.ctxBtn.classList.add('mate-active');
       this.ctxBtn.title = `Read-only context attached from ${nb.path} (active cell, variables, peek). Click to detach.`;
@@ -223,6 +255,113 @@ export class ChatPanel extends Widget {
       this.ctxBtn.title = `Click to attach read-only context from ${nb.path}.`;
     }
   }
+
+  promoteToNotebook(): void {
+    if (!this.entries.length) {
+      Notification.info('Send a message in this chat thread first before promoting it to a notebook.', {
+        autoClose: 3500
+      });
+      return;
+    }
+    this.host.conn.send({
+      type: 'chat_promote',
+      chat: this.activeChatId,
+      nb: this.host.activeNotebook()?.nbid
+    });
+  }
+
+  // ---- multi-tab bar -----------------------------------------------------------
+
+  private renderTabs(): void {
+    this.tabsRow.textContent = '';
+    const list = this.tabs.length
+      ? this.tabs
+      : [{ id: this.activeChatId, title: 'Chat 1', count: this.entries.length, busy: !!this.liveTurn }];
+
+    for (const tab of list) {
+      const isActive = tab.id === this.activeChatId;
+      const pill = el('div', 'mate-chat-tab' + (isActive ? ' mate-active' : ''));
+      if (tab.busy) {
+        pill.append(el('span', 'mate-chat-tab-dot'));
+      }
+      const lbl = el('button', 'mate-chat-tab-lbl', tab.title);
+      lbl.type = 'button';
+      lbl.title = `${tab.title} (double-click to rename)`;
+      lbl.addEventListener('click', () => {
+        if (tab.id !== this.activeChatId) {
+          this.liveTurn = null;
+          this.askLine.setRunning(false);
+          this.activeChatId = tab.id;
+          this.renderTabs();
+          this.host.conn.send({ type: 'chat_select', chat: tab.id });
+        }
+      });
+      lbl.addEventListener('dblclick', e => {
+        e.stopPropagation();
+        this.beginTabRename(pill, tab);
+      });
+      pill.append(lbl);
+
+      if (list.length > 1) {
+        const close = el('button', 'mate-chat-tab-close', '×');
+        close.type = 'button';
+        close.title = 'Close chat tab';
+        close.addEventListener('click', e => {
+          e.stopPropagation();
+          this.host.conn.send({ type: 'chat_close', chat: tab.id });
+        });
+        pill.append(close);
+      }
+      this.tabsRow.append(pill);
+    }
+
+    const addBtn = el('button', 'mate-chat-tab-add', '+');
+    addBtn.type = 'button';
+    addBtn.title = 'New chat tab';
+    addBtn.addEventListener('click', () => {
+      this.liveTurn = null;
+      this.askLine.setRunning(false);
+      this.host.conn.send({ type: 'chat_new' });
+    });
+    this.tabsRow.append(addBtn);
+  }
+
+  private beginTabRename(pill: HTMLDivElement, tab: IChatTabMeta): void {
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'mate-chat-tab-edit';
+    input.value = tab.title;
+    pill.textContent = '';
+    pill.append(input);
+    input.focus();
+    input.select();
+    let done = false;
+    const commit = (save: boolean) => {
+      if (done) {
+        return;
+      }
+      done = true;
+      const next = input.value.trim();
+      if (save && next && next !== tab.title) {
+        tab.title = next;
+        this.host.conn.send({ type: 'chat_rename', chat: tab.id, title: next });
+      }
+      this.renderTabs();
+    };
+    input.addEventListener('keydown', e => {
+      e.stopPropagation();
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        commit(true);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        commit(false);
+      }
+    });
+    input.addEventListener('blur', () => commit(true));
+  }
+
+  // ---- turns -------------------------------------------------------------------
 
   async submitPrompt(text: string, images: IImageAttachment[] = []): Promise<boolean> {
     const clean = text.trim();
@@ -240,6 +379,7 @@ export class ChatPanel extends Widget {
 
     const c = this.choice();
     const tid = UUID.uuid4().slice(0, 8);
+    const chatId = this.activeChatId;
     const nb = this.includeNotebook ? this.host.activeNotebook() : undefined;
 
     if (!this.history.length || this.history[this.history.length - 1] !== clean) {
@@ -282,7 +422,7 @@ export class ChatPanel extends Widget {
     const effort = !known || (known.efforts || []).includes(c.effort) ? c.effort : '';
     const sent = this.host.conn.send({
       type: 'chat_prompt',
-      chat: this.chatId,
+      chat: chatId,
       turn: tid,
       agent: c.agent,
       model: c.model,
@@ -293,7 +433,7 @@ export class ChatPanel extends Widget {
       context
     });
     if (!sent) {
-      this.finishTurn({ type: 'chat_done', turn: tid, status: 'error', error: 'lost server connection' });
+      this.finishTurn({ type: 'chat_done', chat: chatId, turn: tid, status: 'error', error: 'lost server connection' });
     }
     return sent;
   }
@@ -302,7 +442,7 @@ export class ChatPanel extends Widget {
     if (!this.liveTurn) {
       return;
     }
-    this.host.conn.send({ type: 'chat_stop', chat: this.chatId, turn: this.liveTurn.turn });
+    this.host.conn.send({ type: 'chat_stop', chat: this.activeChatId, turn: this.liveTurn.turn });
     this.askLine.setRunning(true, 'Stopping…');
   }
 
@@ -314,7 +454,7 @@ export class ChatPanel extends Widget {
     this.entries = [];
     this.askLine.setRunning(false);
     this.renderAll();
-    this.host.conn.send({ type: 'chat_reset', chat: this.chatId });
+    this.host.conn.send({ type: 'chat_reset', chat: this.activeChatId });
   }
 
   // ---- choice & mentions -------------------------------------------------------
@@ -365,7 +505,7 @@ export class ChatPanel extends Widget {
     this.saveStoredChoice();
     this.showChoice();
     if (c.agent === 'agy') {
-      this.host.conn.send({ type: 'chat_warm', chat: this.chatId, agent: 'agy' });
+      this.host.conn.send({ type: 'chat_warm', chat: this.activeChatId, agent: 'agy' });
     }
   }
 
@@ -383,7 +523,7 @@ export class ChatPanel extends Widget {
       pick: c => this.setChoice(c),
       needModels: agent => {
         if (agent === 'agy') {
-          this.host.conn.send({ type: 'chat_warm', chat: this.chatId, agent });
+          this.host.conn.send({ type: 'chat_warm', chat: this.activeChatId, agent });
         }
       },
       hasSession: !this.liveTurn && this.entries.length > 0,
@@ -408,27 +548,59 @@ export class ChatPanel extends Widget {
   // ---- WebSocket messages ------------------------------------------------------
 
   private onMessage(m: Msg): void {
+    if (m.type === 'hello') {
+      this.showChoice();
+      if (m.chat_tabs) {
+        this.activeChatId = m.chat_tabs.active || this.activeChatId;
+        this.tabs = m.chat_tabs.tabs || [];
+        this.renderTabs();
+      }
+      this.host.conn.send({ type: 'chat_attach', chat: this.activeChatId });
+      return;
+    }
+    if (m.type === 'agents') {
+      this.showChoice();
+      return;
+    }
+    if (m.type === 'disconnected') {
+      if (this.liveTurn) {
+        this.finishTurn({
+          type: 'chat_done',
+          chat: this.activeChatId,
+          turn: this.liveTurn.turn,
+          status: 'error',
+          error: 'lost connection to server'
+        });
+      }
+      return;
+    }
+    if (m.type === 'chat_tabs') {
+      const prevActive = this.activeChatId;
+      this.activeChatId = m.active || this.activeChatId;
+      this.tabs = m.tabs || [];
+      this.renderTabs();
+      if (prevActive !== this.activeChatId) {
+        this.liveTurn = null;
+        this.askLine.setRunning(false);
+      }
+      return;
+    }
+    if (m.type === 'chat_promoted') {
+      Notification.success(`Promoted chat to ${m.path}`, { autoClose: 4000 });
+      this.host.openDoc(m.path);
+      return;
+    }
+    if (m.type === 'chat_notice') {
+      Notification.warning(String(m.text || ''), { autoClose: 6000 });
+      return;
+    }
+
+    // Remaining messages belong to a specific chat tab
+    if (m.chat && m.chat !== this.activeChatId) {
+      return;
+    }
+
     switch (m.type) {
-      case 'hello':
-        this.showChoice();
-        this.host.conn.send({ type: 'chat_attach', chat: this.chatId });
-        return;
-      case 'agents':
-        this.showChoice();
-        return;
-      case 'disconnected':
-        if (this.liveTurn) {
-          this.finishTurn({
-            type: 'chat_done',
-            turn: this.liveTurn.turn,
-            status: 'error',
-            error: 'lost connection to server'
-          });
-        }
-        return;
-      case 'chat_notice':
-        Notification.warning(String(m.text || ''), { autoClose: 6000 });
-        return;
       case 'chat_history':
         if (!this.liveTurn) {
           this.entries = (m.messages || []).map((x: any) => ({
@@ -493,6 +665,7 @@ export class ChatPanel extends Widget {
       entry.error = String(m.error || 'unknown error');
     }
     this.askLine.setRunning(false);
+    this.syncEmpty();
     this.updateAssistantMetaDom(entry);
     this.updateStepsDom(entry);
     this.scheduleMarkdownRender(entry, true);
@@ -503,6 +676,9 @@ export class ChatPanel extends Widget {
 
   private syncEmpty(): void {
     this.emptyNode.hidden = this.entries.length > 0;
+    if (this.promoteBtn) {
+      this.promoteBtn.disabled = this.entries.length === 0 || !!this.liveTurn;
+    }
   }
 
   private scrollToBottom(force = false): void {

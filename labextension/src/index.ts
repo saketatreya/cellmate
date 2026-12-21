@@ -104,6 +104,7 @@ const plugin: JupyterFrontEndPlugin<void> = {
         settings: () => settings,
         rendermime,
         activeNotebook: current,
+        openDoc,
         dockMode: () => chatDockMode,
         setDockMode: setChatDockMode,
         closeSplit: closeSplitToSidebar
@@ -131,6 +132,15 @@ const plugin: JupyterFrontEndPlugin<void> = {
       void chatPanel.submitPrompt(initialPrompt);
     };
 
+    const prefillChat = (text: string, images?: any[]) => {
+      if (!labShell || !chatPanel) {
+        return;
+      }
+      chatPanel.refreshContextPill();
+      labShell.activateById(chatPanel.id);
+      chatPanel.prefillPrompt(text, images || []);
+    };
+
     tracker.widgetAdded.connect((_, panel) => {
       const nbAgent = new NotebookAgent(
         panel,
@@ -142,7 +152,7 @@ const plugin: JupyterFrontEndPlugin<void> = {
             chatPanel?.refreshContextPill();
           }
         },
-        { openDoc, toggleDrawer, openChat }
+        { openDoc, toggleDrawer, openChat, prefillChat }
       );
       agents.set(panel, nbAgent);
       if (tracker.currentWidget === panel) {
@@ -211,6 +221,16 @@ const plugin: JupyterFrontEndPlugin<void> = {
       execute: () => current()?.forkHere(),
       isEnabled: () => !!current()
     });
+    app.commands.addCommand('cellmate:checkpoint', {
+      label: 'Save notebook checkpoint snapshot',
+      execute: () => {
+        current()?.saveCheckpoint();
+        if (labShell && drawer) {
+          drawer.activateTab('notebook');
+        }
+      },
+      isEnabled: () => !!current()
+    });
     app.commands.addCommand('cellmate:audit', {
       label: 'Check notebook reproducibility',
       execute: () => {
@@ -268,6 +288,27 @@ const plugin: JupyterFrontEndPlugin<void> = {
       },
       isEnabled: () => !!chatPanel
     });
+
+    // Ensure Ctrl/Cmd+Shift+L (Drawer) and Ctrl/Cmd+Shift+I (Chat) work even when
+    // focus is inside AskLine, ResearchDrawer, or ChatPanel (which set data-lm-suppress-shortcuts).
+    window.addEventListener(
+      'keydown',
+      e => {
+        if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey) {
+          const k = e.key.toLowerCase();
+          if (k === 'l' && drawer) {
+            e.preventDefault();
+            e.stopPropagation();
+            void app.commands.execute('cellmate:drawer');
+          } else if (k === 'i' && chatPanel) {
+            e.preventDefault();
+            e.stopPropagation();
+            void app.commands.execute('cellmate:chat');
+          }
+        }
+      },
+      true
+    );
 
     // The notebook's own interrupt (the toolbar's stop button, I I) also stops the agent.
     app.commands.commandExecuted.connect((_, args) => {

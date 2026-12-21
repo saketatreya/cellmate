@@ -1,6 +1,7 @@
 /**
  * One WebSocket per JupyterLab window to the cellmate server extension.
- * Messages for a notebook carry its `nb` id; the rest are window-wide.
+ * Messages for a notebook carry its `nb` id; messages for a chat tab carry
+ * `chat`; the rest are window-wide.
  */
 import { URLExt } from '@jupyterlab/coreutils';
 import { ServerConnection } from '@jupyterlab/services';
@@ -16,6 +17,13 @@ export interface IProjectNotebook {
   cells: number;
   summary: string;
   open: boolean;
+}
+
+export interface IChatTabMeta {
+  id: string;
+  title: string;
+  count: number;
+  busy: boolean;
 }
 
 export interface IHardwareGpu {
@@ -42,6 +50,7 @@ export class Connection {
   files: string[] = [];
   notebooks: IProjectNotebook[] = [];
   notes: { path: string; text: string } = { path: '.cellmate/notes.md', text: '' };
+  chatTabs: { active: string; tabs: IChatTabMeta[] } = { active: 'main', tabs: [] };
 
   constructor() {
     this.connect();
@@ -88,15 +97,18 @@ export class Connection {
     };
   }
 
-  /** Messages for a general chat panel; returns an unsubscribe function. */
-  onChat(chatId: string, h: Handler): () => void {
-    this.chatHandlers.set(chatId, h);
+  /** Subscribe to all Research Chat messages (multi-tab events + hello/agents/disconnected). */
+  onChatStream(h: Handler): () => void {
+    this.chatListeners.push(h);
     return () => {
-      this.chatHandlers.delete(chatId);
+      const i = this.chatListeners.indexOf(h);
+      if (i >= 0) {
+        this.chatListeners.splice(i, 1);
+      }
     };
   }
 
-  /** Combined global usage (Claude rate limits) + a specific notebook's usage (Antigravity context). */
+  /** Combined global usage (Claude + Antigravity account quota) + a specific notebook's usage (Antigravity context). */
   usageFor(nb?: string): Record<string, Msg> {
     const local = nb ? this.nbUsage.get(nb) : undefined;
     return local ? { ...this.usage, ...local } : { ...this.usage };
@@ -140,6 +152,11 @@ export class Connection {
         if (m.hardware) {
           this.hardware = m.hardware;
         }
+        if (m.chat_tabs) {
+          this.chatTabs = { active: m.chat_tabs.active || 'main', tabs: m.chat_tabs.tabs || [] };
+        }
+      } else if (m.type === 'chat_tabs') {
+        this.chatTabs = { active: m.active || 'main', tabs: m.tabs || [] };
       } else if (m.type === 'hardware') {
         this.hardware = m as IHardwareInfo;
       } else if (m.type === 'agents') {
@@ -170,10 +187,13 @@ export class Connection {
           this.usage[m.agent] = m;
         }
       }
+
       if (m.nb) {
         this.nbHandlers.get(m.nb)?.(m);
-      } else if (m.chat) {
-        this.chatHandlers.get(m.chat)?.(m);
+      } else if (m.chat || m.type === 'chat_tabs') {
+        for (const h of this.chatListeners) {
+          h(m);
+        }
       } else {
         for (const h of this.globalHandlers) {
           h(m);
@@ -182,7 +202,7 @@ export class Connection {
           for (const h of this.nbHandlers.values()) {
             h(m);
           }
-          for (const h of this.chatHandlers.values()) {
+          for (const h of this.chatListeners) {
             h(m);
           }
         }
@@ -197,7 +217,7 @@ export class Connection {
       for (const h of this.nbHandlers.values()) {
         h(down);
       }
-      for (const h of this.chatHandlers.values()) {
+      for (const h of this.chatListeners) {
         h(down);
       }
       const delay = Math.min(10000, 500 * 2 ** this.retry++);
@@ -210,7 +230,7 @@ export class Connection {
   private filesAt = 0;
   private fileWaiters: ((files: string[]) => void)[] = [];
   private nbHandlers = new Map<string, Handler>();
-  private chatHandlers = new Map<string, Handler>();
+  private chatListeners: Handler[] = [];
   private nbUsage = new Map<string, Record<string, Msg>>();
   private globalHandlers: Handler[] = [];
 }

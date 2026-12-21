@@ -192,3 +192,114 @@ def export_notebook_file(nb_path: Path, fmt: str, out_path: Path | None = None) 
         dest = out_path or nb_path.with_suffix(".py")
         return export_python(data, dest, source_name=nb_path.name)
     raise ValueError(f"unsupported export format {fmt!r} (expected 'md' or 'py')")
+
+
+_FENCED_BLOCK_RE = re.compile(r"```([a-zA-Z0-9_+-]*)[ \t]*\n([\s\S]*?)```")
+_PYTHON_FENCE_LANGS = {"", "py", "python", "python3", "ipython"}
+
+
+def promote_chat_to_notebook(title: str, messages: list[dict]) -> dict:
+    """Convert a Research Chat thread into a clean nbformat 4.5 notebook with
+    alternating Markdown derivations and runnable Python code cells."""
+    import secrets
+
+    cells: list[dict] = []
+    clean_title = (title or "Research Chat").strip()
+    cells.append({
+        "id": secrets.token_hex(6),
+        "cell_type": "markdown",
+        "metadata": {},
+        "source": f"# {clean_title}\n\n*Promoted from Cellmate Research Chat.*",
+    })
+
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        text = str(msg.get("text") or "").strip()
+        images = msg.get("images") or []
+        if role == "user":
+            if not text and not images:
+                continue
+            attachments: dict[str, dict[str, str]] = {}
+            refs: list[str] = []
+            for idx, img in enumerate(images[:4]):
+                if not isinstance(img, dict) or not img.get("data"):
+                    continue
+                mime = str(img.get("media_type") or "image/png")
+                ext = "jpg" if "jpeg" in mime else "webp" if "webp" in mime else "png"
+                raw_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(img.get("name") or f"image-{idx + 1}.{ext}"))
+                key = f"{idx + 1}-{raw_name}" if raw_name in attachments else raw_name
+                attachments[key] = {mime: str(img["data"]).strip()}
+                refs.append(f"![{key}](attachment:{key})")
+            lines = text.splitlines() if text else ["Attached image"]
+            heading = lines[0].strip()[:96]
+            body_lines = lines[1:]
+            md_parts = [f"## {heading}"]
+            if body_lines:
+                md_parts.append("\n".join(body_lines).strip())
+            if refs:
+                md_parts.append(" ".join(refs))
+            cell_spec: dict = {
+                "id": secrets.token_hex(6),
+                "cell_type": "markdown",
+                "metadata": {},
+                "source": "\n\n".join(p for p in md_parts if p),
+            }
+            if attachments:
+                cell_spec["attachments"] = attachments
+            cells.append(cell_spec)
+        elif role == "assistant" and text:
+            pos = 0
+            for m in _FENCED_BLOCK_RE.finditer(text):
+                before = text[pos:m.start()].strip()
+                lang = (m.group(1) or "").strip().lower()
+                code = m.group(2).rstrip()
+                if lang in _PYTHON_FENCE_LANGS and code.strip():
+                    if before:
+                        cells.append({
+                            "id": secrets.token_hex(6),
+                            "cell_type": "markdown",
+                            "metadata": {},
+                            "source": before,
+                        })
+                    cells.append({
+                        "id": secrets.token_hex(6),
+                        "cell_type": "code",
+                        "execution_count": None,
+                        "metadata": {},
+                        "outputs": [],
+                        "source": code,
+                    })
+                    pos = m.end()
+                else:
+                    # Keep non-Python fenced blocks (bash, json, sql) inside markdown prose
+                    continue
+            tail = text[pos:].strip()
+            if tail:
+                cells.append({
+                    "id": secrets.token_hex(6),
+                    "cell_type": "markdown",
+                    "metadata": {},
+                    "source": tail,
+                })
+
+    if not any(c["cell_type"] == "code" for c in cells):
+        cells.append({
+            "id": secrets.token_hex(6),
+            "cell_type": "code",
+            "execution_count": None,
+            "metadata": {},
+            "outputs": [],
+            "source": "",
+        })
+
+    return {
+        "cells": cells,
+        "metadata": {
+            "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+            "language_info": {"name": "python"},
+        },
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }

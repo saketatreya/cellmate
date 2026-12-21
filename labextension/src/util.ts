@@ -34,6 +34,12 @@ export interface IMovedCell {
   fromIndex: number;
 }
 
+export interface ICellTelemetry {
+  duration_ms: number;
+  peak_vram_gb?: number;
+  delta_vram_gb?: number;
+}
+
 /** What cellmate keeps in a cell's metadata. */
 export interface ICCMeta {
   role?: 'prompt' | 'agent';
@@ -56,6 +62,7 @@ export interface ICCMeta {
   warnings?: string[];
   thought?: string;
   error?: string;
+  telemetry?: ICellTelemetry;
 }
 
 export interface IVarEntry {
@@ -221,6 +228,40 @@ export function outputsText(outputs: any[]): string {
   }
   const s = parts.join('\n').trim();
   return s.length > 3000 ? s.slice(0, 3000) + '\n…' : s;
+}
+
+export function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) {
+    return '';
+  }
+  if (ms < 1000) {
+    return `${Math.max(1, Math.round(ms))} ms`;
+  }
+  const s = ms / 1000;
+  if (s < 60) {
+    return `${s < 10 ? s.toFixed(2) : s.toFixed(1)} s`;
+  }
+  const mins = Math.floor(s / 60);
+  const rem = Math.round(s % 60);
+  return `${mins}m ${rem}s`;
+}
+
+export function formatTelemetryPill(t: ICellTelemetry | undefined): string {
+  if (!t || typeof t.duration_ms !== 'number') {
+    return '';
+  }
+  const parts = [formatDuration(t.duration_ms)];
+  if (typeof t.peak_vram_gb === 'number' && t.peak_vram_gb > 0) {
+    let vram = `peak ${t.peak_vram_gb.toFixed(1)} GB`;
+    if (typeof t.delta_vram_gb === 'number' && Math.abs(t.delta_vram_gb) >= 0.05) {
+      const sign = t.delta_vram_gb > 0 ? '+' : '';
+      vram += ` (${sign}${t.delta_vram_gb.toFixed(1)} GB VRAM)`;
+    } else {
+      vram += ' VRAM';
+    }
+    parts.push(vram);
+  }
+  return parts.join(' · ');
 }
 
 export function slugify(text: string): string {

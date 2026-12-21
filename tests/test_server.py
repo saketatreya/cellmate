@@ -565,3 +565,99 @@ def test_antigravity_account_quota_tier_and_general_research_chat(server):
         ws.close()
 
     asyncio.run(flow())
+
+
+def test_multitab_chat_promote_and_notebook_checkpoints_roundtrip(server):
+    info, proj = server
+
+    async def flow():
+        ws = await websocket_connect(f"ws://127.0.0.1:{info['port']}/cellmate/ws?token={info['token']}")
+        hello = json.loads(await ws.read_message())
+        assert "chat_tabs" in hello and hello["chat_tabs"]["active"] == "main"
+
+        # 1. Create a second chat tab, send a prompt (auto-titles tab), rename, and promote to .ipynb
+        ws.write_message(json.dumps({"type": "chat_new"}))
+        new_cid = None
+        while new_cid is None:
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 10))
+            if m.get("type") == "chat_tabs" and m["active"] != "main":
+                new_cid = m["active"]
+
+        ws.write_message(json.dumps({"type": "attach", "nb": "nbCkpt", "path": "ablation.ipynb", "sessions": {}}))
+        ws.write_message(json.dumps({
+            "type": "chat_prompt",
+            "chat": new_cid,
+            "turn": "ct_prom",
+            "agent": "claude",
+            "nb": "nbCkpt",
+            "text": "CHAT_CHECK derive z_score normalization",
+            "context": {"variables": "- x_arr: ndarray shape=(32, 8)"},
+        }))
+        auto_titled = None
+        while True:
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 30))
+            if m.get("type") == "chat_tabs":
+                tab_meta = next((t for t in m["tabs"] if t["id"] == new_cid), None)
+                if tab_meta and tab_meta["title"] != "Chat 2":
+                    auto_titled = tab_meta["title"]
+            elif m.get("type") == "tool":
+                ws.write_message(json.dumps({
+                    "type": "tool_result", "nb": "nbCkpt", "call": m["call"], "status": "ok",
+                    "outputs": [{"output_type": "stream", "name": "stdout", "text": "(32, 8)\n"}],
+                    "cells": [],
+                }))
+            elif m.get("type") == "chat_done":
+                assert m["status"] == "ok", m
+                break
+        assert auto_titled is not None
+
+        # Rename chat tab and promote to a clean runnable notebook
+        ws.write_message(json.dumps({"type": "chat_rename", "chat": new_cid, "title": "Z-Score Study"}))
+        ws.write_message(json.dumps({"type": "chat_promote", "chat": new_cid, "nb": "nbCkpt"}))
+        promoted_path = None
+        while promoted_path is None:
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 10))
+            if m.get("type") == "chat_promoted":
+                promoted_path = m["path"]
+        assert promoted_path.endswith("z-score-study.ipynb")
+        promoted_nb = json.loads((proj / promoted_path).read_text())
+        assert any(c["cell_type"] == "code" and "z_score =" in c["source"] for c in promoted_nb["cells"])
+
+        # 2. Notebook checkpoints: save v1, restore v1 (auto-saves "Before restore" v2), and fork checkpoint
+        nb_v1 = {"cells": [{"id": "c111", "cell_type": "code", "source": "lr = 1e-3", "outputs": []}],
+                 "metadata": {}, "nbformat": 4, "nbformat_minor": 5}
+        nb_v2 = {"cells": [{"id": "c111", "cell_type": "code", "source": "lr = 5e-5", "outputs": []},
+                           {"id": "c222", "cell_type": "code", "source": "wd = 0.1", "outputs": []}],
+                 "metadata": {}, "nbformat": 4, "nbformat_minor": 5}
+
+        ws.write_message(json.dumps({
+            "type": "checkpoint_save", "nb": "nbCkpt", "label": "Baseline LR", "kind": "manual", "notebook": nb_v1,
+        }))
+        saved_id = None
+        while saved_id is None:
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 10))
+            if m.get("type") == "checkpoints" and m.get("saved"):
+                saved_id = m["saved"]["id"]
+
+        ws.write_message(json.dumps({
+            "type": "checkpoint_restore", "nb": "nbCkpt", "id": saved_id, "current_notebook": nb_v2,
+        }))
+        restored = None
+        while restored is None:
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 10))
+            if m.get("type") == "checkpoint_data":
+                restored = m
+        assert restored["notebook"]["cells"][0]["source"] == "lr = 1e-3"
+        # "Before restore" safety snapshot was automatically saved!
+        assert any(c["kind"] == "before_restore" for c in restored["checkpoints"])
+
+        ws.write_message(json.dumps({"type": "checkpoint_fork", "nb": "nbCkpt", "id": saved_id}))
+        ckpt_fork = None
+        while ckpt_fork is None:
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 10))
+            if m.get("type") == "forked":
+                ckpt_fork = m["path"]
+        assert (proj / ckpt_fork).is_file()
+        ws.close()
+
+    asyncio.run(flow())

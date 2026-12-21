@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { agentLabel, agentOf, effortsOf, modelName, modelOf } from '../lib/catalog.js';
+import { visualPins } from '../lib/comparator.js';
 import { lineDiff } from '../lib/diff.js';
+import { buildInspectVarCode, parseInspectOutput } from '../lib/inspector.js';
 import {
   activeMentionQuery,
   activeSlashQuery,
@@ -11,7 +13,17 @@ import {
   parseSlashSubmission,
   slashCandidates
 } from '../lib/mentions.js';
-import { KEY, meta, outputsText, parseVarsOutput, setMeta, slugify } from '../lib/util.js';
+import { formatQuotedSelection } from '../lib/selection.js';
+import {
+  KEY,
+  formatDuration,
+  formatTelemetryPill,
+  meta,
+  outputsText,
+  parseVarsOutput,
+  setMeta,
+  slugify
+} from '../lib/util.js';
 
 const AGENTS = [
   {
@@ -138,4 +150,39 @@ test('@-mention query detection, candidate ranking, and cell reference extractio
   const refs = extractCellReferences('Check @[4] against @[12] and @cell[deadbeef]');
   assert.deepEqual(refs.numbers, [4, 12]);
   assert.deepEqual(refs.ids, ['deadbeef']);
+});
+
+test('UX pass v2 helpers: /checkpoint slash, telemetry formatting, selection quotes, var inspect & visual pins', () => {
+  assert.deepEqual(parseSlashSubmission('/checkpoint before RoPE swap'), {
+    cmd: 'checkpoint',
+    rest: 'before RoPE swap'
+  });
+  assert.equal(filterMentions(slashCandidates(), 'check')[0].token, 'checkpoint');
+
+  assert.equal(formatDuration(48), '48 ms');
+  assert.equal(formatDuration(2430), '2.43 s');
+  assert.equal(formatDuration(125000), '2m 5s');
+  assert.equal(
+    formatTelemetryPill({ duration_ms: 3400, peak_vram_gb: 14.2, delta_vram_gb: 1.6 }),
+    '3.40 s · peak 14.2 GB (+1.6 GB VRAM)'
+  );
+  assert.equal(formatTelemetryPill({ duration_ms: 85 }), '85 ms');
+
+  assert.equal(formatQuotedSelection('line 1\nline 2'), '> line 1\n> line 2');
+
+  const code = buildInspectVarCode('logits');
+  assert.ok(code.includes('"logits"') && code.includes('__CC_INSPECT__:'));
+  const parsed = parseInspectOutput(
+    'noise\n__CC_INSPECT__:{"name":"logits","type":"Tensor","shape":"(8, 128)","nan_count":2,"hist":[1,4,2]}\n'
+  );
+  assert.equal(parsed?.name, 'logits');
+  assert.equal(parsed?.nan_count, 2);
+  assert.deepEqual(parsed?.hist, [1, 4, 2]);
+
+  const pins = [
+    { id: '1', cellId: 'c1', label: '[1] plot A', kind: 'image', mime: 'image/png', content: 'aa', created: 1 },
+    { id: '2', cellId: 'c2', label: '[2] table', kind: 'text', mime: 'text/plain', content: 'bb', created: 2 },
+    { id: '3', cellId: 'c3', label: '[3] plot B', kind: 'svg', mime: 'image/svg+xml', content: '<svg/>', created: 3 }
+  ];
+  assert.deepEqual(visualPins(pins).map(p => p.id), ['1', '3']);
 });

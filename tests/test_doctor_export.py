@@ -98,3 +98,78 @@ def test_export_markdown_extracts_figures_attachments_and_skips_folded_and_undon
     assert "# [ipython] %matplotlib inline" in py_src
     assert "# [ipython] !nvidia-smi" in py_src
     compile(py_src, str(dest_py), "exec")
+
+
+def test_promote_chat_to_notebook_splits_markdown_and_python_blocks():
+    tiny_png = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode()
+    messages = [
+        {
+            "role": "user",
+            "text": "Derive seasonal index and write the pandas computation",
+            "images": [{"name": "sketch.png", "media_type": "image/png", "data": tiny_png}],
+        },
+        {
+            "role": "assistant",
+            "text": (
+                "Define $S_r = \\bar{y}_r / \\bar{y}$ across regions.\n\n"
+                "```python\nimport pandas as pd\ns = df.groupby('region')['y'].mean()\n```\n\n"
+                "Note: CLI command for reference:\n\n"
+                "```bash\nls -la data/\n```\n\n"
+                "And normalize:\n\n"
+                "```py\ns_idx = s / df['y'].mean()\n```"
+            ),
+        },
+    ]
+    nb = export.promote_chat_to_notebook("Seasonal Index Derivation", messages)
+    assert nb["nbformat"] == 4
+    types = [c["cell_type"] for c in nb["cells"]]
+    # [title md, user question md, intro md, code 1, bash+prose md, code 2]
+    assert types == ["markdown", "markdown", "markdown", "code", "markdown", "code"]
+    assert "sketch.png" in nb["cells"][1]["attachments"]
+    assert "df.groupby" in nb["cells"][3]["source"]
+    assert "```bash" in nb["cells"][4]["source"]
+    assert "s_idx =" in nb["cells"][5]["source"]
+
+
+def test_out_of_band_state_chats_and_checkpoints_keep_repo_clean(tmp_path, monkeypatch):
+    from cellmate.server import state
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg_state"))
+    repo = tmp_path / "clean_repo"
+    repo.mkdir()
+
+    # Auto title strips stopwords and @-prefixes cleanly
+    assert state.auto_chat_title("Can you explain how @rotary_emb scales with seq_len?") == "Rotary_emb scales seq_len"
+
+    # Chat persistence
+    initial = state.load_chats(str(repo))
+    assert initial["active"] == "main" and len(initial["tabs"]) == 1
+    state.save_chats(
+        str(repo),
+        "tab2",
+        [
+            {"id": "main", "title": "Chat 1", "session_ids": {"claude": "s1"}, "history": [{"role": "user", "text": "hi"}]},
+            {"id": "tab2", "title": "RoPE Math", "session_ids": {}, "history": []},
+        ],
+    )
+    reloaded = state.load_chats(str(repo))
+    assert reloaded["active"] == "tab2"
+    assert [t["title"] for t in reloaded["tabs"]] == ["Chat 1", "RoPE Math"]
+
+    # Checkpoints deduplicate identical auto snapshots while allowing manual snapshots
+    nb_v1 = {"cells": [{"id": "c1", "cell_type": "code", "source": "x = 1"}], "metadata": {}, "nbformat": 4}
+    s1, all1 = state.save_checkpoint(str(repo), "exp.ipynb", nb_v1, label="Before edit", kind="auto")
+    s1_dup, all1_dup = state.save_checkpoint(str(repo), "exp.ipynb", nb_v1, label="Before edit 2", kind="auto")
+    assert s1["id"] == s1_dup["id"] and len(all1_dup) == 1
+
+    nb_v2 = {"cells": [{"id": "c1", "cell_type": "code", "source": "x = 2"}, {"id": "c2", "cell_type": "code", "source": "y = 3"}],
+             "metadata": {}, "nbformat": 4}
+    s2, all2 = state.save_checkpoint(str(repo), "exp.ipynb", nb_v2, label="Manual milestone", kind="manual")
+    assert len(all2) == 2 and all2[0]["id"] == s2["id"]  # newest first
+    assert state.get_checkpoint(str(repo), "exp.ipynb", s1["id"])["notebook"]["cells"][0]["source"] == "x = 1"
+
+    after_del = state.delete_checkpoint(str(repo), "exp.ipynb", s1["id"])
+    assert [c["id"] for c in after_del] == [s2["id"]]
+
+    # Nothing was written inside the git repository folder itself!
+    assert list(repo.iterdir()) == []

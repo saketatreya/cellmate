@@ -67,6 +67,12 @@ export const SLASH_COMMANDS: ISlashCommand[] = [
     summary: 'Branch this notebook up to the current cell into a new tab'
   },
   {
+    name: 'checkpoint',
+    args: '[label]',
+    summary: 'Save a restorable notebook snapshot to the Checkpoint Timeline',
+    immediate: true
+  },
+  {
     name: 'export',
     args: '[md|py]',
     summary: 'Export a clean Markdown research report (with figures) or runnable .py script'

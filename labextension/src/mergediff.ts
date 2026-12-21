@@ -1,10 +1,10 @@
 /**
  * An agent's proposed change to an existing cell, shown inside the cell's own
- * editor as a unified diff (CodeMirror's merge view) until it's accepted or
- * rejected.
+ * editor as a unified diff (CodeMirror's merge view) with per-hunk Revert
+ * controls and collapsed unchanged stretches on long cells.
  */
 import { Cell } from '@jupyterlab/cells';
-import { unifiedMergeView } from '@codemirror/merge';
+import { getChunks, unifiedMergeView } from '@codemirror/merge';
 import { Compartment, StateEffect } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 
@@ -21,12 +21,37 @@ export function showDiff(cell: Cell, original: string): boolean {
   if (!view) {
     return false;
   }
+  const lineCount = Math.max(original.split('\n').length, view.state.doc.lines);
   const ext = unifiedMergeView({
     original,
-    mergeControls: false,
     highlightChanges: true,
     gutter: true,
-    syntaxHighlightDeletions: true
+    syntaxHighlightDeletions: true,
+    collapseUnchanged: lineCount >= 18 ? { margin: 3, minSize: 8 } : undefined,
+    mergeControls: (type, action) => {
+      if (type === 'accept') {
+        // Whole-cell Accept / Alt+Enter accepts all remaining chunks at once;
+        // hiding per-chunk accept keeps only a clean single "Revert hunk" pill.
+        const empty = document.createElement('span');
+        empty.className = 'mate-chunk-accept-hidden';
+        return empty;
+      }
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'mate-chunk-revert';
+      btn.textContent = 'Revert hunk';
+      btn.title = 'Revert just this changed hunk back to your original lines';
+      btn.addEventListener('mousedown', e => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      btn.addEventListener('click', e => {
+        e.preventDefault();
+        e.stopPropagation();
+        action(e);
+      });
+      return btn;
+    }
   });
   let slot = slots.get(view);
   if (!slot) {
@@ -37,6 +62,16 @@ export function showDiff(cell: Cell, original: string): boolean {
     view.dispatch({ effects: slot.reconfigure(ext) });
   }
   return true;
+}
+
+/** Count remaining changed hunks in a cell's unified merge view. */
+export function remainingDiffChunks(cell: Cell): number {
+  const view = viewOf(cell);
+  if (!view) {
+    return 0;
+  }
+  const info = getChunks(view.state);
+  return info ? info.chunks.length : 0;
 }
 
 export function hideDiff(cell: Cell): void {

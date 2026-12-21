@@ -23,6 +23,7 @@ from . import doctor
 from . import export as nb_export
 from . import outputs as out
 from . import risk
+from . import state as proj_state
 from .agents import agy, claude_code
 from .prompts import (AGY_EXTRA, CANCELLED, CHAT_SYSTEM, CHAT_TOOL_NAMES, CHAT_TOOLS, CLAUDE_EXTRA,
                       CLOSED, INTERRUPTED, SYSTEM, TARGET_NOTE, TOOL_NAMES, VERIFY_NOTE)
@@ -84,6 +85,8 @@ class NotebookSession:
                 self.session_ids[k] = v
         for u in self.usage.values():
             self.send({**u, "type": "usage"})
+        if self.path:
+            self.send({"type": "checkpoints", "checkpoints": proj_state.list_checkpoints(self.hub.root, self.path)})
 
     def detach(self):
         """The window went away (reload, closed tab): stop work, keep the agents
@@ -343,15 +346,36 @@ class ChatSession:
 
     mcp_tools = CHAT_TOOLS
 
-    def __init__(self, hub: "Hub", cid: str, window):
+    def __init__(
+        self,
+        hub: "Hub",
+        cid: str,
+        window=None,
+        *,
+        title: str = "Chat 1",
+        session_ids: dict | None = None,
+        history: list[dict] | None = None,
+        updated_at: float | None = None,
+    ):
         self.hub, self.cid, self.window = hub, cid, window
+        self.title = title
         self.token = secrets.token_hex(16)
         hub.by_token[self.token] = self
         self.agents: dict = {}
-        self.session_ids: dict = {}
-        self.history: list[dict] = []
+        self.session_ids: dict = {k: v for k, v in (session_ids or {}).items() if v}
+        self.history: list[dict] = list(history or [])
+        self.updated_at: float = updated_at or time.time()
         self.turn = None            # {"id", "agent", "stopping", "nb"}
         self._reaper = None
+
+    def to_persist_dict(self) -> dict:
+        return {
+            "id": self.cid,
+            "title": self.title,
+            "session_ids": dict(self.session_ids),
+            "history": self.history[-60:],
+            "updated_at": self.updated_at,
+        }
 
     def send(self, msg: dict):
         if self.window is not None:
@@ -362,14 +386,12 @@ class ChatSession:
         if self._reaper is not None:
             self._reaper.cancel()
             self._reaper = None
-        self.send({"type": "chat_history", "messages": self.history[-60:]})
+        self.send({"type": "chat_history", "title": self.title, "messages": self.history[-60:]})
 
     def detach(self):
         self.window = None
         if self.turn:
             asyncio.ensure_future(self.stop(self.turn["id"]))
-        loop = asyncio.get_running_loop()
-        self._reaper = loop.call_later(DETACHED_GRACE, lambda: asyncio.ensure_future(self.close()))
 
     async def close(self):
         if self._reaper is not None:
@@ -418,12 +440,18 @@ class ChatSession:
                 if mime in _ALLOWED_IMAGE_MIMES:
                     data = img["data"].split(",", 1)[-1] if img["data"].startswith("data:") else img["data"]
                     images.append({"media_type": mime, "data": data.strip(), "name": img.get("name") or "image"})
+        is_first_msg = not self.history
         self.history.append({
             "role": "user",
             "turn": tid,
             "text": raw_text,
             "images": [{"media_type": x["media_type"], "data": x["data"], "name": x["name"]} for x in images],
         })
+        self.updated_at = time.time()
+        if is_first_msg and re.match(r"^Chat \d+$", self.title) and raw_text.strip():
+            self.title = proj_state.auto_chat_title(raw_text, self.title)
+        self.hub.persist_chats()
+        self.hub.broadcast(self.hub.chats_meta())
         reply_buf: list[str] = []
         thought_buf: list[str] = []
         activities: list[str] = []
@@ -500,6 +528,9 @@ class ChatSession:
             })
         if name == "agy":
             asyncio.ensure_future(self.hub.refresh_agy_quota())
+        self.updated_at = time.time()
+        self.hub.persist_chats()
+        self.hub.broadcast(self.hub.chats_meta())
         self.send({"type": "chat_done", "turn": tid, "agent": name,
                    "elapsed": elapsed, "model_label": label, **res})
 
@@ -530,7 +561,10 @@ class ChatSession:
         self.agents.clear()
         self.session_ids.clear()
         self.history.clear()
-        self.send({"type": "chat_history", "messages": []})
+        self.updated_at = time.time()
+        self.hub.persist_chats()
+        self.hub.broadcast(self.hub.chats_meta())
+        self.send({"type": "chat_history", "title": self.title, "messages": []})
 
     async def call_tool(self, name: str, args: dict) -> dict:
         if name not in CHAT_TOOL_NAMES:
@@ -574,7 +608,10 @@ class Hub:
         self.windows: list = []     # most recently focused last
         self.sessions: dict = {}    # nbid -> NotebookSession
         self.chats: dict = {}       # chat_id -> ChatSession
+        self.chat_ids: list[str] = []
+        self.active_chat_id: str = "main"
         self.by_token: dict = {}    # MCP token -> NotebookSession | ChatSession
+        self._load_persisted_chats()
         self.usage: dict = {}
         self.agy_tier: str | None = None
         self.hardware: dict = {}
@@ -587,6 +624,54 @@ class Hub:
             asyncio.ensure_future(self._refresh_claude_catalog())
         if agy.available():
             asyncio.ensure_future(self.refresh_agy_quota())
+
+    def _load_persisted_chats(self):
+        loaded = proj_state.load_chats(self.root)
+        for t in loaded["tabs"]:
+            cid = t["id"]
+            self.chats[cid] = ChatSession(
+                self, cid, None,
+                title=t.get("title") or "Chat",
+                session_ids=t.get("session_ids"),
+                history=t.get("history"),
+                updated_at=t.get("updated_at"),
+            )
+            self.chat_ids.append(cid)
+        self.active_chat_id = loaded["active"]
+
+    def chats_meta(self) -> dict:
+        tabs = []
+        for cid in list(self.chat_ids):
+            cs = self.chats.get(cid)
+            if cs is not None:
+                tabs.append({
+                    "id": cs.cid,
+                    "title": cs.title,
+                    "count": len(cs.history),
+                    "busy": cs.turn is not None,
+                })
+        return {"type": "chat_tabs", "active": self.active_chat_id, "tabs": tabs}
+
+    def persist_chats(self):
+        tabs = [self.chats[cid].to_persist_dict() for cid in self.chat_ids if cid in self.chats]
+        proj_state.save_chats(self.root, self.active_chat_id, tabs)
+
+    def promote_chat(self, cs: ChatSession, nb_rel_path: str = "") -> str:
+        real_root = Path(self.root).resolve()
+        folder = self._safe_nb_dir(nb_rel_path)
+        today = dt.date.today().isoformat()
+        slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", cs.title.lower()).strip("-") or "chat"
+        base = f"{today}-{slug}"
+        dest = folder / f"{base}.ipynb"
+        n = 2
+        while dest.exists():
+            dest = folder / f"{base}-{n}.ipynb"
+            n += 1
+        nb_json = nb_export.promote_chat_to_notebook(cs.title, cs.history)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps(nb_json, indent=1) + "\n", encoding="utf-8")
+        self.broadcast({"type": "notebooks", "notebooks": self.list_project_notebooks()})
+        return dest.resolve().relative_to(real_root).as_posix()
 
     def set_agy_tier(self, tier: str | None):
         if tier and tier != self.agy_tier:
@@ -671,7 +756,8 @@ class Hub:
         self.windows.append(w)
         w.send({"type": "hello", "root": self.root, "agents": self.agents_info(),
                 "usage": list(self.usage.values()), "notes": self.get_notes(),
-                "notebooks": self.list_project_notebooks(), "hardware": self.hardware})
+                "notebooks": self.list_project_notebooks(), "hardware": self.hardware,
+                "chat_tabs": self.chats_meta()})
         asyncio.ensure_future(self._refresh_hardware())
 
     # ---- project index & research notes -----------------------------------------
@@ -952,6 +1038,8 @@ class Hub:
                     s.send({"type": "session", "agent": k, "id": None})
                 if collided:
                     s.send({"type": "notice", "text": "Started a fresh conversation for this copy of the notebook."})
+                if path:
+                    s.send({"type": "checkpoints", "checkpoints": proj_state.list_checkpoints(self.root, path)})
             else:
                 s.path = path or s.path
                 s.attach(w, raw_sessions)
@@ -959,6 +1047,8 @@ class Hub:
             await s.close()
         elif t == "path" and s is not None:
             s.path = msg.get("path", s.path)
+            if s.path:
+                s.send({"type": "checkpoints", "checkpoints": proj_state.list_checkpoints(self.root, s.path)})
         elif t == "prompt" and s is not None:
             await s.run_turn(msg)
         elif t == "stop" and s is not None:
@@ -997,32 +1087,125 @@ class Hub:
                 s.send({"type": "forked", "path": fork_rel})
             except Exception as e:  # noqa: BLE001
                 s.send({"type": "notice", "text": f"Fork failed: {e}"})
+        elif t in ("checkpoint_list", "checkpoint_save", "checkpoint_restore", "checkpoint_fork", "checkpoint_delete") and s is not None:
+            if not s.path:
+                return
+            if t == "checkpoint_list":
+                s.send({"type": "checkpoints", "checkpoints": proj_state.list_checkpoints(self.root, s.path)})
+            elif t == "checkpoint_save":
+                nb_payload = msg.get("notebook")
+                if isinstance(nb_payload, dict):
+                    saved, all_ckpts = proj_state.save_checkpoint(
+                        self.root, s.path, nb_payload,
+                        label=str(msg.get("label") or "Checkpoint"),
+                        kind=str(msg.get("kind") or "manual"),
+                    )
+                    s.send({"type": "checkpoints", "saved": saved, "checkpoints": all_ckpts})
+            elif t == "checkpoint_restore":
+                ckpt = proj_state.get_checkpoint(self.root, s.path, str(msg.get("id") or ""))
+                if ckpt is None:
+                    s.send({"type": "notice", "text": "Checkpoint not found."})
+                else:
+                    cur_nb = msg.get("current_notebook")
+                    if isinstance(cur_nb, dict):
+                        proj_state.save_checkpoint(
+                            self.root, s.path, cur_nb,
+                            label="Before restore",
+                            kind="before_restore",
+                        )
+                    s.send({
+                        "type": "checkpoint_data",
+                        "id": ckpt["id"],
+                        "label": ckpt["label"],
+                        "notebook": ckpt["notebook"],
+                        "checkpoints": proj_state.list_checkpoints(self.root, s.path),
+                    })
+            elif t == "checkpoint_fork":
+                ckpt = proj_state.get_checkpoint(self.root, s.path, str(msg.get("id") or ""))
+                if ckpt is None:
+                    s.send({"type": "notice", "text": "Checkpoint not found."})
+                else:
+                    stem = Path(s.path).stem
+                    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(ckpt.get("label") or "ckpt").lower()).strip("-")[:20]
+                    fork_rel = self.fork_notebook(s, ckpt["notebook"], None, msg.get("name") or f"{stem}-{slug}")
+                    s.send({"type": "forked", "path": fork_rel})
+            elif t == "checkpoint_delete":
+                rem = proj_state.delete_checkpoint(self.root, s.path, str(msg.get("id") or ""))
+                s.send({"type": "checkpoints", "checkpoints": rem})
         elif t == "usage_refresh":
             await self._refresh_hardware()
             await self.refresh_agy_quota()
-        elif t in ("chat_attach", "chat_prompt", "chat_stop", "chat_reset", "chat_warm"):
-            cid = msg.get("chat") or "main"
+        elif t in ("chat_attach", "chat_prompt", "chat_stop", "chat_reset", "chat_warm",
+                   "chat_new", "chat_select", "chat_rename", "chat_close", "chat_promote"):
+            cid = msg.get("chat") or self.active_chat_id or "main"
+            if t == "chat_new":
+                new_id = secrets.token_hex(4)
+                n = len(self.chat_ids) + 1
+                while any(self.chats[k].title == f"Chat {n}" for k in self.chat_ids if k in self.chats):
+                    n += 1
+                cs = self.chats[new_id] = ChatSession(self, new_id, w, title=f"Chat {n}")
+                self.chat_ids.append(new_id)
+                self.active_chat_id = new_id
+                self.persist_chats()
+                self.broadcast(self.chats_meta())
+                cs.attach(w)
+                return
+            if t == "chat_select":
+                if cid in self.chats:
+                    self.active_chat_id = cid
+                    self.persist_chats()
+                    self.broadcast(self.chats_meta())
+                    self.chats[cid].attach(w)
+                return
+            if t == "chat_rename":
+                cs = self.chats.get(cid)
+                new_title = str(msg.get("title") or "").strip()[:48]
+                if cs is not None and new_title:
+                    cs.title = new_title
+                    self.persist_chats()
+                    self.broadcast(self.chats_meta())
+                return
+            if t == "chat_close":
+                cs = self.chats.get(cid)
+                if cs is not None:
+                    await cs.close()
+                if cid in self.chat_ids:
+                    self.chat_ids.remove(cid)
+                if not self.chat_ids:
+                    fresh_id = secrets.token_hex(4)
+                    self.chats[fresh_id] = ChatSession(self, fresh_id, w, title="Chat 1")
+                    self.chat_ids.append(fresh_id)
+                if self.active_chat_id not in self.chats:
+                    self.active_chat_id = self.chat_ids[-1]
+                self.persist_chats()
+                self.broadcast(self.chats_meta())
+                self.chats[self.active_chat_id].attach(w)
+                return
             cs = self.chats.get(cid)
+            if cs is None:
+                cs = self.chats[cid] = ChatSession(self, cid, w, title=f"Chat {len(self.chat_ids) + 1}")
+                self.chat_ids.append(cid)
+                self.persist_chats()
             if t == "chat_attach":
-                if cs is None:
-                    cs = self.chats[cid] = ChatSession(self, cid, w)
+                w.send(self.chats_meta())
                 cs.attach(w)
             elif t == "chat_prompt":
-                if cs is None:
-                    cs = self.chats[cid] = ChatSession(self, cid, w)
-                else:
-                    cs.window = w
+                cs.window = w
                 await cs.run_turn(msg)
             elif t == "chat_warm":
-                if cs is None:
-                    cs = self.chats[cid] = ChatSession(self, cid, w)
-                else:
-                    cs.window = w
+                cs.window = w
                 await cs.warm(msg.get("agent") or "claude")
-            elif t == "chat_stop" and cs is not None:
+            elif t == "chat_stop":
                 await cs.stop(msg.get("turn"))
-            elif t == "chat_reset" and cs is not None:
+            elif t == "chat_reset":
                 await cs.reset()
+            elif t == "chat_promote":
+                try:
+                    nb_Session = self.sessions.get(msg.get("nb")) if msg.get("nb") else None
+                    rel = self.promote_chat(cs, nb_Session.path if nb_Session else "")
+                    cs.send({"type": "chat_promoted", "path": rel})
+                except Exception as e:  # noqa: BLE001
+                    cs.send({"type": "chat_notice", "text": f"Couldn't promote chat: {e}"})
         elif t == "focus":
             if w in self.windows:
                 self.windows.remove(w)

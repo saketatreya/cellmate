@@ -1,17 +1,20 @@
 /**
- * Minimal toggleable right-side Research Drawer (Ctrl/Cmd+Shift+L).
- *
- * Sections:
- *  1. Hygiene & Actions — Reproducibility check, Fork branch, Export .md / .py
- *  2. Turns & Outline — jump to headings or requests, fold/expand turns
- *  3. Pinned Results — keep baseline plots/tables visible while scrolling down
- *  4. Project Lab Notes & Notebooks — persistent RESEARCH.md / .cellmate/notes.md
+ * Toggleable right-side Research Drawer (Ctrl/Cmd+Shift+L) organized into 3
+ * focused tabs so it never feels crowded:
+ *  - Fixed Top Bar: Quick Hygiene Actions (Check, Fork, + Checkpoint, Report .md, Script .py) + Audit banner
+ *  - Tab 1 ("Notebook"): Turns & Outline + Checkpoints Timeline (Restore & Fork)
+ *  - Tab 2 ("Inspect"): Live Kernel Variables (expandable stats/sparklines/3-row DF preview) + Pinned Figures & A/B Comparator
+ *  - Tab 3 ("Project"): Project Lab Notes (RESEARCH.md / .cellmate/notes.md) + Project Notebooks
  */
 import { LabIcon } from '@jupyterlab/ui-components';
 import { Widget } from '@lumino/widgets';
 
+import { openComparatorLightbox, renderFigureComparator, visualPins } from './comparator';
 import { Connection } from './connection';
-import { IPinnedItem, el } from './util';
+import { IVarInspection, renderVarDetailCard } from './inspector';
+import { IPinnedItem, IVarEntry, el } from './util';
+
+export type DrawerTab = 'notebook' | 'inspect' | 'project';
 
 export interface IOutlineEntry {
   cellId: string;
@@ -37,6 +40,15 @@ export interface IAuditReport {
   summary: string;
 }
 
+export interface ICheckpointSummary {
+  id: string;
+  label: string;
+  kind: string;
+  at: string;
+  ts: number;
+  cell_count: number;
+}
+
 export interface IDrawerNotebook {
   readonly path: string;
   readonly forkedFrom: string | null;
@@ -52,6 +64,16 @@ export interface IDrawerNotebook {
   jumpToCell(cellId: string): void;
   unpin(pinId: string): void;
   comparePin(pin: IPinnedItem): void;
+  compareTwoPins(pinA: IPinnedItem, pinB: IPinnedItem, where: 'notebook' | 'chat'): void;
+  checkpoints(): ICheckpointSummary[];
+  saveCheckpoint(label?: string): void;
+  restoreCheckpoint(id: string): void;
+  forkCheckpoint(id: string): void;
+  deleteCheckpoint(id: string): void;
+  liveVars(): IVarEntry[];
+  refreshVars(): void;
+  inspectVar(name: string): Promise<IVarInspection | null>;
+  mentionVar(name: string, where: 'notebook' | 'chat'): void;
 }
 
 export const drawerIcon = new LabIcon({
@@ -66,15 +88,36 @@ export const drawerIcon = new LabIcon({
     '</svg>'
 });
 
+const TAB_STORAGE_KEY = 'cellmate:drawer-tab';
+
 export class ResearchDrawer extends Widget {
   private active: IDrawerNotebook | null = null;
+  private currentTab: DrawerTab = 'notebook';
+  private tabBtns: Record<DrawerTab, HTMLButtonElement>;
+  private tabBadges: Record<DrawerTab, HTMLSpanElement>;
+  private tabPanels: Record<DrawerTab, HTMLDivElement>;
+
   private lineageBox: HTMLDivElement;
   private actionsRow: HTMLDivElement;
   private auditBody: HTMLDivElement;
+
+  // Notebook tab
   private outlineBody: HTMLDivElement;
   private foldAllBtn: HTMLButtonElement;
+  private ckptsBody: HTMLDivElement;
+  private ckptsCount: HTMLSpanElement;
+
+  // Inspect tab
+  private varsFilterInput: HTMLInputElement;
+  private varsFilter = '';
+  private varsBody: HTMLDivElement;
+  private varsCount: HTMLSpanElement;
+  private expandedVars = new Set<string>();
+  private comparatorHost: HTMLDivElement;
   private pinsBody: HTMLDivElement;
   private pinsCount: HTMLSpanElement;
+
+  // Project tab
   private notesPathBadge: HTMLSpanElement;
   private notesStatus: HTMLSpanElement;
   private notesEditor: HTMLTextAreaElement;
@@ -92,12 +135,13 @@ export class ResearchDrawer extends Widget {
     for (const ev of ['keydown', 'keyup', 'keypress', 'paste', 'copy', 'cut']) {
       this.node.addEventListener(ev, e => e.stopPropagation());
     }
+    this.loadStoredTab();
 
     const head = el('div', 'mate-drawer-top', 'Research Workbench');
     this.node.append(head);
 
-    // 1. Reproducibility, Branching & Distillation tools
-    const secTools = el('section', 'mate-drawer-sec');
+    // Fixed Quick Hygiene & Distillation bar
+    const secTools = el('section', 'mate-drawer-sec mate-drawer-quick');
     this.lineageBox = el('div', 'mate-drawer-lineage');
     this.lineageBox.hidden = true;
     this.actionsRow = el('div', 'mate-drawer-actions');
@@ -111,6 +155,10 @@ export class ResearchDrawer extends Widget {
     this.actionsRow.append(
       mkBtn('Check', 'Audit top-to-bottom reproducibility, ghost variables, and stale cells', () => this.active?.runAudit()),
       mkBtn('Fork', 'Branch this notebook from the active cell into a new tab', () => this.active?.forkHere()),
+      mkBtn('+ Snapshot', 'Save a restorable checkpoint snapshot of this notebook', () => {
+        this.activateTab('notebook');
+        this.active?.saveCheckpoint();
+      }),
       mkBtn('Report .md', 'Export a clean Markdown research report with extracted figures', () => this.active?.exportNotebook('md')),
       mkBtn('Script .py', 'Export a runnable # %% Python script', () => this.active?.exportNotebook('py'))
     );
@@ -118,7 +166,39 @@ export class ResearchDrawer extends Widget {
     this.auditBody.hidden = true;
     secTools.append(this.lineageBox, this.actionsRow, this.auditBody);
 
-    // 2. Turns & Outline
+    // 3-tab switcher
+    const tabBar = el('div', 'mate-drawer-tabs');
+    this.tabBtns = {
+      notebook: el('button', 'mate-drawer-tab'),
+      inspect: el('button', 'mate-drawer-tab'),
+      project: el('button', 'mate-drawer-tab')
+    };
+    this.tabBadges = {
+      notebook: el('span', 'mate-drawer-tab-badge'),
+      inspect: el('span', 'mate-drawer-tab-badge'),
+      project: el('span', 'mate-drawer-tab-badge')
+    };
+    const labels: Record<DrawerTab, string> = {
+      notebook: 'Notebook',
+      inspect: 'Inspect',
+      project: 'Project'
+    };
+    (['notebook', 'inspect', 'project'] as DrawerTab[]).forEach(t => {
+      const btn = this.tabBtns[t];
+      btn.type = 'button';
+      btn.append(el('span', '', labels[t]), this.tabBadges[t]);
+      this.tabBadges[t].hidden = true;
+      btn.addEventListener('click', () => this.activateTab(t));
+      tabBar.append(btn);
+    });
+
+    this.tabPanels = {
+      notebook: el('div', 'mate-drawer-panel'),
+      inspect: el('div', 'mate-drawer-panel'),
+      project: el('div', 'mate-drawer-panel')
+    };
+
+    // ---- Panel 1: Notebook (Turns & Outline + Checkpoints) -------------------
     const secOutline = el('section', 'mate-drawer-sec');
     const outHdr = el('div', 'mate-drawer-hdr');
     outHdr.append(el('span', 'mate-drawer-title', 'Turns & Outline'));
@@ -130,16 +210,53 @@ export class ResearchDrawer extends Widget {
     this.outlineBody = el('div', 'mate-drawer-list');
     secOutline.append(outHdr, this.outlineBody);
 
-    // 3. Pinned Plots & Results
+    const secCkpts = el('section', 'mate-drawer-sec');
+    const ckptHdr = el('div', 'mate-drawer-hdr');
+    ckptHdr.append(el('span', 'mate-drawer-title', 'Checkpoints'));
+    this.ckptsCount = el('span', 'mate-drawer-badge', '');
+    this.ckptsCount.hidden = true;
+    const saveCkptBtn = el('button', 'mate-link mate-link-strong', '+ Checkpoint');
+    saveCkptBtn.type = 'button';
+    saveCkptBtn.title = 'Save a named checkpoint snapshot (/checkpoint)';
+    saveCkptBtn.addEventListener('click', () => this.active?.saveCheckpoint());
+    ckptHdr.append(this.ckptsCount, saveCkptBtn);
+    this.ckptsBody = el('div', 'mate-drawer-list');
+    secCkpts.append(ckptHdr, this.ckptsBody);
+    this.tabPanels.notebook.append(secOutline, secCkpts);
+
+    // ---- Panel 2: Inspect (Live Variables + Pinned Figures & A/B Comparator) -
+    const secVars = el('section', 'mate-drawer-sec');
+    const varsHdr = el('div', 'mate-drawer-hdr');
+    varsHdr.append(el('span', 'mate-drawer-title', 'Live Variables'));
+    this.varsCount = el('span', 'mate-drawer-badge', '');
+    this.varsCount.hidden = true;
+    const refreshVarsBtn = el('button', 'mate-link', 'Refresh');
+    refreshVarsBtn.type = 'button';
+    refreshVarsBtn.addEventListener('click', () => this.active?.refreshVars());
+    varsHdr.append(this.varsCount, refreshVarsBtn);
+
+    this.varsFilterInput = el('input', 'mate-vars-filter');
+    this.varsFilterInput.type = 'search';
+    this.varsFilterInput.placeholder = 'Filter variables (name, shape, NaN)…';
+    this.varsFilterInput.addEventListener('input', () => {
+      this.varsFilter = this.varsFilterInput.value.trim().toLowerCase();
+      this.renderVariables();
+    });
+    this.varsBody = el('div', 'mate-drawer-list');
+    secVars.append(varsHdr, this.varsFilterInput, this.varsBody);
+
     const secPins = el('section', 'mate-drawer-sec');
     const pinHdr = el('div', 'mate-drawer-hdr');
     pinHdr.append(el('span', 'mate-drawer-title', 'Pinned Results'));
     this.pinsCount = el('span', 'mate-drawer-badge', '');
+    this.pinsCount.hidden = true;
     pinHdr.append(this.pinsCount);
+    this.comparatorHost = el('div', 'mate-ab-host');
     this.pinsBody = el('div', 'mate-drawer-pins');
-    secPins.append(pinHdr, this.pinsBody);
+    secPins.append(pinHdr, this.comparatorHost, this.pinsBody);
+    this.tabPanels.inspect.append(secVars, secPins);
 
-    // 4. Project Lab Notes & Recent Notebooks
+    // ---- Panel 3: Project (Lab Notes + Project Notebooks) --------------------
     const secNotes = el('section', 'mate-drawer-sec');
     const notesHdr = el('div', 'mate-drawer-hdr');
     notesHdr.append(el('span', 'mate-drawer-title', 'Project Lab Notes'));
@@ -147,7 +264,7 @@ export class ResearchDrawer extends Widget {
     this.notesStatus = el('span', 'mate-drawer-saved', '');
     notesHdr.append(this.notesPathBadge, this.notesStatus);
     this.notesEditor = el('textarea', 'mate-notes-editor');
-    this.notesEditor.rows = 7;
+    this.notesEditor.rows = 8;
     this.notesEditor.placeholder =
       'Shared hypotheses, validated hyperparameters, and ruled-out ideas (included in new notebooks)…';
     this.notesEditor.addEventListener('focus', () => {
@@ -172,13 +289,50 @@ export class ResearchDrawer extends Widget {
     nbsHdr.append(refreshBtn);
     this.notebooksBody = el('div', 'mate-drawer-list');
     secNbs.append(nbsHdr, this.notebooksBody);
+    this.tabPanels.project.append(secNotes, secNbs);
 
-    this.node.append(secTools, secOutline, secPins, secNotes, secNbs);
+    const scrollHost = el('div', 'mate-drawer-body');
+    scrollHost.append(this.tabPanels.notebook, this.tabPanels.inspect, this.tabPanels.project);
+
+    this.node.append(secTools, tabBar, scrollHost);
+    this.syncTabsUI();
     this.refresh();
+  }
+
+  activateTab(tab: DrawerTab): void {
+    this.currentTab = tab;
+    try {
+      window.localStorage.setItem(TAB_STORAGE_KEY, tab);
+    } catch {
+      // ignore
+    }
+    this.syncTabsUI();
+    if (tab === 'inspect' && !this.active?.liveVars().length) {
+      this.active?.refreshVars();
+    }
+  }
+
+  private loadStoredTab(): void {
+    try {
+      const saved = window.localStorage.getItem(TAB_STORAGE_KEY);
+      if (saved === 'notebook' || saved === 'inspect' || saved === 'project') {
+        this.currentTab = saved;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private syncTabsUI(): void {
+    (['notebook', 'inspect', 'project'] as DrawerTab[]).forEach(t => {
+      this.tabBtns[t].classList.toggle('mate-active', t === this.currentTab);
+      this.tabPanels[t].hidden = t !== this.currentTab;
+    });
   }
 
   setNotebook(nb: IDrawerNotebook | null): void {
     this.active = nb;
+    this.expandedVars.clear();
     this.refreshNotebook();
     this.refreshNotebooksList();
   }
@@ -191,18 +345,29 @@ export class ResearchDrawer extends Widget {
 
   refreshNotebook(): void {
     this.outlineBody.textContent = '';
+    this.ckptsBody.textContent = '';
+    this.comparatorHost.textContent = '';
     this.pinsBody.textContent = '';
     this.auditBody.textContent = '';
+
     if (!this.active) {
       this.lineageBox.hidden = true;
       this.auditBody.hidden = true;
       this.foldAllBtn.hidden = true;
-      this.pinsCount.textContent = '';
+      this.pinsCount.hidden = true;
+      this.ckptsCount.hidden = true;
+      this.varsCount.hidden = true;
+      this.tabBadges.notebook.hidden = true;
+      this.tabBadges.inspect.hidden = true;
       this.outlineBody.append(el('div', 'mate-drawer-empty', 'Open a notebook to view its turns and outline.'));
+      this.ckptsBody.append(el('div', 'mate-drawer-empty', 'No active notebook.'));
+      this.varsBody.textContent = '';
+      this.varsBody.append(el('div', 'mate-drawer-empty', 'No active notebook.'));
       this.pinsBody.append(el('div', 'mate-drawer-empty', 'No active notebook.'));
       return;
     }
 
+    // Lineage
     const parentPath = this.active.forkedFrom;
     if (parentPath) {
       this.lineageBox.hidden = false;
@@ -216,6 +381,7 @@ export class ResearchDrawer extends Widget {
       this.lineageBox.hidden = true;
     }
 
+    // Reproducibility Audit Banner
     const rep = this.active.auditReport();
     if (!rep) {
       this.auditBody.hidden = true;
@@ -243,6 +409,7 @@ export class ResearchDrawer extends Widget {
       }
     }
 
+    // Turns & Outline
     const foldInfo = this.active.hasFoldableTurns();
     this.foldAllBtn.hidden = !foldInfo.any;
     this.foldAllBtn.textContent = foldInfo.allFolded ? 'Expand turns' : 'Fold turns';
@@ -271,11 +438,83 @@ export class ResearchDrawer extends Widget {
       }
     }
 
+    // Checkpoints Timeline
+    const ckpts = this.active.checkpoints();
+    this.ckptsCount.hidden = ckpts.length === 0;
+    this.ckptsCount.textContent = String(ckpts.length);
+    this.tabBadges.notebook.hidden = ckpts.length === 0;
+    this.tabBadges.notebook.textContent = String(ckpts.length);
+
+    if (!ckpts.length) {
+      this.ckptsBody.append(
+        el(
+          'div',
+          'mate-drawer-empty',
+          'Auto-saved before /clean and multi-cell edits, or save manually with + Checkpoint (/checkpoint).'
+        )
+      );
+    } else {
+      for (const ck of ckpts) {
+        const row = el('div', 'mate-ckpt-card');
+        const top = el('div', 'mate-ckpt-top');
+        const tag = el(
+          'span',
+          'mate-ckpt-kind' + (ck.kind === 'auto' ? ' mate-ckpt-auto' : ''),
+          ck.kind === 'before_restore' ? 'safety' : ck.kind
+        );
+        top.append(tag, el('span', 'mate-ckpt-label', ck.label));
+        const del = el('button', 'mate-link', '×');
+        del.type = 'button';
+        del.title = 'Delete checkpoint';
+        del.addEventListener('click', () => this.active?.deleteCheckpoint(ck.id));
+        top.append(del);
+
+        const bottom = el('div', 'mate-ckpt-foot');
+        bottom.append(el('span', 'mate-ckpt-meta', `${ck.at} · ${ck.cell_count} cells`));
+        const acts = el('div', 'mate-ckpt-actions');
+        const restoreBtn = el('button', 'mate-link mate-link-strong', 'Restore');
+        restoreBtn.type = 'button';
+        restoreBtn.title = 'Restore cells & outputs in-place (auto-saves current state first)';
+        restoreBtn.addEventListener('click', () => this.active?.restoreCheckpoint(ck.id));
+        const forkBtn = el('button', 'mate-link', 'Fork');
+        forkBtn.type = 'button';
+        forkBtn.title = 'Open this snapshot as a new branched .ipynb tab';
+        forkBtn.addEventListener('click', () => this.active?.forkCheckpoint(ck.id));
+        acts.append(restoreBtn, forkBtn);
+        bottom.append(acts);
+
+        row.append(top, bottom);
+        this.ckptsBody.append(row);
+      }
+    }
+
+    // Live Variables
+    this.renderVariables();
+
+    // Pinned Results & A/B Figure Comparator
     const pins = this.active.pins();
-    this.pinsCount.textContent = pins.length ? String(pins.length) : '';
+    this.pinsCount.hidden = pins.length === 0;
+    this.pinsCount.textContent = String(pins.length);
+
+    if (visualPins(pins).length >= 2) {
+      const comp = renderFigureComparator(pins, {
+        onExpand: (aId, bId, mode) =>
+          openComparatorLightbox(pins, {
+            initialA: aId,
+            initialB: bId,
+            initialMode: mode,
+            onAskCompare: (a, b, where) => this.active?.compareTwoPins(a, b, where)
+          }),
+        onAskCompare: (a, b, where) => this.active?.compareTwoPins(a, b, where)
+      });
+      if (comp) {
+        this.comparatorHost.append(comp);
+      }
+    }
+
     if (!pins.length) {
       this.pinsBody.append(
-        el('div', 'mate-drawer-empty', 'Click Pin under any figure or output to keep it visible while scrolling.')
+        el('div', 'mate-drawer-empty', 'Click Pin under any figure or output to keep it visible and compare A/B.')
       );
     } else {
       for (const pin of pins) {
@@ -314,6 +553,110 @@ export class ResearchDrawer extends Widget {
         this.pinsBody.append(card);
       }
     }
+
+    // Update Inspect tab badge (! if NaN/Inf present, else pin count or var count)
+    const vars = this.active.liveVars();
+    const hasNan = vars.some(v => v.detail.includes('[HAS NaN!]') || v.detail.includes('[HAS Inf!]'));
+    if (hasNan) {
+      this.tabBadges.inspect.hidden = false;
+      this.tabBadges.inspect.textContent = '!';
+      this.tabBadges.inspect.classList.add('mate-warn');
+    } else if (pins.length > 0) {
+      this.tabBadges.inspect.hidden = false;
+      this.tabBadges.inspect.textContent = String(pins.length);
+      this.tabBadges.inspect.classList.remove('mate-warn');
+    } else {
+      this.tabBadges.inspect.hidden = true;
+      this.tabBadges.inspect.classList.remove('mate-warn');
+    }
+  }
+
+  private renderVariables(): void {
+    this.varsBody.textContent = '';
+    if (!this.active) {
+      return;
+    }
+    const all = this.active.liveVars();
+    this.varsCount.hidden = all.length === 0;
+    this.varsCount.textContent = String(all.length);
+    this.varsFilterInput.hidden = all.length < 3 && !this.varsFilter;
+
+    if (!all.length) {
+      this.varsBody.append(
+        el('div', 'mate-drawer-empty', 'Run a code cell to inspect live tensors, arrays, and DataFrames.')
+      );
+      return;
+    }
+    const filtered = this.varsFilter
+      ? all.filter(
+          v =>
+            v.name.toLowerCase().includes(this.varsFilter) ||
+            v.detail.toLowerCase().includes(this.varsFilter)
+        )
+      : all;
+
+    if (!filtered.length) {
+      this.varsBody.append(el('div', 'mate-drawer-empty', 'No matching variables.'));
+      return;
+    }
+
+    for (const v of filtered) {
+      const wrap = el('div', 'mate-var-row-wrap');
+      const row = el('div', 'mate-var-row');
+      const hasAlert = v.detail.includes('[HAS NaN!]') || v.detail.includes('[HAS Inf!]');
+      const toggleBtn = el('button', 'mate-var-toggle', this.expandedVars.has(v.name) ? '▾' : '▸');
+      toggleBtn.type = 'button';
+      const nameSpan = el('span', 'mate-var-row-name' + (hasAlert ? ' mate-warn' : ''), v.name);
+      const detSpan = el('span', 'mate-var-row-det', v.detail);
+      const mentionBtn = el('button', 'mate-link', '@');
+      mentionBtn.type = 'button';
+      mentionBtn.title = `Insert @${v.name} into the ask line`;
+      mentionBtn.addEventListener('click', e => {
+        e.stopPropagation();
+        this.active?.mentionVar(v.name, 'notebook');
+      });
+      row.append(toggleBtn, nameSpan, detSpan, mentionBtn);
+
+      const detailBox = el('div', 'mate-var-expanded');
+      detailBox.hidden = !this.expandedVars.has(v.name);
+
+      const loadExpanded = () => {
+        detailBox.textContent = 'Inspecting…';
+        void this.active?.inspectVar(v.name).then(info => {
+          detailBox.textContent = '';
+          if (!info) {
+            detailBox.append(el('div', 'mate-drawer-empty', v.detail));
+            return;
+          }
+          detailBox.append(
+            renderVarDetailCard(info, {
+              onMention: () => this.active?.mentionVar(v.name, 'notebook'),
+              onChat: () => this.active?.mentionVar(v.name, 'chat')
+            })
+          );
+        });
+      };
+
+      if (this.expandedVars.has(v.name)) {
+        loadExpanded();
+      }
+
+      row.addEventListener('click', () => {
+        if (this.expandedVars.has(v.name)) {
+          this.expandedVars.delete(v.name);
+          toggleBtn.textContent = '▸';
+          detailBox.hidden = true;
+        } else {
+          this.expandedVars.add(v.name);
+          toggleBtn.textContent = '▾';
+          detailBox.hidden = false;
+          loadExpanded();
+        }
+      });
+
+      wrap.append(row, detailBox);
+      this.varsBody.append(wrap);
+    }
   }
 
   refreshNotes(): void {
@@ -325,7 +668,7 @@ export class ResearchDrawer extends Widget {
 
   refreshNotebooksList(): void {
     this.notebooksBody.textContent = '';
-    const list = this.conn.notebooks.slice(0, 10);
+    const list = this.conn.notebooks.slice(0, 12);
     if (!list.length) {
       this.notebooksBody.append(el('div', 'mate-drawer-empty', 'No saved notebooks yet.'));
       return;

@@ -18,12 +18,20 @@ import { AskLine } from './askline';
 import { agentLabel, agentOf, IChoice, modelName, modelOf } from './catalog';
 import { Connection, Msg } from './connection';
 import { lineDiff } from './diff';
-import { IDrawerNotebook, IAuditReport, IOutlineEntry } from './drawer';
+import { IAuditReport, ICheckpointSummary, IDrawerNotebook, IOutlineEntry } from './drawer';
+import {
+  IVarInspection,
+  VariableHoverController,
+  buildInspectVarCode,
+  parseInspectOutput
+} from './inspector';
 import { IMentionCandidate, extractCellReferences, parseSlashSubmission } from './mentions';
 import { hideDiff, showDiff } from './mergediff';
 import { openModelMenu } from './modelmenu';
+import { SelectionAskController } from './selection';
 import {
   ICCMeta,
+  ICellTelemetry,
   IDeletedCell,
   IImageAttachment,
   IMovedCell,
@@ -32,6 +40,8 @@ import {
   KEY,
   VARS_CODE,
   el,
+  formatDuration,
+  formatTelemetryPill,
   meta,
   outputsText,
   parseVarsOutput,
@@ -47,6 +57,7 @@ export interface ISettings {
   agyEffort: string;
   askBefore: Record<string, boolean>;
   suggestRename: boolean;
+  notifyLongRunsSeconds: number;
 }
 
 export const DEFAULT_SETTINGS: ISettings = {
@@ -56,8 +67,29 @@ export const DEFAULT_SETTINGS: ISettings = {
   agyModel: '',
   agyEffort: '',
   askBefore: { shell: true, delete: true, install: true, overwrite: true, editMyCells: true },
-  suggestRename: true
+  suggestRename: true,
+  notifyLongRunsSeconds: 20
 };
+
+const CUDA_PEAK_CODE = `
+def __cc_cuda_mem():
+    import sys
+    torch = sys.modules.get("torch")
+    if torch is not None:
+        try:
+            if torch.cuda.is_available():
+                idx = torch.cuda.current_device()
+                cur = torch.cuda.memory_allocated(idx) / (1024 ** 3)
+                peak = torch.cuda.max_memory_allocated(idx) / (1024 ** 3)
+                torch.cuda.reset_peak_memory_stats(idx)
+                print(f"__CC_VRAM__:{cur:.3f},{peak:.3f}")
+        except Exception:
+            pass
+try:
+    __cc_cuda_mem()
+finally:
+    globals().pop("__cc_cuda_mem", None)
+`;
 
 const RISK: Record<string, string> = {
   shell: 'runs a shell command',
@@ -135,6 +167,7 @@ class Turn {
   stopping = false;
   executing = false;
   waiting = false;
+  autoCheckpointed = false;
   approvals = new Set<() => void>();
   tools: Promise<void> = Promise.resolve();
 }
@@ -160,6 +193,7 @@ export interface IHostHooks {
   openDoc?: (path: string) => void;
   toggleDrawer?: () => void;
   openChat?: (initialPrompt?: string) => void;
+  prefillChat?: (text: string, images?: IImageAttachment[]) => void;
 }
 
 export class NotebookAgent implements IDrawerNotebook {
@@ -193,6 +227,34 @@ export class NotebookAgent implements IDrawerNotebook {
     window.addEventListener('focus', this.onWindowFocus);
     document.addEventListener('visibilitychange', this.onWindowFocus);
 
+    this.onPanelKeyDown = (e: KeyboardEvent) => this.handlePanelKeyDown(e);
+    this.panel.node.addEventListener('keydown', this.onPanelKeyDown, true);
+
+    this.selectionCtrl = new SelectionAskController(this.panel.content.node, {
+      resolveCellId: node => this.resolveCellFromNode(node),
+      askInline: (cellId, quoted, image) => {
+        const cell = this.cellById(cellId);
+        this.openInline(cell, {
+          text: quoted ? `${quoted}\n\n` : '',
+          images: image ? [image] : []
+        });
+      },
+      askChat: (_cellId, cellNum, quoted, image) => {
+        const parts: string[] = [`@[${cellNum}]`];
+        if (quoted) {
+          parts.push(quoted);
+        }
+        this.hooks.prefillChat?.(parts.join('\n') + '\n\n', image ? [image] : []);
+      }
+    });
+
+    this.hoverCtrl = new VariableHoverController(this.panel.content.node, {
+      knownVarNames: () => new Set(this.cachedVars.map(v => v.name)),
+      inspectVar: name => this.inspectVar(name),
+      mentionInNotebook: name => this.mentionVar(name, 'notebook'),
+      askInChat: name => this.mentionVar(name, 'chat')
+    });
+
     this.unsubscribe = conn.onNotebook(this.nbid, m => this.onMessage(m));
     NotebookActions.executed.connect(this.onExecuted, this);
     NotebookActions.executionScheduled.connect(this.onScheduled, this);
@@ -220,6 +282,7 @@ export class NotebookAgent implements IDrawerNotebook {
       this.decorateAll();
       this.showChoice();
       this.onChanged();
+      void this.refreshVarsAsync();
       if (this.conn.connected) {
         this.attachToServer();
       }
@@ -723,6 +786,19 @@ export class NotebookAgent implements IDrawerNotebook {
         Notification.success(`Branched to ${m.path}`, { autoClose: 4000 });
         this.hooks.openDoc?.(m.path);
         return;
+      case 'checkpoints':
+        this.checkpointList = Array.isArray(m.checkpoints) ? m.checkpoints : [];
+        if (m.saved && m.saved.kind === 'manual') {
+          Notification.success(`Saved checkpoint “${m.saved.label}”`, { autoClose: 3000 });
+        }
+        this.onChanged();
+        return;
+      case 'checkpoint_data':
+        if (Array.isArray(m.checkpoints)) {
+          this.checkpointList = m.checkpoints;
+        }
+        this.applyRestoredCheckpoint(m.notebook, m.label || 'Checkpoint');
+        return;
     }
     if (m.type === 'tool' && m.chat_ro) {
       void this.runReadOnlyChatTool(m);
@@ -794,6 +870,10 @@ export class NotebookAgent implements IDrawerNotebook {
   private handleImmediateSlash(cmd: string, rest: string): boolean {
     if (cmd === 'chat') {
       this.hooks.openChat?.(rest || undefined);
+      return true;
+    }
+    if (cmd === 'checkpoint') {
+      this.saveCheckpoint(rest || undefined);
       return true;
     }
     if (cmd === 'drawer') {
@@ -1121,12 +1201,20 @@ export class NotebookAgent implements IDrawerNotebook {
   }
 
   /** Ctrl/Cmd+K: ask about the active (or selected) cell(s), on a line opened in the cell. */
-  openInline(cell?: Cell | null): void {
+  openInline(cell?: Cell | null, prefill?: { text?: string; images?: IImageAttachment[] }): void {
     const selected = cell
       ? [cell]
       : this.nb.widgets.filter(w => this.nb.isSelectedOrActive(w) && meta(w).role !== 'prompt');
     const c = selected.length ? selected[selected.length - 1] : (cell ?? this.nb.activeCell);
     if (!c) {
+      if (prefill?.text || prefill?.images?.length) {
+        if (prefill.images?.length) {
+          prefill.images.forEach(img => this.askLine.addImageAttachment(img));
+        }
+        if (prefill.text) {
+          this.askLine.setText((this.askLine.text ? `${this.askLine.text}\n\n` : '') + prefill.text);
+        }
+      }
       return this.focusEnd();
     }
     if (meta(c).role === 'prompt') {
@@ -1134,7 +1222,7 @@ export class NotebookAgent implements IDrawerNotebook {
     }
     const host = this.slot(c, 'header');
     if (!host) {
-      void c.ready.then(() => this.openInline(c));
+      void c.ready.then(() => this.openInline(c, prefill));
       return;
     }
     this.closeInline(false);
@@ -1159,6 +1247,12 @@ export class NotebookAgent implements IDrawerNotebook {
       this.history
     );
     line.setSelectedCount(attached.length);
+    if (prefill?.images?.length) {
+      line.setImages(prefill.images);
+    }
+    if (prefill?.text) {
+      line.setText(prefill.text);
+    }
     Widget.attach(line, host, host.firstChild as HTMLElement | null);
     this.inline = { line, cellId: id };
     c.addClass('mate-asking');
@@ -1226,6 +1320,9 @@ export class NotebookAgent implements IDrawerNotebook {
   private onScheduled(_: any, args: { notebook: any; cell: Cell }): void {
     if (args.notebook === this.nb) {
       this.batchFor().count++;
+      if (args.cell.model.type === 'code') {
+        this.startCellTiming(args.cell.model.id);
+      }
     }
   }
 
@@ -1249,12 +1346,15 @@ export class NotebookAgent implements IDrawerNotebook {
     if (cell.model.type === 'code') {
       this.executedSource.set(cell.model.id, cell.model.sharedModel.getSource().trim());
       this.staleCells.delete(cell.model.id);
+      void this.finishCellTiming(cell as CodeCell, true);
       this.updateOutputActions(cell as CodeCell);
     }
     this.changed.delete(cell.model.id);
     this.slot(cell, 'footer')?.querySelector(':scope > .mate-changed')?.remove();
     this.ranSince.add(cell.model.id);
     this.varsCachedAt = 0;
+    this.inspectCache.clear();
+    this.scheduleVarsRefresh();
   }
 
   private flushBatch(b: { count: number; prompts: { cell: Cell; active: boolean }[] }): void {
@@ -1500,6 +1600,7 @@ export class NotebookAgent implements IDrawerNotebook {
     if (!sc.session?.kernel) {
       return { status: 'failed', note: 'This notebook has no kernel running, so nothing can run. Ask the researcher to start one.' };
     }
+    this.startCellTiming(cell.model.id);
     t.executing = true;
     this.renderLive();
     let reply: KernelMessage.IExecuteReplyMsg | void = undefined;
@@ -1510,6 +1611,9 @@ export class NotebookAgent implements IDrawerNotebook {
     } finally {
       t.executing = false;
       this.varsCachedAt = 0;
+      this.inspectCache.clear();
+      void this.finishCellTiming(cell, false);
+      this.scheduleVarsRefresh();
     }
     const outputs = cell.model.outputs.toJSON() as any[];
     cell.model.id && this.executedSource.set(cell.model.id, cell.model.sharedModel.getSource().trim());
@@ -1575,6 +1679,10 @@ export class NotebookAgent implements IDrawerNotebook {
     }
     const before = cell.model.sharedModel.getSource();
     const mine = t.created.includes(cid);
+    if (!mine && !t.autoCheckpointed) {
+      t.autoCheckpointed = true;
+      this.saveCheckpoint(`Before: ${t.text.slice(0, 36)}`, 'auto');
+    }
     const needs = this.needsOk(risks);
     const review = (!mine && this.settings().askBefore.editMyCells !== false) || needs.length > 0;
     const firstEdit = !mine && !(cid in t.edits);
@@ -1660,6 +1768,10 @@ export class NotebookAgent implements IDrawerNotebook {
     }
     const mine = t.created.includes(cid);
     if (!mine) {
+      if (!t.autoCheckpointed) {
+        t.autoCheckpointed = true;
+        this.saveCheckpoint(`Before: ${t.text.slice(0, 36)}`, 'auto');
+      }
       this.ensureRequest(t);
       if (this.settings().askBefore.editMyCells !== false) {
         const who = agentLabel(this.conn.agents, t.agent);
@@ -1715,6 +1827,10 @@ export class NotebookAgent implements IDrawerNotebook {
       return { status: 'ok', cell_id: cid };
     }
     if (!t.created.includes(cid) && !t.moved.some(m => m.id === cid)) {
+      if (!t.autoCheckpointed) {
+        t.autoCheckpointed = true;
+        this.saveCheckpoint(`Before: ${t.text.slice(0, 36)}`, 'auto');
+      }
       t.moved.push({ id: cid, fromIndex });
     }
     const toIndex = afterIdx < 0 ? 0 : fromIndex > afterIdx ? afterIdx + 1 : afterIdx;
@@ -1748,7 +1864,11 @@ export class NotebookAgent implements IDrawerNotebook {
 
       const chips = el('div', 'mate-chips');
       const selected = new Set<string>();
+      const chipBtns: HTMLButtonElement[] = [];
       const done = (res: IToolResult) => {
+        if (this.activeQuestion?.owner === bar) {
+          this.activeQuestion = null;
+        }
         bar.remove();
         hostCell.removeClass('mate-waiting');
         t.approvals.delete(cancel);
@@ -1763,10 +1883,12 @@ export class NotebookAgent implements IDrawerNotebook {
       hostCell.addClass('mate-waiting');
       this.setTabBadge('waiting');
 
-      for (const rawOpt of options.slice(0, 6)) {
+      options.slice(0, 6).forEach((rawOpt, idx) => {
         const label = String(rawOpt);
-        const chip = el('button', 'mate-choice-chip', label);
+        const chip = el('button', 'mate-choice-chip');
         chip.type = 'button';
+        chip.title = `Press ${idx + 1} to pick`;
+        chip.append(el('span', 'mate-chip-key', String(idx + 1)), el('span', '', label));
         chip.addEventListener('click', () => {
           if (!allowMultiple) {
             done({ status: 'ok', answer: label });
@@ -1780,8 +1902,20 @@ export class NotebookAgent implements IDrawerNotebook {
             chip.classList.add('mate-selected');
           }
         });
+        chipBtns.push(chip);
         chips.append(chip);
-      }
+      });
+      this.activeQuestion = {
+        owner: bar,
+        pick: idx => {
+          const btn = chipBtns[idx];
+          if (!btn) {
+            return false;
+          }
+          btn.click();
+          return true;
+        }
+      };
       bar.append(chips);
 
       const customRow = el('div', 'mate-bar-actions');
@@ -1888,8 +2022,14 @@ export class NotebookAgent implements IDrawerNotebook {
     await cell.ready;
     return new Promise(resolve => {
       const row = el('div', 'mate-bar-actions');
-      const ok = el('button', 'mate-btn mate-btn-primary', yes);
-      const skip = el('button', 'mate-btn', no);
+      const ok = el('button', 'mate-btn mate-btn-primary');
+      ok.type = 'button';
+      ok.title = 'Shortcut: Alt+Enter (or Ctrl/Cmd+Enter inside this cell)';
+      ok.append(el('span', '', yes), el('span', 'mate-btn-kbd', 'Alt+↵'));
+      const skip = el('button', 'mate-btn');
+      skip.type = 'button';
+      skip.title = 'Shortcut: Alt+Backspace';
+      skip.append(el('span', '', no), el('span', 'mate-btn-kbd', 'Alt+⌫'));
       const reason = el('input', 'mate-reason');
       reason.placeholder = 'Why not? (optional, goes to the agent)';
       row.append(ok, skip, reason);
@@ -1899,6 +2039,9 @@ export class NotebookAgent implements IDrawerNotebook {
         bar.addEventListener(ev, e => e.stopPropagation());
       }
       const done = (d: IDecision) => {
+        if (this.activeApproval?.owner === bar) {
+          this.activeApproval = null;
+        }
         bar.remove();
         cell.removeClass('mate-waiting');
         t.approvals.delete(cancel);
@@ -1912,12 +2055,15 @@ export class NotebookAgent implements IDrawerNotebook {
       t.waiting = true;
       cell.addClass('mate-waiting');
       this.setTabBadge('waiting');
-      ok.addEventListener('click', () => done({ ok: true, reason: '' }));
-      skip.addEventListener('click', () => done({ ok: false, reason: reason.value.trim() }));
+      const acceptFn = () => done({ ok: true, reason: '' });
+      const rejectFn = () => done({ ok: false, reason: reason.value.trim() });
+      this.activeApproval = { owner: bar, cellId: cell.model.id, accept: acceptFn, reject: rejectFn };
+      ok.addEventListener('click', acceptFn);
+      skip.addEventListener('click', rejectFn);
       reason.addEventListener('keydown', e => {
-        if (e.key === 'Enter') {
+        if (e.key === 'Enter' && !e.altKey) {
           e.preventDefault();
-          done({ ok: false, reason: reason.value.trim() });
+          rejectFn();
         }
       });
       const host = this.slot(cell, where) ?? cell.node;
@@ -2047,6 +2193,12 @@ export class NotebookAgent implements IDrawerNotebook {
     const backgrounded = document.visibilityState !== 'visible' || !document.hasFocus();
     if (backgrounded) {
       this.setTabBadge(m.status === 'error' ? 'error' : 'done');
+      this.maybeDesktopNotify(
+        m.status === 'error' ? `${agentLabel(this.conn.agents, t.agent)} stopped` : `${agentLabel(this.conn.agents, t.agent)} finished`,
+        `${this.title} (${formatDuration(elapsed * 1000)}): ${t.text.slice(0, 90)}`,
+        elapsed * 1000,
+        prompt ?? undefined
+      );
     } else {
       this.setTabBadge(null);
     }
@@ -2252,9 +2404,415 @@ export class NotebookAgent implements IDrawerNotebook {
   }
 
   fixReproducibility(): void {
+    this.saveCheckpoint('Before /clean reproducibility fix', 'auto');
     void this.ask(
       'Call check_reproducibility() and fix the reported reproducibility and hidden-state issues so this notebook runs cleanly top to bottom.'
     );
+  }
+
+  // ---- checkpoints, live variable inspector & A/B pin comparison --------------
+
+  checkpoints(): ICheckpointSummary[] {
+    return this.checkpointList;
+  }
+
+  saveCheckpoint(label?: string, kind: 'manual' | 'auto' = 'manual'): void {
+    const nbJson = (this.nb.model as any)?.toJSON?.();
+    if (!nbJson || !this.path) {
+      return;
+    }
+    if (kind === 'manual' && !label) {
+      const defaultName = `Snapshot (${this.nb.widgets.length} cells)`;
+      void InputDialog.getText({
+        title: 'Save notebook checkpoint',
+        label: 'Checkpoint label:',
+        text: defaultName
+      }).then(r => {
+        if (r.button.accept && r.value?.trim()) {
+          this.conn.send({
+            type: 'checkpoint_save',
+            nb: this.nbid,
+            label: r.value.trim(),
+            kind: 'manual',
+            notebook: (this.nb.model as any)?.toJSON?.()
+          });
+        }
+      });
+      return;
+    }
+    this.conn.send({
+      type: 'checkpoint_save',
+      nb: this.nbid,
+      label: label || 'Checkpoint',
+      kind,
+      notebook: nbJson
+    });
+  }
+
+  restoreCheckpoint(id: string): void {
+    if (this.turn) {
+      Notification.info('Stop the running agent turn before restoring a checkpoint.', { autoClose: 4000 });
+      return;
+    }
+    const curNb = (this.nb.model as any)?.toJSON?.();
+    this.conn.send({
+      type: 'checkpoint_restore',
+      nb: this.nbid,
+      id,
+      current_notebook: curNb
+    });
+  }
+
+  forkCheckpoint(id: string): void {
+    this.conn.send({ type: 'checkpoint_fork', nb: this.nbid, id });
+  }
+
+  deleteCheckpoint(id: string): void {
+    this.conn.send({ type: 'checkpoint_delete', nb: this.nbid, id });
+  }
+
+  private applyRestoredCheckpoint(nbData: any, label: string): void {
+    if (!nbData || !Array.isArray(nbData.cells) || !this.nb.model) {
+      return;
+    }
+    const savedCells = nbData.cells.length
+      ? nbData.cells
+      : [{ cell_type: 'code', source: '', metadata: {}, outputs: [], execution_count: null }];
+    const sm = this.nb.model.sharedModel;
+
+    this.nb.deselectAll();
+    this.nb.activeCellIndex = 0;
+
+    // Insert a temporary guard cell at index 0 so `sm.cells` never empties to 0
+    // (avoiding Yjs `Length exceeded!` in JupyterLab's activeCell observers)
+    // while clearing all old cell IDs before re-inserting restored cells.
+    sm.insertCell(0, { cell_type: 'code', source: '' });
+    while (sm.cells.length > 1) {
+      sm.deleteCell(sm.cells.length - 1);
+    }
+    savedCells.forEach((c: any, idx: number) => {
+      const src = Array.isArray(c.source) ? c.source.join('') : String(c.source || '');
+      const spec: any = {
+        cell_type: c.cell_type || 'code',
+        source: src,
+        metadata: c.metadata || {}
+      };
+      if (c.id) {
+        spec.id = c.id;
+      }
+      if (c.attachments) {
+        spec.attachments = c.attachments;
+      }
+      if (spec.cell_type === 'code') {
+        spec.execution_count = c.execution_count ?? null;
+        spec.outputs = Array.isArray(c.outputs) ? c.outputs : [];
+      }
+      sm.insertCell(idx + 1, spec);
+    });
+    sm.deleteCell(0);
+    this.nb.activeCellIndex = 0;
+
+    this.staleCells.clear();
+    this.executedSource.clear();
+    this.nb.widgets.forEach((w, idx) => {
+      const orig = savedCells[idx];
+      if (w.model.type === 'markdown') {
+        (w as MarkdownCell).rendered = true;
+      } else if (w.model.type === 'code') {
+        const cm = (w as CodeCell).model;
+        if (orig && Array.isArray(orig.outputs) && cm.outputs.length === 0 && orig.outputs.length > 0) {
+          cm.outputs.fromJSON(orig.outputs);
+        }
+        if (orig && orig.execution_count !== undefined && cm.executionCount === null) {
+          cm.executionCount = orig.execution_count;
+        }
+        if (cm.executionCount !== null) {
+          this.executedSource.set(w.model.id, w.model.sharedModel.getSource().trim());
+        }
+      }
+    });
+    this.decorateAll();
+    this.onChanged();
+    Notification.success(`Restored “${label}” (previous state saved in Checkpoints).`, { autoClose: 4500 });
+  }
+
+  liveVars(): IVarEntry[] {
+    return this.cachedVars;
+  }
+
+  refreshVars(): void {
+    void this.refreshVarsAsync(true);
+  }
+
+  private scheduleVarsRefresh(): void {
+    if (this.varsRefreshTimer !== null) {
+      window.clearTimeout(this.varsRefreshTimer);
+    }
+    this.varsRefreshTimer = window.setTimeout(() => {
+      this.varsRefreshTimer = null;
+      void this.refreshVarsAsync(true);
+    }, 350);
+  }
+
+  private async refreshVarsAsync(force = false): Promise<void> {
+    const k = this.panel.sessionContext.session?.kernel ?? null;
+    if (!k || k.status !== 'idle') {
+      return;
+    }
+    if (!force && Date.now() - this.varsCachedAt < 2500) {
+      return;
+    }
+    const raw = await this.variables(k);
+    if (raw !== null) {
+      this.cachedVars = parseVarsOutput(raw).vars;
+      this.varsCachedAt = Date.now();
+      this.onChanged();
+    }
+  }
+
+  async inspectVar(name: string): Promise<IVarInspection | null> {
+    const cached = this.inspectCache.get(name);
+    if (cached) {
+      return cached;
+    }
+    const k = this.panel.sessionContext.session?.kernel ?? null;
+    if (!k || this.turn?.executing) {
+      return null;
+    }
+    const code = buildInspectVarCode(name);
+    const out = await this.silentExecText(k, code, 3500);
+    if (!out) {
+      return null;
+    }
+    const parsed = parseInspectOutput(out);
+    if (parsed) {
+      this.inspectCache.set(name, parsed);
+    }
+    return parsed;
+  }
+
+  mentionVar(name: string, where: 'notebook' | 'chat'): void {
+    if (where === 'chat') {
+      this.hooks.prefillChat?.(`@${name} `);
+      return;
+    }
+    const cur = this.askLine.text;
+    const token = `@${name} `;
+    if (!cur.includes(`@${name}`)) {
+      this.askLine.setText((cur ? `${cur} ` : '') + token);
+    }
+    this.focusEnd();
+  }
+
+  compareTwoPins(pinA: IPinnedItem, pinB: IPinnedItem, where: 'notebook' | 'chat'): void {
+    const imgs: IImageAttachment[] = [];
+    const refs: string[] = [];
+    for (const [tag, pin] of [['A', pinA], ['B', pinB]] as const) {
+      const cell = this.cellById(pin.cellId);
+      if (cell) {
+        const idx = this.nb.widgets.indexOf(cell);
+        const num =
+          cell.model.type === 'code' && (cell as CodeCell).model.executionCount
+            ? (cell as CodeCell).model.executionCount
+            : idx + 1;
+        refs.push(`@[${num}]`);
+      }
+      if (
+        pin.kind === 'image' &&
+        (pin.mime === 'image/png' || pin.mime === 'image/jpeg' || pin.mime === 'image/webp')
+      ) {
+        imgs.push({
+          name: `${tag}-${pin.label.replace(/[^a-zA-Z0-9._-]+/g, '_')}.png`,
+          media_type: pin.mime,
+          data: pin.content
+        });
+      }
+    }
+    const promptPrefix = `Compare Figure A (${pinA.label}) vs Figure B (${pinB.label}) ${refs.join(' ')}: `;
+    if (where === 'chat') {
+      this.hooks.prefillChat?.(promptPrefix, imgs);
+    } else {
+      imgs.forEach(img => this.askLine.addImageAttachment(img));
+      this.askLine.setText(promptPrefix);
+      this.focusEnd();
+    }
+  }
+
+  private silentExecText(k: Kernel.IKernelConnection, code: string, timeoutMs = 3000): Promise<string | null> {
+    return new Promise(resolve => {
+      let text = '';
+      const timer = window.setTimeout(() => resolve(null), timeoutMs);
+      try {
+        const f = k.requestExecute({ code, silent: false, store_history: false, allow_stdin: false });
+        f.onIOPub = msg => {
+          if (msg.header.msg_type === 'stream') {
+            text += (msg.content as any).text;
+          }
+        };
+        void f.done.then(
+          () => {
+            window.clearTimeout(timer);
+            resolve(text);
+          },
+          () => {
+            window.clearTimeout(timer);
+            resolve(null);
+          }
+        );
+      } catch {
+        window.clearTimeout(timer);
+        resolve(null);
+      }
+    });
+  }
+
+  private resolveCellFromNode(node: Node): { cellId: string; cellNum: number } | null {
+    const elNode = node.nodeType === Node.ELEMENT_NODE ? (node as HTMLElement) : node.parentElement;
+    const cellDom = elNode?.closest('.jp-Cell');
+    if (!cellDom) {
+      return null;
+    }
+    const idx = this.nb.widgets.findIndex(w => w.node === cellDom);
+    if (idx < 0) {
+      return null;
+    }
+    const w = this.nb.widgets[idx];
+    const num =
+      w.model.type === 'code' && (w as CodeCell).model.executionCount
+        ? Number((w as CodeCell).model.executionCount)
+        : idx + 1;
+    return { cellId: w.model.id, cellNum: num };
+  }
+
+  private handlePanelKeyDown(e: KeyboardEvent): void {
+    if (this.activeApproval) {
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.activeApproval.accept();
+        return;
+      }
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'Backspace') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.activeApproval.reject();
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key === 'Enter') {
+        const waitingCell = this.cellById(this.activeApproval.cellId);
+        if (waitingCell && e.target instanceof Node && waitingCell.node.contains(e.target)) {
+          e.preventDefault();
+          e.stopPropagation();
+          this.activeApproval.accept();
+          return;
+        }
+      }
+    }
+    if (this.activeQuestion && !e.altKey && !e.ctrlKey && !e.metaKey && /^[1-6]$/.test(e.key)) {
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName;
+      if (tag !== 'INPUT' && tag !== 'TEXTAREA' && !targetEl?.closest('.cm-editor')) {
+        if (this.activeQuestion.pick(Number(e.key) - 1)) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }
+    }
+  }
+
+  private startCellTiming(cellId: string): void {
+    if (!this.execStarts.has(cellId)) {
+      this.execStarts.set(cellId, {
+        t0: performance.now(),
+        baseVramGb: this.conn.hardware.gpus?.[0]?.vram_used_gb
+      });
+    }
+    const thresh = this.settings().notifyLongRunsSeconds;
+    if (
+      thresh > 0 &&
+      !this.notificationAsked &&
+      typeof window.Notification !== 'undefined' &&
+      window.Notification.permission === 'default'
+    ) {
+      this.notificationAsked = true;
+      try {
+        void window.Notification.requestPermission();
+      } catch {
+        // ignore headless / denied environments
+      }
+    }
+  }
+
+  private async finishCellTiming(cell: CodeCell, notifyIfLong: boolean): Promise<void> {
+    const start = this.execStarts.get(cell.model.id);
+    if (!start) {
+      return;
+    }
+    this.execStarts.delete(cell.model.id);
+    const duration_ms = Math.max(1, Math.round(performance.now() - start.t0));
+    const telemetry: ICellTelemetry = { duration_ms };
+
+    const k = this.panel.sessionContext.session?.kernel ?? null;
+    if (k && k.status === 'idle') {
+      const out = await this.silentExecText(k, CUDA_PEAK_CODE, 1500);
+      if (out) {
+        const m = /__CC_VRAM__:([\d.]+),([\d.]+)/.exec(out);
+        if (m) {
+          const curGb = Number(m[1]);
+          const peakGb = Number(m[2]);
+          if (peakGb > 0.01) {
+            telemetry.peak_vram_gb = Math.round(peakGb * 10) / 10;
+            if (typeof start.baseVramGb === 'number') {
+              telemetry.delta_vram_gb = Math.round((curGb - start.baseVramGb) * 10) / 10;
+            }
+          }
+        }
+      }
+    }
+    if (telemetry.peak_vram_gb === undefined && this.conn.hardware.gpus?.length) {
+      const nowVram = this.conn.hardware.gpus[0].vram_used_gb;
+      if (typeof start.baseVramGb === 'number' && Math.abs(nowVram - start.baseVramGb) >= 0.1) {
+        telemetry.peak_vram_gb = Math.max(nowVram, start.baseVramGb);
+        telemetry.delta_vram_gb = Math.round((nowVram - start.baseVramGb) * 10) / 10;
+      }
+    }
+
+    if (!cell.isDisposed) {
+      setMeta(cell, { telemetry });
+      this.updateOutputActions(cell);
+    }
+
+    if (notifyIfLong && (document.visibilityState !== 'visible' || !document.hasFocus())) {
+      const num = cell.model.executionCount ?? '';
+      this.maybeDesktopNotify(
+        `Cell [${num}] finished (${formatDuration(duration_ms)})`,
+        `${this.title}: ${cell.model.sharedModel.getSource().trim().split('\n')[0].slice(0, 80)}`,
+        duration_ms,
+        cell
+      );
+    }
+  }
+
+  private maybeDesktopNotify(title: string, body: string, durationMs: number, targetCell?: Cell): void {
+    const thresh = this.settings().notifyLongRunsSeconds;
+    if (!thresh || thresh <= 0 || durationMs < thresh * 1000) {
+      return;
+    }
+    if (typeof window.Notification === 'undefined' || window.Notification.permission !== 'granted') {
+      return;
+    }
+    try {
+      const n = new window.Notification(title, { body, tag: `cellmate-${this.nbid}` });
+      n.onclick = () => {
+        window.focus();
+        if (targetCell && !targetCell.isDisposed) {
+          this.scrollTo(targetCell);
+        }
+        n.close();
+      };
+    } catch {
+      // ignore environments blocking Notification constructor
+    }
   }
 
   exportNotebook(fmt: 'md' | 'py'): void {
@@ -2798,9 +3356,11 @@ export class NotebookAgent implements IDrawerNotebook {
     const outputs = cell.model.outputs.toJSON() as any[];
     const hasErr = outputs.some(o => o.output_type === 'error');
     const pinnable = !hasErr && this.extractPinnable(cell) !== null;
+    const hasImg = !hasErr && outputs.some(o => o.data?.['image/png'] || o.data?.['image/jpeg'] || o.data?.['image/webp']);
     const isStale = this.staleCells.has(cell.model.id) && cell.model.executionCount !== null;
+    const telemText = cell.model.executionCount !== null ? formatTelemetryPill(meta(cell).telemetry) : '';
     let bar = host.querySelector(':scope > .mate-out-actions') as HTMLElement | null;
-    if (!pinnable && !isStale) {
+    if (!pinnable && !isStale && !telemText) {
       bar?.remove();
       return;
     }
@@ -2810,6 +3370,11 @@ export class NotebookAgent implements IDrawerNotebook {
       host.append(bar);
     }
     bar.textContent = '';
+    if (telemText) {
+      const tSpan = el('span', 'mate-telemetry-pill', telemText);
+      tSpan.title = 'Last execution runtime' + (telemText.includes('VRAM') ? ' and CUDA VRAM' : '');
+      bar.append(tSpan);
+    }
     if (isStale) {
       const staleTag = el(
         'span',
@@ -2826,11 +3391,26 @@ export class NotebookAgent implements IDrawerNotebook {
         ? 'Unpin from the Research Drawer'
         : 'Pin this plot or output into the Research Drawer (Ctrl/Cmd+Shift+L) to compare while scrolling';
       pinBtn.addEventListener('click', () => this.togglePin(cell));
+      bar.append(pinBtn);
+      if (hasImg) {
+        const cropBtn = el('button', 'mate-link', 'Crop & Ask');
+        cropBtn.type = 'button';
+        cropBtn.title = 'Drag a rectangle on this figure (or Alt+drag directly on any plot) to ask about a specific region';
+        cropBtn.addEventListener('click', () => {
+          const img = cell.node.querySelector('.jp-OutputArea img') as HTMLImageElement | null;
+          if (img) {
+            const idx = this.nb.widgets.indexOf(cell);
+            const num = cell.model.executionCount ?? idx + 1;
+            this.selectionCtrl.startInteractiveCrop(img, cell.model.id, Number(num));
+          }
+        });
+        bar.append(cropBtn);
+      }
       const askBtn = el('button', 'mate-link', 'Ask about output');
       askBtn.type = 'button';
       askBtn.title = 'Open an inline prompt on this cell (Ctrl/Cmd+K)';
       askBtn.addEventListener('click', () => this.openInline(cell));
-      bar.append(pinBtn, askBtn);
+      bar.append(askBtn);
     }
   }
 
@@ -2886,6 +3466,12 @@ export class NotebookAgent implements IDrawerNotebook {
     this.setTabBadge(null);
     window.removeEventListener('focus', this.onWindowFocus);
     document.removeEventListener('visibilitychange', this.onWindowFocus);
+    this.panel.node.removeEventListener('keydown', this.onPanelKeyDown, true);
+    this.selectionCtrl.dispose();
+    this.hoverCtrl.dispose();
+    if (this.varsRefreshTimer !== null) {
+      window.clearTimeout(this.varsRefreshTimer);
+    }
     this.closeInline(false);
     this.conn.send({ type: 'detach', nb: this.nbid });
     this.unsubscribe();
@@ -2919,6 +3505,16 @@ export class NotebookAgent implements IDrawerNotebook {
   private beforeEdit = new Map<string, { outputs: any[]; count: number | null }>();
   private changed = new Map<string, { before: string; snap?: { outputs: any[]; count: number | null } }>();
   private lastActivity = new Map<string, IActivity[]>();
+  private checkpointList: ICheckpointSummary[] = [];
+  private inspectCache = new Map<string, IVarInspection>();
+  private varsRefreshTimer: number | null = null;
+  private execStarts = new Map<string, { t0: number; baseVramGb?: number }>();
+  private notificationAsked = false;
+  private activeApproval: { owner: HTMLElement; cellId: string; accept: () => void; reject: () => void } | null = null;
+  private activeQuestion: { owner: HTMLElement; pick: (idx: number) => boolean } | null = null;
+  private selectionCtrl: SelectionAskController;
+  private hoverCtrl: VariableHoverController;
+  private onPanelKeyDown: (e: KeyboardEvent) => void;
   private onWindowFocus: () => void;
   private unsubscribe: () => void;
 }

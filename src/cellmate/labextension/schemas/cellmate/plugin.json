@@ -123,6 +123,11 @@
       "title": "Offer a name for dated notebooks after the first answer",
       "type": "boolean",
       "default": true
+    },
+    "notifyLongRunsSeconds": {
+      "title": "Desktop notification threshold for background runs (seconds, 0 to disable)",
+      "type": "number",
+      "default": 20
     }
   },
   "additionalProperties": false
