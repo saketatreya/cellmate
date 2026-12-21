@@ -49,11 +49,32 @@ def kinds(code, cwd, created=None):
     ("!conda install -y scipy", ["install"]),
     # overwrites of existing files
     ("df.to_csv('data.csv')", ["overwrite"]),
+    ("out = 'data.csv'\ndf.to_csv(out)", ["overwrite"]),  # path held in a variable
+    ("out = 'fresh.csv'\ndf.to_csv(out)", []),            # variable pointing at a new file
+    ("df.to_csv(dynamic_path)", ["overwrite"]),           # computed path needs review
+    ("df.to_csv()", []),                                  # in-memory CSV string, no file written
+    ("import io, matplotlib.pyplot as plt\nbuf = io.BytesIO()\nplt.savefig(buf)", []),
+    ("from pathlib import Path\n(Path('.') / 'data.csv').write_text('x')", ["overwrite"]),
     ("with open('data.csv', 'w') as f:\n    f.write('x')", ["overwrite"]),
+    ("open(file='data.csv', mode='w').write('x')", ["overwrite"]),
+    ("open('data.csv', 'r+').write('x')", ["overwrite"]),
+    ("from pathlib import Path\nPath('data.csv').open('w').write('x')", ["overwrite"]),
     ("from pathlib import Path\nPath('data.csv').write_text('x')", ["overwrite"]),
     ("import numpy as np\nnp.save('data.csv', a)", ["overwrite"]),
     ("%%writefile data.csv\na,b\n", ["overwrite"]),
     ("!echo hi > data.csv", ["overwrite"]),
+    ("!echo hi >> data.csv", ["overwrite"]),
+    ("!echo hi >> /dev/null", []),
+    ("!sort -o data.csv data.csv", ["overwrite"]),
+    # wrappers with flags and git read-only vs mutating subcommands
+    ("!xargs -0 -r rm -rf", ["delete"]),
+    ("!sudo -u root rm -rf out", ["delete"]),
+    ("!env -i FOO=1 pip install torch", ["install"]),
+    ("!timeout -k 2 10 rm data.csv", ["delete"]),
+    ("!git branch && git branch -a && git tag -l && git remote -v", []),
+    ("!git branch -D main", ["shell"]),
+    ("!git tag -d v1.0", ["shell"]),
+    ("!git remote set-url origin https://example.com/x.git", ["shell"]),
     # nested in a cell magic body
     ("%%time\nimport shutil\nshutil.rmtree('out')", ["delete"]),
     # syntax errors are not our problem
@@ -61,6 +82,12 @@ def kinds(code, cwd, created=None):
 ])
 def test_kinds(code, expected, cwd):
     assert kinds(code, cwd) == expected
+
+
+def test_peek_disallows_append(cwd):
+    assert check("open('data.csv', 'a').write('x')", cwd)[0] == []
+    risks, _ = check("open('data.csv', 'a').write('x')", cwd, allow_append=False)
+    assert [r["kind"] for r in risks] == ["overwrite"]
 
 
 def test_agent_created_files_are_not_overwrites(cwd):

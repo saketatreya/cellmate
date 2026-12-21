@@ -116,10 +116,12 @@ def agy_from_session(r: dict) -> dict | None:
         levels = [v["value"] for v in (lvl or {}).get("options") or []]
         models = []
         for f in fam["options"]:
-            own = [x for x in levels if f"{f['value']}-{x}" in flat]
-            models.append({"id": f["value"], "label": f.get("name") or f["value"],
+            fid = f["value"]
+            own = [x for x in levels if f"{fid}-{x}" in flat]
+            efforts = own if (own or fid in flat) else levels
+            models.append({"id": fid, "label": f.get("name") or fid,
                            "description": f.get("description") or "",
-                           "efforts": own or levels, "more": False})
+                           "efforts": efforts, "more": False})
         return {"models": models,
                 "default": {"model": fam.get("currentValue") or models[0]["id"],
                             "effort": (lvl or {}).get("currentValue") or ""},

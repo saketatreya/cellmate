@@ -72,3 +72,79 @@ def test_project_venv_without_ipykernel_gets_an_overlay(cli, tmp_path, monkeypat
                        capture_output=True, text=True, env={"PYTHONPATH": spec["env"]["PYTHONPATH"]})
     assert r.returncode == 0, r.stderr
     assert r.stdout.split()[-1] == "42"
+
+
+def test_explicit_python_conda_base_opening_grace_and_cli_flags(cli, tmp_path, monkeypatch, capsys):
+    proj = tmp_path / "proj2"
+    proj.mkdir()
+    monkeypatch.chdir(proj)
+
+    # 1) Active Conda base environment detection when no project .venv exists
+    fake_conda = tmp_path / "miniconda3"
+    (fake_conda / "bin").mkdir(parents=True)
+    (fake_conda / "bin" / "python").symlink_to(cli.HOME_ENV_PY)
+    monkeypatch.setenv("CONDA_PREFIX", str(fake_conda))
+    monkeypatch.setenv("CONDA_DEFAULT_ENV", "base")
+    monkeypatch.delenv("VIRTUAL_ENV", raising=False)
+    py, why = cli._find_python(proj, None)
+    assert py == fake_conda / "bin" / "python" and why == "conda env base"
+    desc = cli.ensure_kernel(proj, None)
+    assert desc.startswith("conda env base (Python")
+    monkeypatch.delenv("CONDA_PREFIX")
+    monkeypatch.delenv("CONDA_DEFAULT_ENV")
+
+    # 2) Relative --python path keeps venv symlink intact and formats a clean label
+    ext_env = tmp_path / "custom-ml-env"
+    subprocess.run(["uv", "venv", "-q", str(ext_env)], check=True)
+    py_rel, why_rel = cli._find_python(proj, "../custom-ml-env")
+    assert py_rel == ext_env / "bin" / "python"
+    assert py_rel.is_symlink()  # symlink was not dereferenced
+    assert "custom-ml-env" in why_rel and "--python" not in why_rel
+
+    # 3) Explicit --port, --status, and --logs
+    port = cli._free_port()
+    cli.main(["pinned", "--port", str(port), "--no-open"])
+    out = capsys.readouterr().out
+    assert f":{port}/lab?token=" in out
+
+    cli.main(["--status"])
+    status_out = capsys.readouterr().out
+    assert str(proj) in status_out and f":{port}/lab?token=" in status_out
+
+    cli.main(["--logs"])
+    logs_out = capsys.readouterr().out
+    assert "cm start" in logs_out
+
+    # 4) A notebook marked as opening in a browser tab is spared by cleanup_untouched
+    dated = cli._dated_name(proj)
+    cli._new_notebook(dated, track=True)
+    cli._mark_opening(dated)
+    cli.cleanup_untouched()
+    assert dated.exists()
+
+    # 5) cm --list and cm --search across notebooks and project research notes
+    write_source(proj / "pinned.ipynb", "learning_rate = 3e-4\n# cosine warmup ablation")
+    (proj / ".cellmate").mkdir(exist_ok=True)
+    (proj / ".cellmate" / "notes.md").write_text("- Ruled out weight_decay=0.5 due to underfitting\n")
+
+    cli.main(["--list"])
+    list_out = capsys.readouterr().out
+    assert "pinned.ipynb" in list_out and "learning_rate = 3e-4" in list_out
+
+    cli.main(["--search", "cosine warmup"])
+    search_nb = capsys.readouterr().out
+    assert "pinned.ipynb" in search_nb and "cosine warmup" in search_nb
+
+    cli.main(["--search", "underfitting"])
+    search_notes = capsys.readouterr().out
+    assert "notes.md" in search_notes and "weight_decay=0.5" in search_notes
+
+    # 6) Automatic SSH / remote GPU ergonomics (deterministic port, no browser open, tunnel hint)
+    cli._stop(proj)
+    monkeypatch.setenv("SSH_CONNECTION", "10.0.0.2 51234 192.168.1.50 22")
+    monkeypatch.setenv("USER", "researcher")
+    expected_ssh_port = cli._ssh_preferred_port(proj)
+    cli.main(["remote-gpu"])
+    ssh_out = capsys.readouterr().out
+    assert "remote SSH session" in ssh_out
+    assert f"ssh -N -L {expected_ssh_port}:127.0.0.1:{expected_ssh_port} researcher@192.168.1.50" in ssh_out

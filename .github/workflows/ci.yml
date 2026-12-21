@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up Python environment
+        run: |
+          uv venv --python 3.12
+          uv pip install -e ".[test]"
+
+      - name: Build and test JupyterLab extension
+        run: |
+          source .venv/bin/activate
+          cd labextension
+          jlpm install --immutable
+          jlpm run build:prod
+          jlpm test
+          cd ..
+          mkdir -p .venv/share/jupyter/labextensions
+          ln -sfn "$PWD/src/cellmate/labextension" .venv/share/jupyter/labextensions/cellmate
+
+      - name: Run pytest suite
+        run: .venv/bin/pytest -v
+
+      - name: Verify wheel and sdist packaging
+        run: uv build

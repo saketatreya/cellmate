@@ -2,7 +2,7 @@
 approve first: shell commands, deleting files, installing packages, and
 overwriting existing files. Not a sandbox: obfuscated code gets through.
 
-check(code, cwd, created) -> (risks, new_files)
+check(code, cwd, created, *, allow_append=True) -> (risks, new_files)
   risks: [{"kind": "shell"|"delete"|"install"|"overwrite", "detail": str}]
   new_files: absolute paths the code writes that don't exist yet (so a later
   overwrite of a file the agent itself made isn't flagged).
@@ -24,8 +24,7 @@ _READONLY_CMDS = {
     "xxd", "hexdump", "sleep",
 }
 _READONLY_SUB = {
-    "git": {"status", "log", "diff", "show", "branch", "remote", "rev-parse", "ls-files", "blame",
-            "describe", "tag"},
+    "git": {"status", "log", "diff", "show", "rev-parse", "ls-files", "blame", "describe"},
     "pip": {"list", "show", "freeze", "--version", "-V"},
     "pip3": {"list", "show", "freeze", "--version", "-V"},
     "conda": {"list", "info", "--version"},
@@ -40,6 +39,15 @@ _INSTALL_VERBS = {"install", "add", "remove", "uninstall", "upgrade", "update", 
 _DELETE_CMDS = {"rm", "rmdir", "shred", "unlink", "trash", "trash-put"}
 _MOVE_CMDS = {"mv", "dd", "truncate"}
 
+_WRAPPER_OPT_ARGS = {
+    "sudo": {"-u", "-g", "-C", "-D", "-R", "-T", "-p", "--user", "--group"},
+    "env": {"-u", "-C", "-S", "--unset", "--chdir"},
+    "xargs": {"-n", "-L", "-I", "-P", "-s", "-d", "-a", "-E", "--max-args", "--max-procs"},
+    "nice": {"-n", "--adjustment"},
+    "timeout": {"-k", "-s", "--kill-after", "--signal"},
+    "stdbuf": {"-i", "-o", "-e"},
+}
+
 _SHELL_FUNCS = {
     "os.system", "os.popen", "os.execv", "os.execve", "os.execvp", "os.execvpe", "os.execl",
     "os.execlp", "os.spawnl", "os.spawnlp", "os.spawnv", "os.spawnvp", "os.posix_spawn",
@@ -50,7 +58,7 @@ _SHELL_FUNCS = {
 }
 _DELETE_FUNCS = {"os.remove", "os.unlink", "os.rmdir", "os.removedirs", "shutil.rmtree",
                  "send2trash.send2trash"}
-_MOVE_FUNCS = {"shutil.move", "os.rename", "os.replace", "os.renames"}
+_MOVE_FUNCS = {"shutil.move", "os.rename", "os.replace", "os.renames", "os.truncate"}
 _DELETE_METHODS = {"unlink", "rmdir"}  # pathlib
 _SHELL_MAGICS = {"system", "sx", "sc", "bash", "sh", "script", "perl", "ruby", "rm", "mv",
                  "rmdir", "cp"}
@@ -70,24 +78,78 @@ def _shorten(s: str, n: int = 120) -> str:
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
+def _strip_wrappers(words: list[str]) -> list[str]:
+    """Strip leading VAR=val assignments and wrapper commands (with their flags)."""
+    wrappers = {"sudo", "nohup", "time", "env", "exec", "xargs", "command", "nice", "stdbuf", "timeout"}
+    while words:
+        if "=" in words[0] and not words[0].startswith("-"):
+            words = words[1:]
+            continue
+        prog = os.path.basename(words[0])
+        if prog not in wrappers:
+            break
+        opt_args = _WRAPPER_OPT_ARGS.get(prog, set())
+        i = 1
+        while i < len(words):
+            w = words[i]
+            if w == "--":
+                i += 1
+                break
+            if prog == "env" and "=" in w and not w.startswith("-"):
+                i += 1
+                continue
+            if not w.startswith("-"):
+                break
+            if w in opt_args and i + 1 < len(words):
+                i += 2
+            else:
+                i += 1
+        if prog == "timeout" and i < len(words):
+            i += 1  # skip the duration argument
+        words = words[i:]
+    return words
+
+
+def _git_readonly(sub: str, args: list[str]) -> bool:
+    """True when `git <sub> <args...>` only inspects repository state."""
+    if sub in _READONLY_SUB["git"]:
+        return True
+    if sub == "branch":
+        safe = {"-a", "--all", "-r", "--remotes", "-l", "--list", "-v", "-vv", "--verbose", "--show-current"}
+        prefixes = ("--contains", "--merged", "--no-merged", "--format", "--sort", "--points-at", "--color")
+        return all(a in safe or a.startswith(prefixes) for a in args)
+    if sub == "tag":
+        if not args:
+            return True
+        if args[0] in ("-l", "--list"):
+            bad = {"-d", "--delete", "-a", "--annotate", "-s", "--sign", "-f", "--force", "-m"}
+            return not any(a in bad for a in args)
+        safe = {"-l", "--list", "-n"}
+        prefixes = ("--contains", "--points-at", "--merged", "--no-merged", "--sort", "--format")
+        return all(a in safe or a.startswith(prefixes) for a in args)
+    if sub == "remote":
+        if not args or args in (["-v"], ["--verbose"]):
+            return True
+        return args[0] in ("get-url", "show")
+    return False
+
+
 def shell_risks(cmd: str) -> list:
     """Classify a shell command line. [] if every command in it only reads."""
     risks = []
-    if re.search(r"(?<![0-9&>])>(?!>)\s*[^&\s]", cmd) and not re.search(r">\s*/dev/null", cmd):
+    if re.search(r"(?<![0-9&>])>>?\s*[^&\s>]", cmd) and not re.search(r">>?\s*/dev/null\b", cmd):
         risks.append({"kind": "overwrite", "detail": f"shell redirect: {_shorten(cmd)}"})
     for part in re.split(r"\|\||&&|[;|&\n]|\$\(|`", cmd):
         try:
             words = shlex.split(part, comments=True)
         except ValueError:
             words = part.split()
-        while words and ("=" in words[0] and not words[0].startswith("-")):
-            words = words[1:]  # VAR=value prefixes
-        while words and words[0] in ("sudo", "nohup", "time", "env", "exec", "xargs", "command"):
-            words = words[1:]
+        words = _strip_wrappers(words)
         if not words:
             continue
         prog = os.path.basename(words[0])
         sub = words[1] if len(words) > 1 else ""
+        rest = words[2:]
         if prog in _DELETE_CMDS:
             risks.append({"kind": "delete", "detail": _shorten(part)})
         elif prog in _MOVE_CMDS:
@@ -98,8 +160,12 @@ def shell_risks(cmd: str) -> list:
             risks.append({"kind": "install", "detail": _shorten(part)})
         elif prog == "find" and any(w in ("-delete", "-exec", "-execdir") for w in words):
             risks.append({"kind": "delete", "detail": _shorten(part)})
-        elif prog == "git" and sub in ("reset", "clean", "checkout", "restore", "push", "rebase"):
-            risks.append({"kind": "shell", "detail": f"changes the repository: {_shorten(part)}"})
+        elif prog == "sort" and any(w == "-o" or w.startswith("-o") or w == "--output" or w.startswith("--output=")
+                                    for w in words[1:]):
+            risks.append({"kind": "overwrite", "detail": _shorten(part)})
+        elif prog == "git":
+            if not _git_readonly(sub, rest):
+                risks.append({"kind": "shell", "detail": f"changes the repository: {_shorten(part)}"})
         elif prog in _READONLY_CMDS:
             continue
         elif prog in _READONLY_SUB and sub in _READONLY_SUB[prog]:
@@ -124,32 +190,51 @@ def _dotted(node, aliases: dict):
     return ".".join(reversed(parts))
 
 
-def _str(node):
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-    if isinstance(node, ast.Call) and _dotted(node.func, {}) in ("Path", "pathlib.Path") and node.args:
-        return _str(node.args[0])
-    return None
-
-
-def _cmd_text(node):
-    """Literal command from a subprocess-style first argument."""
-    s = _str(node)
-    if s is not None:
-        return s
-    if isinstance(node, (ast.List, ast.Tuple)):
-        items = [_str(e) for e in node.elts]
-        if all(i is not None for i in items):
-            return " ".join(shlex.quote(i) for i in items)
-    return None
-
-
 class _Visitor(ast.NodeVisitor):
-    def __init__(self, cwd: str, created: set):
-        self.cwd, self.created = cwd, created
+    def __init__(self, cwd: str, created: set, allow_append: bool = True):
+        self.cwd, self.created, self.allow_append = cwd, created, allow_append
         self.aliases: dict = {"np": "numpy", "plt": "matplotlib.pyplot"}
+        self.consts: dict[str, str] = {}
+        self.mem_buffers: set[str] = set()
         self.risks: list = []
         self.new_files: list = []
+
+    def _str(self, node) -> str | None:
+        if node is None:
+            return None
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.Name) and node.id in self.consts:
+            return self.consts[node.id]
+        if isinstance(node, ast.Call):
+            fn = _dotted(node.func, self.aliases)
+            if fn in ("Path", "pathlib.Path", "os.path.join") and node.args:
+                parts = [self._str(a) for a in node.args]
+                if all(p is not None for p in parts):
+                    return os.path.join(*parts)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            left, right = self._str(node.left), self._str(node.right)
+            if left is not None and right is not None:
+                return os.path.join(left, right)
+        return None
+
+    def _is_mem_buffer(self, node) -> bool:
+        if isinstance(node, ast.Name) and node.id in self.mem_buffers:
+            return True
+        if isinstance(node, ast.Call):
+            fn = _dotted(node.func, self.aliases) or ""
+            return fn in ("BytesIO", "StringIO", "io.BytesIO", "io.StringIO")
+        return False
+
+    def _cmd_text(self, node) -> str | None:
+        s = self._str(node)
+        if s is not None:
+            return s
+        if isinstance(node, (ast.List, ast.Tuple)):
+            items = [self._str(e) for e in node.elts]
+            if all(i is not None for i in items):
+                return " ".join(shlex.quote(i) for i in items)
+        return None
 
     def visit_Import(self, node):
         for a in node.names:
@@ -160,13 +245,53 @@ class _Visitor(ast.NodeVisitor):
             if node.module:
                 self.aliases[a.asname or a.name] = f"{node.module}.{a.name}"
 
+    def visit_Assign(self, node):
+        self.visit(node.value)
+        if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            var = node.targets[0].id
+            s = self._str(node.value)
+            if s is not None:
+                self.consts[var] = s
+                self.mem_buffers.discard(var)
+            elif self._is_mem_buffer(node.value):
+                self.mem_buffers.add(var)
+                self.consts.pop(var, None)
+            else:
+                self.consts.pop(var, None)
+                self.mem_buffers.discard(var)
+        for t in node.targets:
+            self.visit(t)
+
     def _write(self, path_node, how: str):
-        path = _str(path_node) if path_node is not None else None
+        if path_node is None or (isinstance(path_node, ast.Constant) and path_node.value is None):
+            return
+        if self._is_mem_buffer(path_node):
+            return
+        path = self._str(path_node)
         if path is None:
+            self.risks.append({"kind": "overwrite",
+                               "detail": f"{how} writes to computed path {_shorten(ast.unparse(path_node), 40)}"})
             return
         full = os.path.normpath(os.path.join(self.cwd, os.path.expanduser(path)))
         if os.path.exists(full) and full not in self.created:
             self.risks.append({"kind": "overwrite", "detail": f"{how} overwrites {path}"})
+        elif not os.path.exists(full):
+            self.new_files.append(full)
+
+    def _touch_new(self, path_node, how: str):
+        """Non-destructive create/append (`'a'` or `'x'`): safe in run_cell on
+        existing files, tracked if creating a new file, and refused in peek."""
+        if path_node is None or self._is_mem_buffer(path_node):
+            return
+        path = self._str(path_node)
+        if path is None:
+            if not self.allow_append:
+                self.risks.append({"kind": "overwrite",
+                                   "detail": f"{how} writes to computed path {_shorten(ast.unparse(path_node), 40)}"})
+            return
+        full = os.path.normpath(os.path.join(self.cwd, os.path.expanduser(path)))
+        if not self.allow_append and os.path.exists(full) and full not in self.created:
+            self.risks.append({"kind": "overwrite", "detail": f"{how} modifies {path}"})
         elif not os.path.exists(full):
             self.new_files.append(full)
 
@@ -177,7 +302,7 @@ class _Visitor(ast.NodeVisitor):
         if name.startswith("get_ipython()."):
             self._ipython(name.split(".", 1)[1], args)
         elif name in _SHELL_FUNCS:
-            cmd = _cmd_text(args[0]) if args else None
+            cmd = self._cmd_text(args[0]) if args else None
             found = shell_risks(cmd) if cmd is not None else [
                 {"kind": "shell", "detail": f"{name}(...) with a computed command"}]
             self.risks.extend(found)
@@ -187,15 +312,32 @@ class _Visitor(ast.NodeVisitor):
             self.risks.append({"kind": "delete", "detail": f"{name}(...) moves/renames files"})
         elif attr in _DELETE_METHODS and not name.startswith(("numpy", "pandas")):
             self.risks.append({"kind": "delete", "detail": f"{_shorten(ast.unparse(node.func), 60)}()"})
-        elif name in ("open", "io.open", "builtins.open") or attr == "open" and name.endswith("Path.open"):
-            mode = _str(args[1]) if len(args) > 1 else next(
-                (_str(k.value) for k in node.keywords if k.arg == "mode"), "r")
-            if mode and "w" in mode:
-                self._write(args[0] if args else None, "open(..., 'w')")
+        elif name in ("open", "io.open", "builtins.open") or (attr == "open" and (
+                name.endswith("Path.open") or (isinstance(node.func, ast.Attribute)
+                                               and isinstance(node.func.value, ast.Call)
+                                               and _dotted(node.func.value.func, self.aliases) in ("Path", "pathlib.Path")))):
+            is_path_open = attr == "open" and name not in ("io.open", "builtins.open")
+            target = node.func.value if is_path_open else (
+                args[0] if args else next((k.value for k in node.keywords if k.arg == "file"), None))
+            mode_arg = (args[0] if args else None) if is_path_open else (args[1] if len(args) > 1 else None)
+            mode_node = mode_arg or next((k.value for k in node.keywords if k.arg == "mode"), None)
+            mode = "r" if mode_node is None else self._str(mode_node)
+            if mode is None or "w" in mode or ("+" in mode and "a" not in mode):
+                label = f"open(..., {mode!r})" if mode else "open(...)"
+                self._write(target, label)
+            elif "a" in mode or "x" in mode:
+                self._touch_new(target, f"open(..., {mode!r})")
         elif name in _WRITER_FUNCS:
             i = _WRITER_FUNCS[name]
-            if i is not None and len(args) > i:
-                self._write(args[i], name.rsplit(".", 1)[-1])
+            if i is not None:
+                kw = next((k.value for k in node.keywords if k.arg in ("file", "fname", "f", "dst")), None)
+                target = args[i] if len(args) > i else kw
+                self._write(target, name.rsplit(".", 1)[-1])
+            elif name == "pickle.dump":
+                target = args[1] if len(args) > 1 else next((k.value for k in node.keywords if k.arg == "file"), None)
+                if target is not None and not self._is_mem_buffer(target):
+                    # pickle.dump takes an open file object (whose open(..., 'wb') was already checked)
+                    pass
         elif attr in _WRITERS:
             i = _WRITERS[attr]
             if i is None:  # Path("x").write_text(...)
@@ -203,12 +345,13 @@ class _Visitor(ast.NodeVisitor):
             elif args:
                 self._write(args[i], attr)
             else:
-                kw = next((k.value for k in node.keywords if k.arg in ("path", "path_or_buf", "fname")), None)
+                kw = next((k.value for k in node.keywords
+                           if k.arg in ("path", "path_or_buf", "fname", "excel_writer", "buf")), None)
                 self._write(kw, attr)
         self.generic_visit(node)
 
     def _ipython(self, meth: str, args):
-        lit = [_str(a) for a in args]
+        lit = [self._str(a) for a in args]
         if meth in ("system", "getoutput"):
             cmd = lit[0] if lit else None
             self.risks.extend(shell_risks(cmd) if cmd is not None else
@@ -230,12 +373,14 @@ class _Visitor(ast.NodeVisitor):
                 self.risks.extend(shell_risks(body) or [])
             elif magic in ("writefile", "file"):
                 path = line.split()[-1] if line.split() else ""
-                self._write(ast.Constant(path), "%%writefile")
+                if path:
+                    self._write(ast.Constant(path), "%%writefile")
             elif magic in _INSTALL_MAGICS:
                 self.risks.append({"kind": "install", "detail": f"%%{magic}"})
             elif body:
-                sub = _Visitor(self.cwd, self.created)
+                sub = _Visitor(self.cwd, self.created, allow_append=self.allow_append)
                 sub.aliases = dict(self.aliases)
+                sub.consts = dict(self.consts)
                 try:
                     sub.visit(ast.parse(body))
                 except SyntaxError:
@@ -244,7 +389,7 @@ class _Visitor(ast.NodeVisitor):
                 self.new_files.extend(sub.new_files)
 
 
-def check(code: str, cwd: str, created: set | None = None):
+def check(code: str, cwd: str, created: set | None = None, *, allow_append: bool = True):
     created = created or set()
     try:
         from IPython.core.inputtransformer2 import TransformerManager
@@ -255,7 +400,7 @@ def check(code: str, cwd: str, created: set | None = None):
         tree = ast.parse(py)
     except SyntaxError:
         return [], []
-    v = _Visitor(cwd, created)
+    v = _Visitor(cwd, created, allow_append=allow_append)
     v.visit(tree)
     seen, risks = set(), []
     for r in v.risks:

@@ -290,7 +290,10 @@ class _AgySession:
         self.next_id = 0
         self.session_id = None
         self.models: list = []
+        self.families: dict = {}  # family id -> supported thinking levels
+        self.has_config = False
         self.model = None
+        self.thought_level = None
         self.cwd = cwd
 
     def _drain_stderr(self):
@@ -632,14 +635,48 @@ class ClaudeMagics(Magics):
         })
         self._agy.session_id = r["sessionId"]
         models = r.get("models") or {}
-        self._agy.models = [m.get("modelId") for m in models.get("availableModels", [])]
+        flat = [m.get("modelId") for m in models.get("availableModels", [])]
+        self._agy.models = flat
         self._agy.model = models.get("currentModelId")
+        opts = {o.get("id"): o for o in r.get("configOptions") or []}
+        fam, lvl = opts.get("model"), opts.get("thought_level")
+        if fam and fam.get("options"):
+            self._agy.has_config = True
+            levels = [v["value"] for v in (lvl or {}).get("options") or []]
+            for f in fam["options"]:
+                fid = f["value"]
+                own = [x for x in levels if f"{fid}-{x}" in flat]
+                self._agy.families[fid] = own if (own or fid in flat) else levels
+            self._agy.model = fam.get("currentValue") or self._agy.model
+            self._agy.thought_level = (lvl or {}).get("currentValue")
 
-    def _run_agy(self, prompt: str, model):
+    def _run_agy(self, prompt: str, model, effort=None):
         if self._agy is None or not self._agy.alive():
             self._agy_start()
         agy = self._agy
-        if model and model != agy.model:
+        if agy.has_config:
+            if model and model != agy.model:
+                if model in agy.families:
+                    self._agy_call("session/set_config_option",
+                                   {"sessionId": agy.session_id, "configId": "model", "value": model})
+                    agy.model = model
+                elif model in agy.models:
+                    self._agy_call("session/set_model", {"sessionId": agy.session_id, "modelId": model})
+                    agy.model = model
+                else:
+                    avail = ", ".join(list(agy.families) or agy.models)
+                    print(f"[agy] unknown model {model!r}; available: {avail}")
+                    return
+            supported = agy.families.get(agy.model)
+            if effort and supported != []:
+                if supported and effort not in supported:
+                    print(f"[agy] model {agy.model!r} doesn't offer effort {effort!r}; available: {', '.join(supported)}")
+                    return
+                if effort != agy.thought_level:
+                    self._agy_call("session/set_config_option",
+                                   {"sessionId": agy.session_id, "configId": "thought_level", "value": effort})
+                    agy.thought_level = effort
+        elif model and model != agy.model:
             if agy.models and model not in agy.models:
                 print(f"[agy] unknown model {model!r}; available: {', '.join(agy.models)}")
                 return
@@ -765,7 +802,7 @@ class ClaudeMagics(Magics):
             if backend == "claude":
                 self._run_claude_code(prompt, args.model, args.effort)
             elif backend == "agy":
-                self._run_agy(prompt, args.model)
+                self._run_agy(prompt, args.model, getattr(args, "effort", None))
             elif backend == "api":
                 self._run_api(prompt, args.model, args.effort)
         finally:
@@ -788,7 +825,9 @@ class ClaudeMagics(Magics):
 
     @magic_arguments()
     @argument("-c", "--cell", action="store_true", help="put the code it ran into a new cell")
-    @argument("-m", "--model", default=None, help="model id from `agy models`, e.g. gemini-4-carbon-high")
+    @argument("-m", "--model", default=None, help="model family or id, e.g. gemini-4-carbon")
+    @argument("-e", "--effort", default=None, choices=["low", "medium", "high", "xhigh"],
+              help="thinking level (where supported by the model)")
     @argument("--ask", action="store_true", help="confirm each code block before running")
     @no_var_expand
     @line_cell_magic

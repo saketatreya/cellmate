@@ -2,7 +2,11 @@
 
     cm              new notebook here (2026-12-21.ipynb, then -2, -3 ...)
     cm NAME         open NAME.ipynb here (created if it doesn't exist)
+    cm --list       list notebooks in this project with summaries
+    cm --search Q   search requests, notes, code and outputs across notebooks
+    cm --port PORT  run (or reuse) this project's server on a fixed port
     cm --status     running notebook servers
+    cm --logs       recent server log output for this project
     cm --stop       stop this project's server and its kernels (--stop all: every server)
 
 The notebook runs in the project's own Python (an active venv, the project's
@@ -62,10 +66,19 @@ def _project_root(start: Path) -> Path:
 def _find_python(root: Path, explicit: str | None):
     """(python path, why) for the project, or (None, reason) if none found."""
     if explicit:
-        p = Path(explicit).expanduser()
+        # abspath (not resolve) keeps a venv's bin/python symlink intact so pyvenv.cfg applies
+        p = Path(os.path.abspath(os.path.expanduser(explicit)))
         if p.is_dir():
             p = p / "bin" / "python"
-        return p, "--python"
+        env_dir = p.parent.parent if p.parent.name == "bin" else None
+        if env_dir and env_dir.name not in ("", "usr", "local"):
+            try:
+                why = env_dir.relative_to(root).as_posix()
+            except ValueError:
+                why = str(env_dir)
+        else:
+            why = str(p)
+        return p, why
     venv = os.environ.get("VIRTUAL_ENV")
     if venv and (Path(venv) / "bin" / "python").exists():
         return Path(venv) / "bin" / "python", f"active venv {venv}"
@@ -76,6 +89,8 @@ def _find_python(root: Path, explicit: str | None):
     conda = os.environ.get("CONDA_PREFIX")
     if conda and os.environ.get("CONDA_DEFAULT_ENV") not in (None, "base"):
         return Path(conda) / "bin" / "python", f"conda env {os.environ.get('CONDA_DEFAULT_ENV')}"
+    if conda and os.environ.get("CONDA_DEFAULT_ENV") == "base" and (Path(conda) / "bin" / "python").exists():
+        return Path(conda) / "bin" / "python", "conda env base"
     return None, "no project environment found"
 
 
@@ -163,7 +178,8 @@ def ensure_kernel(root: Path, explicit_python: str | None) -> str:
     (kdir / "kernel.json").write_text(json.dumps(spec, indent=1))
     if general:
         return f"no venv in {root.name}: shared env with numpy, pandas, matplotlib (Python {ver})"
-    return f"{root.name}/{label} (Python {ver})"
+    prefix = "" if label.startswith(("/", "conda env ")) else f"{root.name}/"
+    return f"{prefix}{label} (Python {ver})"
 
 
 # ----------------------------------------------------------------- server --
@@ -197,13 +213,49 @@ def _load(reg: Path):
         return None
 
 
+def _save_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data))
+    tmp.replace(path)
+
+
 def _free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
 
 
-def _start_server(root: Path) -> dict:
+def _port_available(port: int) -> bool:
+    with socket.socket() as s:
+        try:
+            s.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
+def _is_ssh() -> bool:
+    return bool(os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_CLIENT"))
+
+
+def _ssh_preferred_port(root: Path) -> int:
+    h = int(hashlib.sha1(str(root).encode()).hexdigest()[:6], 16)
+    return 18800 + (h % 1000)
+
+
+def _ssh_tunnel_hint(port: int) -> str:
+    user = os.environ.get("USER") or os.environ.get("LOGNAME") or "user"
+    conn = (os.environ.get("SSH_CONNECTION") or "").split()
+    host = conn[2] if len(conn) >= 3 else (socket.gethostname() or "remote-host")
+    return f"  ssh -N -L {port}:127.0.0.1:{port} {user}@{host}"
+
+
+def _start_server(root: Path, port: int | None = None) -> dict:
+    if port is not None and (port <= 0 or port > 65535):
+        sys.exit(f"cm: invalid port {port}")
+    if port is not None and not _port_available(port):
+        sys.exit(f"cm: port {port} is already in use")
     reg = _registry(root)
     log = STATE / "logs" / f"{_slug(root)}.log"
     log.parent.mkdir(parents=True, exist_ok=True)
@@ -214,10 +266,18 @@ def _start_server(root: Path) -> dict:
     pdir = DATA / "projects" / _slug(root)
     env["JUPYTER_PATH"] = os.pathsep.join(p for p in (str(pdir), env.get("JUPYTER_PATH", "")) if p)
     env["CELLMATE_ROOT"] = str(root)
-    for attempt in range(3):
-        port, token = _free_port(), secrets.token_hex(24)
+    attempts = 1 if port is not None else 3
+    ssh_port = _ssh_preferred_port(root) if (port is None and _is_ssh()) else None
+    for attempt in range(attempts):
+        if port is not None:
+            chosen_port = port
+        elif attempt == 0 and ssh_port is not None and _port_available(ssh_port):
+            chosen_port = ssh_port
+        else:
+            chosen_port = _free_port()
+        token = secrets.token_hex(24)
         cmd = [sys.executable, "-m", "jupyterlab", "--no-browser",
-               "--ServerApp.ip=127.0.0.1", f"--ServerApp.port={port}", "--ServerApp.port_retries=0",
+               "--ServerApp.ip=127.0.0.1", f"--ServerApp.port={chosen_port}", "--ServerApp.port_retries=0",
                f"--ServerApp.root_dir={root}", f"--IdentityProvider.token={token}",
                # stop when idle: only once no kernels are left (open notebooks keep it up)
                "--ServerApp.shutdown_no_activity_timeout=3600",
@@ -231,7 +291,7 @@ def _start_server(root: Path) -> dict:
             lf.flush()
             proc = subprocess.Popen(cmd, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=lf,
                                     stderr=subprocess.STDOUT, start_new_session=True)
-        info = {"pid": proc.pid, "port": port, "token": token, "root": str(root), "log": str(log)}
+        info = {"pid": proc.pid, "port": chosen_port, "token": token, "root": str(root), "log": str(log)}
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline and proc.poll() is None:
             if _alive(info):
@@ -246,11 +306,14 @@ def _start_server(root: Path) -> dict:
     sys.exit("cm: JupyterLab didn't start. Last lines of " + str(log) + ":\n" + "\n".join(tail))
 
 
-def server_for(root: Path) -> dict:
+def server_for(root: Path, port: int | None = None) -> dict:
     info = _load(_registry(root))
     if info and _alive(info):
+        if port is not None and info.get("port") != port:
+            print(f"cm: reusing running server on port {info['port']} "
+                  f"(run 'cm --stop' first to restart on port {port})", file=sys.stderr)
         return info
-    return _start_server(root)
+    return _start_server(root, port=port)
 
 
 def _open_sessions(info: dict) -> set:
@@ -277,8 +340,17 @@ def _new_notebook(path: Path, track: bool):
         return
     created = STATE / "created.json"
     paths = _load(created) or []
-    created.parent.mkdir(parents=True, exist_ok=True)
-    created.write_text(json.dumps(paths + [str(path)]))
+    if str(path) not in paths:
+        paths.append(str(path))
+    _save_json(created, paths)
+
+
+def _mark_opening(path: Path) -> None:
+    opening = STATE / "opening.json"
+    now = time.time()
+    entries = {k: v for k, v in (_load(opening) or {}).items() if isinstance(v, (int, float)) and now - v < 30}
+    entries[str(path)] = now
+    _save_json(opening, entries)
 
 
 def _untouched(path: Path) -> bool:
@@ -296,6 +368,9 @@ def cleanup_untouched(keep: Path | None = None):
     paths = _load(created) or []
     if not paths:
         return
+    now = time.time()
+    opening = {k: v for k, v in (_load(STATE / "opening.json") or {}).items()
+               if isinstance(v, (int, float)) and now - v < 20}
     open_by_root: dict = {}
     left = []
     for p in map(Path, paths):
@@ -306,6 +381,9 @@ def cleanup_untouched(keep: Path | None = None):
             continue
         if not _untouched(p):
             continue  # it's the user's now; stop tracking it
+        if str(p) in opening:
+            left.append(str(p))
+            continue  # browser tab is still booting JupyterLab
         root = _project_root(p.parent)
         if root not in open_by_root:
             info = _load(_registry(root))
@@ -318,7 +396,7 @@ def cleanup_untouched(keep: Path | None = None):
             left.append(str(p))
         else:
             p.unlink()
-    created.write_text(json.dumps(left))
+    _save_json(created, left)
 
 
 def _dated_name(where: Path) -> Path:
@@ -329,7 +407,7 @@ def _dated_name(where: Path) -> Path:
     return p
 
 
-def _open(info: dict, rel: str) -> str:
+def _open(info: dict, rel: str, full_path: Path | None = None) -> str:
     """Open the notebook in the project's JupyterLab window if one is open, else
     in a new browser tab. Returns how it was opened."""
     try:
@@ -338,6 +416,8 @@ def _open(info: dict, rel: str) -> str:
             return "opened in your JupyterLab window"
     except (OSError, urllib.error.URLError, ValueError):
         pass
+    if full_path is not None:
+        _mark_opening(full_path)
     url = (f"http://127.0.0.1:{info['port']}/lab/tree/{urllib.parse.quote(rel)}"
            f"?token={info['token']}")
     webbrowser.open(url, new=2)  # an http URL: a file:// redirect page can go to a file manager
@@ -345,6 +425,126 @@ def _open(info: dict, rel: str) -> str:
 
 
 # ------------------------------------------------------------------ admin --
+
+_SKIP_SCAN_DIRS = {".git", ".venv", "venv", "env", "node_modules", "__pycache__",
+                   ".ipynb_checkpoints", ".pytest_cache", "dist", "build", "target"}
+
+
+def _join_src(x) -> str:
+    return "".join(x) if isinstance(x, list) else (x or "")
+
+
+def _age(mtime: float) -> str:
+    sec = max(0, int(time.time() - mtime))
+    if sec < 60:
+        return "just now"
+    if sec < 3600:
+        return f"{sec // 60}m ago"
+    if sec < 86400:
+        return f"{sec // 3600}h ago"
+    if sec < 14 * 86400:
+        return f"{sec // 86400}d ago"
+    return dt.date.fromtimestamp(mtime).isoformat()
+
+
+def _iter_project_notebooks(root: Path) -> list[tuple[float, Path]]:
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_SCAN_DIRS and not d.startswith(".venv")]
+        for fn in filenames:
+            if fn.endswith(".ipynb"):
+                p = Path(dirpath) / fn
+                try:
+                    found.append((p.stat().st_mtime, p))
+                except OSError:
+                    continue
+    found.sort(key=lambda t: t[0], reverse=True)
+    return found
+
+
+def _list_notebooks(root: Path, cwd: Path):
+    nbs = _iter_project_notebooks(root)
+    if not nbs:
+        print(f"cm: no notebooks in {root}")
+        return
+    info = _load(_registry(root))
+    open_rels = _open_sessions(info) if info and _alive(info) else set()
+    for mtime, p in nbs:
+        rel_root = p.relative_to(root).as_posix()
+        shown = os.path.relpath(p, cwd)
+        mark = "●" if rel_root in open_rels else " "
+        summary, count = "", 0
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            cells = data.get("cells") or []
+            count = len(cells)
+            for c in cells:
+                src = _join_src(c.get("source")).strip()
+                if not src:
+                    continue
+                role = ((c.get("metadata") or {}).get("cellmate") or {}).get("role")
+                if c.get("cell_type") == "markdown" or role == "prompt":
+                    summary = src.splitlines()[0].lstrip("# ").strip()[:72]
+                    break
+            if not summary and cells:
+                first = _join_src(cells[0].get("source")).strip()
+                summary = first.splitlines()[0][:64] if first else ""
+        except (OSError, ValueError):
+            pass
+        tail = f" — {summary}" if summary else ""
+        print(f"{mark} {shown}  ({_age(mtime)}, {count} cell{'s' if count != 1 else ''}){tail}")
+
+
+def _search_project(root: Path, cwd: Path, query: str):
+    needle = query.strip().lower()
+    if not needle:
+        print("cm: empty search query")
+        return
+    total_hits = 0
+    for notes_rel in ("RESEARCH.md", ".cellmate/notes.md"):
+        np = root / notes_rel
+        if np.is_file():
+            try:
+                lines = np.read_text(encoding="utf-8").splitlines()
+            except OSError:
+                lines = []
+            hits = [(i, ln.strip()) for i, ln in enumerate(lines, 1) if needle in ln.lower()]
+            if hits:
+                total_hits += len(hits)
+                print(os.path.relpath(np, cwd))
+                for lineno, text in hits[:8]:
+                    print(f"  line {lineno}: {text[:120]}")
+    for _, p in _iter_project_notebooks(root):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        nb_hits = []
+        for idx, c in enumerate(data.get("cells") or [], 1):
+            role = ((c.get("metadata") or {}).get("cellmate") or {}).get("role")
+            kind = "request" if role == "prompt" else ("note" if role == "agent" and c.get("cell_type") == "markdown"
+                                                       else c.get("cell_type", "code"))
+            src = _join_src(c.get("source"))
+            for ln in src.splitlines():
+                if needle in ln.lower():
+                    nb_hits.append(f"  [{idx} · {kind}] {ln.strip()[:120]}")
+                    break
+            for o in c.get("outputs") or []:
+                otext = _join_src(o.get("text"))
+                if not otext and isinstance(o.get("data"), dict):
+                    otext = _join_src(o["data"].get("text/plain"))
+                if otext and needle in otext.lower():
+                    match_ln = next((ln.strip() for ln in otext.splitlines() if needle in ln.lower()), "")
+                    if match_ln:
+                        nb_hits.append(f"  [{idx} · output] {match_ln[:120]}")
+                        break
+        if nb_hits:
+            total_hits += len(nb_hits)
+            print(os.path.relpath(p, cwd))
+            for h in nb_hits[:10]:
+                print(h)
+    if not total_hits:
+        print(f"cm: nothing matched {query!r} in {root}")
 
 def _migrate_name():
     """claude-cell was renamed cellmate: move its data and state folders over."""
@@ -373,6 +573,17 @@ def _migrate_v2():
     shutil.rmtree(DATA / "overlays", ignore_errors=True)
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.touch()
+
+
+def _logs(root: Path, lines: int = 60):
+    log = STATE / "logs" / f"{_slug(root)}.log"
+    if not log.exists():
+        print(f"cm: no server log yet for {root} ({log})")
+        return
+    tail = log.read_text(errors="replace").splitlines()[-lines:]
+    print(f"--- {log} (last {len(tail)} lines) ---")
+    if tail:
+        print("\n".join(tail))
 
 
 def _status():
@@ -452,8 +663,12 @@ def main(argv=None):
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("name", nargs="?", help="notebook to open or create (default: a new dated one)")
     ap.add_argument("--python", help="interpreter (or env dir) for the kernel instead of auto-detecting")
+    ap.add_argument("--port", type=int, help="port for the JupyterLab server (useful for SSH forwarding)")
     ap.add_argument("--no-open", action="store_true", help="don't open a browser; print the URL")
+    ap.add_argument("-l", "--list", action="store_true", help="list notebooks in this project")
+    ap.add_argument("-s", "--search", metavar="QUERY", help="search across project notebooks and research notes")
     ap.add_argument("--status", action="store_true", help="list running notebook servers")
+    ap.add_argument("--logs", action="store_true", help="print recent server log output for this project")
     ap.add_argument("--stop", nargs="?", const="here", metavar="all",
                     help="stop this project's server (or `all`)")
     a = ap.parse_args(argv)
@@ -462,8 +677,14 @@ def main(argv=None):
     _migrate_v2()
     cwd = Path.cwd().resolve()
     root = _project_root(cwd).resolve()
+    if a.list:
+        return _list_notebooks(root, cwd)
+    if a.search is not None:
+        return _search_project(root, cwd, a.search)
     if a.status:
         return _status()
+    if a.logs:
+        return _logs(root)
     if a.stop:
         return _stop(None if a.stop == "all" else root)
 
@@ -482,15 +703,22 @@ def main(argv=None):
         nb = _dated_name(cwd)
 
     env_desc = ensure_kernel(root, a.python)
-    info = server_for(root)
+    info = server_for(root, port=a.port)
     if not nb.exists():
         nb.parent.mkdir(parents=True, exist_ok=True)
         _new_notebook(nb, track=not a.name)  # named ones are the user's: never auto-deleted
     rel = nb.relative_to(root).as_posix()
     url = f"http://127.0.0.1:{info['port']}/lab?token={info['token']}"
-    how = "" if a.no_open else " · " + _open(info, rel)
+    ssh = _is_ssh()
+    if a.no_open:
+        how = ""
+    elif ssh:
+        how = " · remote SSH session"
+    else:
+        how = " · " + _open(info, rel, nb)
     shown = os.path.relpath(nb, cwd)
-    print(f"→ {shown} · {env_desc}{how}\n  {url}")
+    extra = f"\n{_ssh_tunnel_hint(info['port'])}" if ssh else ""
+    print(f"→ {shown} · {env_desc}{how}\n  {url}{extra}")
 
 
 if __name__ == "__main__":
