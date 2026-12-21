@@ -108,4 +108,12 @@ TOOL_NAMES = {t["name"] for t in TOOLS}
 INTERRUPTED = ("The researcher interrupted this code (KeyboardInterrupt). Stop here and "
                "wait for their instructions.")
 CANCELLED = "Not run: the researcher stopped this turn."
+
+TARGET_NOTE = """
+
+(They asked this from cell {id}, shown above as the cell they're asking about, so "this",
+"it" and "here" mean that cell. To change it, use edit_cell on it: they see your change as a
+diff inside the cell and accept or reject it, so never add a corrected copy instead. To add a
+step after it, use run_cell; new cells go right below it. If all you did was change the cell,
+say what you changed in one short sentence, or say nothing.)"""
 CLOSED = "Not run: the notebook was closed."

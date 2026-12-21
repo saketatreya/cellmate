@@ -32,7 +32,18 @@ def mcp(method, params, mid=[0]):
         return json.loads(r.read())["result"]
 
 
-MODELS = {"availableModels": [{"modelId": "gemini-fake", "name": "Gemini Fake"}], "currentModelId": "gemini-fake"}
+MODELS = {"availableModels": [{"modelId": f"gemini-fake-{l}", "name": f"Gemini Fake ({l})"} for l in ("low", "high")]
+           + [{"modelId": "claude-via-agy-low", "name": "Claude via agy (Low)"}],
+           "currentModelId": "gemini-fake-high"}
+config = {"model": "gemini-fake", "thought_level": "high"}
+started = False
+
+
+def config_options():
+    return [{"id": "model", "type": "select", "currentValue": config["model"],
+             "options": [{"value": "gemini-fake", "name": "Gemini Fake"}, {"value": "claude-via-agy", "name": "Claude via agy"}]},
+            {"id": "thought_level", "type": "select", "currentValue": config["thought_level"],
+             "options": [{"value": v} for v in ("low", "high")]}]
 
 while True:
     m = read()
@@ -45,10 +56,16 @@ while True:
             continue
         mcp_url = p["mcpServers"][0]["url"]
         assert "notebook" in json.dumps(p["_meta"]) or p["_meta"]["antigravity"]["systemPrompt"]["append"]
+        import time
+        time.sleep(1.5)  # like the real one, a session takes a moment to start
         session = "agy-fake-1"
-        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": session, "models": MODELS}})
-    elif method == "session/set_model":
-        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": session, "models": MODELS,
+                                                      "configOptions": config_options()}})
+    elif method in ("session/set_config_option", "session/prompt") and p.get("sessionId") != session:
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "Missing sessionId"}})
+    elif method == "session/set_config_option":
+        config[p["configId"]] = p["value"]
+        send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": config_options()}})
     elif method == "session/prompt":
         update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Looking.\n"}})
         # it tries to edit a file itself: the client must refuse
@@ -68,7 +85,7 @@ while True:
         mcp("initialize", {"protocolVersion": "2025-06-18"})
         res = mcp("tools/call", {"name": "run_cell", "arguments": {"code": "print(1 + 1)"}})
         update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text",
-                "text": f"PERM={perm}\nRESULT={res['content'][0]['text']!r}\n"}})
+                "text": f"PERM={perm}\nRESULT={res['content'][0]['text']!r}\nCONFIG={config['model']}/{config['thought_level']}\n"}})
         update({"sessionUpdate": "usage_update", "used": 5000, "size": 1000000})
         send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
     elif method == "session/cancel":

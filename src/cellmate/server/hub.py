@@ -13,10 +13,12 @@ import os
 import secrets
 import time
 
+from . import catalog
 from . import outputs as out
 from . import risk
 from .agents import agy, claude_code
-from .prompts import AGY_EXTRA, CANCELLED, CLAUDE_EXTRA, CLOSED, INTERRUPTED, SYSTEM, TOOL_NAMES
+from .prompts import (AGY_EXTRA, CANCELLED, CLAUDE_EXTRA, CLOSED, INTERRUPTED, SYSTEM, TARGET_NOTE,
+                      TOOL_NAMES)
 
 log = logging.getLogger("cellmate")
 DETACHED_GRACE = 600  # keep a notebook's agents this long after its window goes away
@@ -55,7 +57,8 @@ class NotebookSession:
             if name == "claude":
                 self.agents[name] = claude_code.ClaudeCode(self.hub.root, url, SYSTEM + CLAUDE_EXTRA, sid)
             elif name == "agy":
-                self.agents[name] = agy.Antigravity(self.hub.root, url, SYSTEM + AGY_EXTRA, sid)
+                self.agents[name] = agy.Antigravity(self.hub.root, url, SYSTEM + AGY_EXTRA, sid,
+                                                    on_catalog=lambda c: self.hub.set_catalog("agy", c))
             else:
                 raise ValueError(f"unknown agent {name!r}")
         return self.agents[name]
@@ -111,7 +114,13 @@ class NotebookSession:
             ctx = out.context_block(msg.get("context") or {}, path=self.path,
                                     kernel_cwd=self.kernel_cwd, root=self.hub.root, first_turn=first)
             text = f"{ctx}\n\n{msg.get('text', '')}"
-            res = await agent.turn(text, model=msg.get("model"), effort=msg.get("effort"),
+            target = msg.get("target")
+            if target:
+                text += TARGET_NOTE.format(id=str(target)[:8])
+            model = msg.get("model")
+            if name == "claude" and model == "default":
+                model = None
+            res = await agent.turn(text, model=model, effort=msg.get("effort"),
                                    emit=lambda ev: self._on_event(tid, name, ev))
         except Exception as e:  # noqa: BLE001 - report anything to the notebook
             log.exception("turn failed")
@@ -119,6 +128,7 @@ class NotebookSession:
         finally:
             self.turn = None
             self._cancel_calls(CANCELLED)
+        res["model_label"] = self.hub.model_label(name, res.get("model"))
         self.send({"type": "done", "turn": tid, "agent": name,
                    "elapsed": round(time.monotonic() - t0, 1), **res})
 
@@ -151,8 +161,7 @@ class NotebookSession:
                 await a.start(lambda ev: self._on_event(None, name, ev))
             except Exception as e:  # noqa: BLE001
                 return self.send({"type": "notice", "text": f"Antigravity didn't start: {e}"})
-            self.hub.agy_models = a.models
-            self.hub.broadcast({"type": "agents", "agents": self.hub.agents_info()})
+            # (start() reported the model list through on_catalog)
 
     # ---- tools (called from the MCP endpoint) ----------------------------------
 
@@ -238,8 +247,45 @@ class Hub:
         self.sessions: dict = {}    # nbid -> NotebookSession
         self.by_token: dict = {}    # MCP token -> NotebookSession
         self.usage: dict = {}
-        self.agy_models: list = []
+        self.catalog: dict = catalog.load()  # last known; refreshed from the CLIs below
+        self.fresh: set = set()  # agents whose list was confirmed since this server started
         self._open_waits: dict = {}
+        if claude_code.available():
+            asyncio.ensure_future(self._refresh_claude_catalog())
+
+    async def _refresh_claude_catalog(self):
+        try:
+            cat = await catalog.claude_models()
+        except Exception:  # noqa: BLE001 - the cached list stays in use
+            log.exception("cellmate: listing Claude models failed")
+            return
+        if cat:
+            self.set_catalog("claude", cat)
+
+    def set_catalog(self, agent: str, cat: dict):
+        """What an agent's CLI just said it offers (confirming or replacing the cached list)."""
+        changed = self.catalog.get(agent) != cat
+        if changed:
+            self.catalog[agent] = cat
+            catalog.save(self.catalog)
+        if changed or agent not in self.fresh:
+            self.fresh.add(agent)
+            self.broadcast({"type": "agents", "agents": self.agents_info()})
+
+    def model_label(self, agent: str, model) -> str | None:
+        """'claude-opus-5-5' -> 'Opus 5.5'; 'gemini-4-carbon (low)' -> 'Gemini Carbon, low thinking'."""
+        if not model:
+            return None
+        models = (self.catalog.get(agent) or {}).get("models") or []
+        if agent == "claude":
+            for m in models:
+                if m["id"] != "default" and model in (m.get("resolved"), m["id"]):
+                    return m["label"]
+            return model
+        fam, _, lvl = model.partition(" (")
+        lvl = lvl.rstrip(")")
+        name = next((m["label"] for m in models if m["id"] == fam), fam)
+        return f"{name}, {lvl} thinking" if lvl else name
 
     @property
     def mcp_base(self) -> str:
@@ -247,13 +293,16 @@ class Hub:
         return f"http://127.0.0.1:{self.app.port}{base}cellmate/mcp/"
 
     def agents_info(self) -> list:
-        agy_models = [{"id": "", "label": "Default"}] + [{"id": i, "label": lbl} for i, lbl in self.agy_models]
-        return [
-            {"id": "claude", "label": "Claude", "available": claude_code.available(),
-             **claude_code.info()},
-            {"id": "agy", "label": "Antigravity", "available": agy.available(),
-             "models": agy_models, "models_known": bool(self.agy_models)},
-        ]
+        """Each agent with the models it offers: [] until its CLI has been asked
+        (Claude at server start; Antigravity when its first session starts)."""
+        out = []
+        for aid, label, ok in (("claude", "Claude", claude_code.available()),
+                               ("agy", "Antigravity", agy.available())):
+            cat = self.catalog.get(aid) or {}
+            out.append({"id": aid, "label": label, "available": ok,
+                        "models": cat.get("models") or [], "default": cat.get("default") or {},
+                        "effort_label": cat.get("effort_label") or "Effort", "fresh": aid in self.fresh})
+        return out
 
     def broadcast(self, msg: dict):
         for w in list(self.windows):

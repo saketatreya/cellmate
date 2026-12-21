@@ -1,23 +1,36 @@
 /**
- * One notebook's agent: the composer, turns, and the notebook tools the agent
- * calls (run_cell, peek, edit_cell, read_notebook), executed on the live notebook
- * so cells and outputs behave exactly like the researcher's own.
+ * One notebook's agent.
+ *
+ * The researcher asks in the notebook itself: on the line at its end (the next
+ * step), or with Ctrl/Cmd+K on a cell (this cell). The agent's work arrives as
+ * ordinary cells, tied to the request by a thread in the margin; its changes to
+ * existing cells show as diffs inside those cells, to accept or reject.
+ *
+ * The notebook tools the agent calls (run_cell, peek, edit_cell, read_notebook)
+ * run here, on the live notebook, so cells and outputs behave exactly like the
+ * researcher's own.
  */
-import { Cell, CodeCell, ICellModel, MarkdownCell } from '@jupyterlab/cells';
+import { InputDialog, Notification } from '@jupyterlab/apputils';
+import { Cell, CodeCell, MarkdownCell } from '@jupyterlab/cells';
 import { NotebookActions, NotebookPanel } from '@jupyterlab/notebook';
 import { Kernel, KernelMessage } from '@jupyterlab/services';
 import { UUID } from '@lumino/coreutils';
-import { BoxLayout } from '@lumino/widgets';
+import { Widget } from '@lumino/widgets';
 
-import { Composer } from './composer';
+import { AskLine } from './askline';
+import { agentLabel, IChoice, modelName, modelOf } from './catalog';
 import { Connection, Msg } from './connection';
 import { lineDiff } from './diff';
+import { hideDiff, showDiff } from './mergediff';
+import { openModelMenu } from './modelmenu';
+import { ICCMeta, KEY, VARS_CODE, el, meta, outputsText, setMeta, slugify } from './util';
 
 export interface ISettings {
   agent: string;
   claudeModel: string;
   claudeEffort: string;
   agyModel: string;
+  agyEffort: string;
   askBefore: Record<string, boolean>;
   suggestRename: boolean;
 }
@@ -27,33 +40,17 @@ export const DEFAULT_SETTINGS: ISettings = {
   claudeModel: '',
   claudeEffort: '',
   agyModel: '',
+  agyEffort: '',
   askBefore: { shell: true, delete: true, install: true, overwrite: true, editMyCells: true },
   suggestRename: true
 };
 
-const KEY = 'cellmate';
-const LABEL: Record<string, string> = { claude: 'Claude', agy: 'Antigravity' };
-const RISK_LABEL: Record<string, string> = {
+const RISK: Record<string, string> = {
   shell: 'runs a shell command',
   delete: 'deletes or moves files',
   install: 'installs packages',
   overwrite: 'overwrites a file'
 };
-
-interface ICCMeta {
-  role?: 'prompt' | 'agent';
-  agent?: string;
-  model?: string;
-  turn?: string;
-  sent?: string;
-  status?: string;
-  elapsed?: number;
-  cells?: string[];
-  edits?: Record<string, string>;
-  note?: boolean;
-  warnings?: string[];
-  error?: string;
-}
 
 interface IActivity {
   title: string;
@@ -67,119 +64,22 @@ interface IToolResult {
   [key: string]: any;
 }
 
-/** Python run silently (no history, no cell) to list the kernel's variables. */
-const VARS_CODE = `
-def __cc_vars():
-    import types
-    ns = get_ipython().user_ns
-    hidden = {"In", "Out", "exit", "quit", "get_ipython", "open"}
-    out = []
-    for name, val in list(ns.items()):
-        if name.startswith("_") or name in hidden or isinstance(val, (types.ModuleType, type)):
-            continue
-        if type(val).__name__ == "builtin_function_or_method":
-            continue
-        try:
-            d = type(val).__name__
-            shape = getattr(val, "shape", None)
-            if shape is not None and not callable(shape):
-                d += f" shape={tuple(shape)}"
-            elif isinstance(val, (list, tuple, dict, set, str)):
-                d += f" len={len(val)}"
-            cols = getattr(val, "columns", None)
-            if cols is not None and not callable(cols):
-                names = [str(c) for c in list(cols)[:15]]
-                d += f" columns={names}" + ("..." if len(cols) > 15 else "")
-        except Exception:
-            d = type(val).__name__
-        out.append(f"- {name}: {d}")
-        if len(out) >= 60:
-            out.append("- ... (more not shown)")
-            break
-    print("\\n".join(out))
-__cc_vars()
-del __cc_vars
-`;
-
-const STOPWORDS = new Set(
-  ('a an the of in on for to and or with me my show load please can you i this that is it ' +
-    'from by at as be what how do does per vs into using use make let lets s our we some ' +
-    'about all any just also then them its are was were will would could should ' +
-    'plot plots chart graph read compute calculate get find which who why when where whether ' +
-    'there here look check tell give help need want like sure ok analyze analyse explore quick ' +
-    'quickly now again data file files csv tsv json parquet xlsx txt fastest most more best ' +
-    'grows grow growing compare see figure out run fix error cell notebook new first').split(' ')
-);
-
-function meta(c: Cell | ICellModel): ICCMeta {
-  const model = (c as Cell).model ?? (c as ICellModel);
-  return (model.getMetadata(KEY) as ICCMeta) || {};
-}
-
-function setMeta(c: Cell, patch: Partial<ICCMeta>): void {
-  const next: any = { ...meta(c), ...patch };
-  for (const k of Object.keys(next)) {
-    if (next[k] === undefined) {
-      delete next[k];
-    }
-  }
-  c.model.setMetadata(KEY, next);
-}
-
-function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  cls = '',
-  text = ''
-): HTMLElementTagNameMap[K] {
-  const e = document.createElement(tag);
-  if (cls) {
-    e.className = cls;
-  }
-  if (text) {
-    e.textContent = text;
-  }
-  return e;
-}
-
-function outputsText(outputs: any[]): string {
-  const parts: string[] = [];
-  for (const o of outputs) {
-    if (o.output_type === 'stream') {
-      parts.push(Array.isArray(o.text) ? o.text.join('') : o.text);
-    } else if (o.output_type === 'error') {
-      parts.push(`${o.ename}: ${o.evalue}`);
-    } else if (o.data?.['image/png']) {
-      parts.push('[figure]');
-    } else if (o.data?.['text/plain']) {
-      const t = o.data['text/plain'];
-      parts.push(Array.isArray(t) ? t.join('') : t);
-    }
-  }
-  const s = parts.join('\n').trim();
-  return s.length > 3000 ? s.slice(0, 3000) + '\n…' : s;
-}
-
-function slugify(text: string): string {
-  // data/sales_2025.csv -> sales 2025
-  const plain = text
-    .toLowerCase()
-    .replace(/[\w./~-]*\/([\w-]+)\.\w+/g, ' $1 ')
-    .replace(/([\w-]+)\.(csv|tsv|json|parquet|xlsx?|txt|pkl|npy|npz|h5|nc|zarr)\b/g, ' $1 ')
-    .replace(/_/g, ' ');
-  const words = (plain.match(/[a-z0-9]+/g) || []).filter(
-    w => !STOPWORDS.has(w) && w.length > 1
-  );
-  return words.slice(0, 4).join('-');
+interface IDecision {
+  ok: boolean;
+  reason: string;
 }
 
 class Turn {
   constructor(
     readonly id: string,
     readonly agent: string,
-    readonly model: string,
-    readonly promptId: string
+    readonly text: string,
+    /** Asked from this cell (Ctrl/Cmd+K). */
+    readonly target: string | null,
+    /** The request cell; for a cell's request, made only once the agent adds cells. */
+    public promptId: string | null
   ) {
-    this.cursorId = promptId;
+    this.cursorId = promptId ?? target ?? '';
   }
   cursorId: string;
   created: string[] = [];
@@ -187,7 +87,13 @@ class Turn {
   noteId: string | null = null;
   noteText = '';
   noteTimer: number | null = null;
+  /** A cell's request: the agent's words before it's clear where they belong. */
+  pending = '';
+  /** ...which explain its change to that cell, if that's what it did. */
+  explanation = '';
+  changedTarget = false;
   activity: IActivity[] = [];
+  live = '';
   started = Date.now();
   stopping = false;
   executing = false;
@@ -196,24 +102,33 @@ class Turn {
   tools: Promise<void> = Promise.resolve();
 }
 
+function secs(ms: number): string {
+  const s = Math.round(ms / 1000);
+  return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`;
+}
+
 export class NotebookAgent {
   readonly nbid = UUID.uuid4();
-  readonly composer: Composer;
+  readonly askLine: AskLine;
 
   constructor(
     readonly panel: NotebookPanel,
     private conn: Connection,
     private settings: () => ISettings
   ) {
-    this.composer = new Composer({
-      send: (text, attached) => void this.ask(text, attached),
-      stop: () => this.stop(),
-      agentChanged: (agent, model) => this.agentChanged(agent, model),
-      focusNotebook: () => this.panel.content.activate()
-    });
-    const layout = panel.layout as BoxLayout;
-    layout.addWidget(this.composer);
-    BoxLayout.setStretch(this.composer, 0);
+    this.askLine = new AskLine(
+      {
+        submit: text => {
+          void this.ask(text).then(ok => ok && this.askLine.setText(''));
+        },
+        stop: () => this.stop(),
+        openMenu: anchor => this.openMenu(anchor),
+        leave: () => this.toNotebook()
+      },
+      'end'
+    );
+    // The line at the end of the notebook replaces "Click to add a cell".
+    (panel.content.layout as any).footer = this.askLine;
 
     this.unsubscribe = conn.onNotebook(this.nbid, m => this.onMessage(m));
     NotebookActions.executed.connect(this.onExecuted, this);
@@ -231,9 +146,9 @@ export class NotebookAgent {
     );
     panel.disposed.connect(() => this.dispose());
     void panel.context.ready.then(() => {
-      this.panel.content.model?.cells.changed.connect(() => this.scheduleDecorate());
+      this.nb.model?.cells.changed.connect(() => this.scheduleDecorate());
       this.decorateAll();
-      this.setupComposer();
+      this.showChoice();
       if (this.conn.connected) {
         this.attachToServer();
       }
@@ -267,6 +182,15 @@ export class NotebookAgent {
     return pre.length === 1 ? pre[0] : null;
   }
 
+  private isBlank(c: Cell): boolean {
+    return (
+      c.model.type === 'code' &&
+      !c.model.sharedModel.getSource().trim() &&
+      (c as CodeCell).model.outputs.length === 0 &&
+      !meta(c).role
+    );
+  }
+
   private insertCell(index: number, type: 'code' | 'markdown', source: string, m: ICCMeta): Cell {
     const sm = this.nb.model!.sharedModel;
     sm.insertCell(index, { cell_type: type, source, metadata: { [KEY]: m } as any });
@@ -274,7 +198,6 @@ export class NotebookAgent {
     if (type === 'markdown') {
       (cell as MarkdownCell).rendered = true;
     }
-    this.decorate(cell);
     return cell;
   }
 
@@ -282,14 +205,10 @@ export class NotebookAgent {
   private insertForTurn(t: Turn, type: 'code' | 'markdown', source: string, extra: ICCMeta = {}): Cell {
     let i = this.indexOf(t.cursorId);
     i = i < 0 ? this.nb.widgets.length : i + 1;
-    const cell = this.insertCell(i, type, source, {
-      role: 'agent',
-      agent: t.agent,
-      turn: t.id,
-      ...extra
-    });
+    const cell = this.insertCell(i, type, source, { role: 'agent', agent: t.agent, turn: t.id, ...extra });
     t.cursorId = cell.model.id;
     t.created.push(cell.model.id);
+    this.scheduleDecorate();
     return cell;
   }
 
@@ -318,7 +237,7 @@ export class NotebookAgent {
     };
   }
 
-  /** The cell's (empty by default) header or footer widget node, once the cell is rendered. */
+  /** The cell's (empty by default) header or footer node, once the cell is rendered. */
   private slot(cell: Cell, which: 'header' | 'footer'): HTMLElement | null {
     const host = cell.node.querySelector(
       `:scope > ${which === 'header' ? '.jp-CellHeader' : '.jp-CellFooter'}`
@@ -328,7 +247,7 @@ export class NotebookAgent {
       void cell.ready.then(() => {
         this.pendingReady.delete(cell);
         if (!cell.isDisposed) {
-          this.decorate(cell);
+          this.decorate(cell, this.nb.widgets.indexOf(cell));
         }
       });
     }
@@ -339,7 +258,70 @@ export class NotebookAgent {
     requestAnimationFrame(() => cell.node.scrollIntoView({ block: 'nearest', behavior: 'smooth' }));
   }
 
-  // ---- server ------------------------------------------------------------------
+  /** Back to the notebook in command mode (Escape, or ArrowUp from an empty line). */
+  private toNotebook(index?: number): void {
+    if (index !== undefined) {
+      this.nb.activeCellIndex = index;
+    }
+    this.nb.mode = 'command';
+    this.nb.activeCell?.node.focus();
+  }
+
+  // ---- agent and model -----------------------------------------------------------
+
+  private choice(): IChoice {
+    const m = this.nbMeta();
+    const s = this.settings();
+    const agent = m.agent || s.agent || 'claude';
+    const saved = this.remembered()[agent];
+    if (saved) {
+      return { agent, ...saved };
+    }
+    return agent === 'agy'
+      ? { agent, model: s.agyModel || '', effort: s.agyEffort || '' }
+      : { agent, model: s.claudeModel || '', effort: s.claudeEffort || '' };
+  }
+
+  private remembered(): Record<string, { model: string; effort: string }> {
+    const out: Record<string, { model: string; effort: string }> = {};
+    for (const [k, v] of Object.entries((this.nbMeta().models || {}) as Record<string, any>)) {
+      out[k] = typeof v === 'string' ? { model: v, effort: '' } : { model: v?.model || '', effort: v?.effort || '' };
+    }
+    return out;
+  }
+
+  private setChoice(c: IChoice): void {
+    const models = { ...(this.nbMeta().models || {}), [c.agent]: { model: c.model, effort: c.effort } };
+    this.setNbMeta({ agent: c.agent, models });
+    this.showChoice();
+    if (c.agent === 'agy') {
+      this.conn.send({ type: 'warm', nb: this.nbid, agent: 'agy' });
+    }
+  }
+
+  private showChoice(): void {
+    const c = this.choice();
+    const agents = this.conn.agents;
+    for (const line of [this.askLine, this.inline?.line]) {
+      line?.setChoice(agentLabel(agents, c.agent), modelName(agents, c), c.effort);
+    }
+  }
+
+  private openMenu(anchor: HTMLElement): void {
+    openModelMenu(anchor, {
+      agents: this.conn.agents,
+      current: this.choice(),
+      remembered: this.remembered(),
+      pick: c => this.setChoice(c),
+      needModels: agent => {
+        if (agent === 'agy') {
+          this.conn.send({ type: 'warm', nb: this.nbid, agent });
+        }
+      }
+    });
+  }
+
+  // ---- server --------------------------------------------------------------------
 
   private attachToServer(): void {
     this.conn.send({
@@ -348,24 +330,8 @@ export class NotebookAgent {
       path: this.panel.context.path,
       sessions: this.nbMeta().sessions || {}
     });
-    if (this.composer.agent === 'agy') {
+    if (this.choice().agent === 'agy') {
       this.conn.send({ type: 'warm', nb: this.nbid, agent: 'agy' });
-    }
-  }
-
-  private setupComposer(): void {
-    const s = this.settings();
-    const m = this.nbMeta();
-    const agent = m.agent || s.agent;
-    const model = (m.models || {})[agent] ?? (agent === 'agy' ? s.agyModel : s.claudeModel);
-    this.composer.setAgents(this.conn.agents, agent, model || '');
-  }
-
-  private agentChanged(agent: string, model: string): void {
-    const models = { ...(this.nbMeta().models || {}), [agent]: model };
-    this.setNbMeta({ agent, models });
-    if (agent === 'agy') {
-      this.conn.send({ type: 'warm', nb: this.nbid, agent });
     }
   }
 
@@ -373,18 +339,16 @@ export class NotebookAgent {
     const t = this.turn;
     switch (m.type) {
       case 'hello':
-        this.composer.setStatus('');
-        this.setupComposer();
+        this.showChoice();
         this.attachToServer();
         return;
       case 'agents':
-        this.composer.setAgents(this.conn.agents, this.composer.agent, this.composer.model);
+        this.showChoice();
         return;
       case 'disconnected':
         if (t) {
           this.finish({ type: 'done', turn: t.id, status: 'error', error: 'lost the connection to the notebook server' });
         }
-        this.composer.setStatus('Reconnecting to the notebook server…', 'warn');
         return;
       case 'session': {
         const sessions = { ...(this.nbMeta().sessions || {}) };
@@ -397,10 +361,9 @@ export class NotebookAgent {
         return;
       }
       case 'notice':
-        this.composer.setStatus(m.text, 'warn');
+        Notification.warning(m.text, { autoClose: 8000 });
         if (t) {
           t.activity.push({ title: m.text, warn: true });
-          this.renderHeaderFor(t);
         }
         return;
     }
@@ -419,7 +382,10 @@ export class NotebookAgent {
         break;
       case 'activity':
         t.activity.push({ title: m.title, warn: m.warn });
-        this.renderHeaderFor(t);
+        if (!m.warn) {
+          t.live = m.title;
+        }
+        this.renderLive();
         break;
       case 'tool':
         this.closeNote(t);
@@ -433,85 +399,101 @@ export class NotebookAgent {
 
   // ---- asking --------------------------------------------------------------------
 
-  /** Start a turn. With fromCell, that (prompt) cell is the request. */
-  async ask(text: string, attached: string[] = [], opts: { fromCell?: Cell; after?: string } = {}): Promise<boolean> {
+  /**
+   * Start a turn. With `target`, the request is about that cell; with `fromCell`,
+   * that (request) cell is the request.
+   */
+  async ask(text: string, opts: { target?: string; fromCell?: Cell } = {}): Promise<boolean> {
     if (this.turn) {
-      this.composer.setStatus('Still working on the last request. Stop it first.', 'warn');
+      Notification.info('The agent is still working on the last request. Stop it first.', { autoClose: 4000 });
       return false;
     }
     if (!this.conn.connected) {
-      this.composer.setStatus('Not connected to the notebook server; retrying…', 'error');
+      Notification.error(
+        "Not connected to the notebook server. If it stopped, run `cm` in a terminal again.",
+        { autoClose: 8000 }
+      );
       return false;
     }
     if (!this.nb.model) {
       return false;
     }
-    const agent = this.composer.agent;
-    const model = this.composer.model;
+    const c = this.choice();
     const tid = UUID.uuid4().slice(0, 8);
-    const base: ICCMeta = {
+    let target = opts.target ?? null;
+    const request = (extra: ICCMeta = {}): ICCMeta => ({
       role: 'prompt',
-      agent,
-      model: model || undefined,
+      agent: c.agent,
       turn: tid,
       sent: text,
+      model: undefined,
       status: undefined,
       elapsed: undefined,
       cells: [],
       edits: {},
       warnings: [],
-      error: undefined
-    };
-    let prompt: Cell;
+      error: undefined,
+      ...extra
+    });
+    let prompt: Cell | null = null;
     if (opts.fromCell) {
       prompt = opts.fromCell;
-      setMeta(prompt, base);
+      setMeta(prompt, request({ target: target ?? undefined }));
       (prompt as MarkdownCell).rendered = true;
+    } else if (target) {
+      const tc = this.cellById(target);
+      if (tc && this.isBlank(tc)) {
+        // asked from an empty cell: the request takes its place
+        const i = this.indexOf(tc.model.id);
+        prompt = this.insertCell(i, 'markdown', text, request());
+        this.nb.model.sharedModel.deleteCell(i + 1);
+        target = null;
+      }
     } else {
-      const after = opts.after ?? (attached.length === 1 ? attached[0] : undefined);
-      let i = after !== undefined ? this.indexOf(after) : -1;
-      i = i >= 0 ? i + 1 : this.nb.widgets.length;
-      prompt = this.insertCell(i, 'markdown', text, base);
+      prompt = this.insertCell(this.nb.widgets.length, 'markdown', text, request());
       this.removeEmptyCellsBefore(prompt);
     }
-    const t = new Turn(tid, agent, model, prompt.model.id);
+    const t = new Turn(tid, c.agent, text, target, prompt ? prompt.model.id : null);
     this.turn = t;
-    this.composer.setRunning(true);
-    this.composer.sent();
-    this.composer.setStatus('');
-    this.decorate(prompt);
-    this.timer = window.setInterval(() => this.renderHeaderFor(t), 1000);
-    this.scrollTo(prompt);
+    this.closeInline(false);
+    this.timer = window.setInterval(() => this.renderLive(), 1000);
+    this.decorateAll();
+    this.renderLive();
+    if (prompt) {
+      this.scrollTo(prompt);
+    }
     let context: any = {};
     try {
-      context = await this.gatherContext(attached);
+      context = await this.gatherContext(target ? [target] : []);
     } catch (e) {
       console.warn('cellmate: context', e);
     }
     this.ranSince.clear();
     this.restarted = false;
-    const effort = agent === 'claude' ? this.settings().claudeEffort : '';
-    const ok = this.conn.send({ type: 'prompt', nb: this.nbid, turn: tid, agent, model, effort, text, context });
+    const known = modelOf(this.conn.agents, c);
+    const effort = !known || (known.efforts || []).includes(c.effort) ? c.effort : '';
+    const ok = this.conn.send({
+      type: 'prompt',
+      nb: this.nbid,
+      turn: tid,
+      agent: c.agent,
+      model: c.model,
+      effort,
+      text,
+      context,
+      target: target ?? undefined
+    });
     if (!ok) {
       this.finish({ type: 'done', turn: tid, status: 'error', error: 'not connected to the notebook server' });
     }
     return ok;
   }
 
-  /** The empty code cells a new notebook (or Shift+Enter) leaves just above the request. */
+  /** The empty code cells a new notebook (or Shift+Enter) leaves just above a request. */
   private removeEmptyCellsBefore(prompt: Cell): void {
     const sm = this.nb.model!.sharedModel;
     let i = this.indexOf(prompt.model.id) - 1;
-    while (i >= 0) {
-      const c = this.nb.widgets[i];
-      const empty =
-        c.model.type === 'code' &&
-        !c.model.sharedModel.getSource().trim() &&
-        (c as CodeCell).model.outputs.length === 0 &&
-        !meta(c).role;
-      if (!empty) {
-        break;
-      }
+    while (i >= 0 && this.isBlank(this.nb.widgets[i])) {
       sm.deleteCell(i);
       i--;
     }
@@ -566,11 +548,91 @@ export class NotebookAgent {
     });
   }
 
+  /** Ctrl/Cmd+K: ask about the active cell, on a line opened in that cell. */
+  openInline(cell?: Cell | null): void {
+    const c = cell ?? this.nb.activeCell;
+    if (!c) {
+      return this.focusEnd();
+    }
+    if (this.turn) {
+      Notification.info('The agent is still working on the last request. Stop it first.', { autoClose: 4000 });
+      return;
+    }
+    if (meta(c).role === 'prompt') {
+      return this.focusEnd();
+    }
+    const host = this.slot(c, 'header');
+    if (!host) {
+      void c.ready.then(() => this.openInline(c));
+      return;
+    }
+    this.closeInline(false);
+    const id = c.model.id;
+    const line = new AskLine(
+      {
+        submit: text => void this.ask(text, { target: id }),
+        stop: () => this.stop(),
+        openMenu: anchor => this.openMenu(anchor),
+        leave: () => this.closeInline(true)
+      },
+      'cell'
+    );
+    Widget.attach(line, host, host.firstChild as HTMLElement | null);
+    this.inline = { line, cellId: id };
+    c.addClass('mate-asking');
+    this.showChoice();
+    line.focusInput();
+    this.scrollTo(c);
+  }
+
+  private closeInline(refocus: boolean): void {
+    if (!this.inline) {
+      return;
+    }
+    const { line, cellId } = this.inline;
+    this.inline = null;
+    this.cellById(cellId)?.removeClass('mate-asking');
+    if (line.isAttached) {
+      Widget.detach(line);
+    }
+    line.dispose();
+    if (refocus) {
+      const i = this.indexOf(cellId);
+      this.toNotebook(i >= 0 ? i : undefined);
+    }
+  }
+
+  /** Ctrl/Cmd+Shift+K: the line at the end. */
+  focusEnd(): void {
+    this.askLine.node.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    this.askLine.focusInput();
+  }
+
+  /** P: turn the active cell into a request (sent with Shift+Enter). */
+  toPrompt(): void {
+    let c = this.nb.activeCell;
+    if (!c || meta(c).role === 'prompt') {
+      return;
+    }
+    if (c.model.type !== 'markdown') {
+      NotebookActions.changeCellType(this.nb, 'markdown');
+      c = this.nb.activeCell;
+    }
+    if (!c) {
+      return;
+    }
+    setMeta(c, { role: 'prompt', agent: this.choice().agent });
+    (c as MarkdownCell).rendered = false;
+    this.decorateAll();
+    this.nb.mode = 'edit';
+  }
+
+  // ---- runs of request cells (Shift+Enter) ---------------------------------------
+
   /**
    * Cells run in one go (Run All, a multi-cell selection) are scheduled or, for
    * markdown, executed synchronously in one tick. Count them, so a request cell
-   * is sent only when it was run on its own (Shift+Enter on it), and never by
-   * Run All.
+   * is sent only when it was run on its own (Shift+Enter on it), never by Run All.
    */
   private batchFor(): { count: number; prompts: { cell: Cell; active: boolean }[] } {
     if (!this.batch) {
@@ -607,6 +669,8 @@ export class NotebookAgent {
         return;
       }
     }
+    this.changed.delete(cell.model.id);
+    this.slot(cell, 'footer')?.querySelector(':scope > .mate-changed')?.remove();
     this.ranSince.add(cell.model.id);
   }
 
@@ -616,70 +680,63 @@ export class NotebookAgent {
     }
     const only = b.prompts[0];
     if (b.count > 1 || b.prompts.length > 1 || !only.active || only.cell.isDisposed) {
-      this.composer.setStatus(
-        'Requests are only sent one at a time: press Shift+Enter on the request cell itself.',
-        'warn'
-      );
+      Notification.info('Requests are sent one at a time: press Shift+Enter on the request itself.', {
+        autoClose: 5000
+      });
       return;
     }
     const cell = only.cell;
     const m = meta(cell);
     if (this.turn) {
-      this.composer.setStatus('Still working on the last request. Stop it first.', 'warn');
+      Notification.info('The agent is still working on the last request. Stop it first.', { autoClose: 4000 });
       return;
     }
     if ((m.cells || []).length || Object.keys(m.edits || {}).length) {
       this.undo(cell, true);
     }
-    void this.ask(cell.model.sharedModel.getSource().trim(), [], { fromCell: cell });
+    void this.ask(cell.model.sharedModel.getSource().trim(), { fromCell: cell, target: m.target });
   }
 
-  /** Ctrl+K: ask about the active cell. */
-  askAboutActiveCell(): void {
-    const c = this.nb.activeCell;
-    if (c) {
-      this.composer.attach(c.model.id, this.cellLabel(c));
-    }
-    this.composer.focusInput();
-  }
+  // ---- the agent's words ---------------------------------------------------------
 
-  /** P: turn the active cell into a request. */
-  toPrompt(): void {
-    let c = this.nb.activeCell;
-    if (!c || meta(c).role === 'prompt') {
+  /** A cell's request gets a request cell once the agent adds something below it. */
+  private ensureRequest(t: Turn): void {
+    if (t.promptId) {
       return;
     }
-    if (c.model.type !== 'markdown') {
-      NotebookActions.changeCellType(this.nb, 'markdown');
-      c = this.nb.activeCell;
+    const tc = t.target ? this.cellById(t.target) : null;
+    const i = tc ? this.indexOf(tc.model.id) + 1 : this.nb.widgets.length;
+    const p = this.insertCell(i, 'markdown', t.text, {
+      role: 'prompt',
+      agent: t.agent,
+      turn: t.id,
+      sent: t.text,
+      target: t.target ?? undefined,
+      cells: [],
+      edits: {}
+    });
+    t.promptId = p.model.id;
+    t.cursorId = p.model.id;
+    const words = t.pending;
+    t.pending = '';
+    if (words.trim()) {
+      this.addText(t, words);
+      this.closeNote(t);
     }
-    if (!c) {
-      return;
-    }
-    setMeta(c, { role: 'prompt', agent: this.composer.agent, model: this.composer.model || undefined });
-    (c as MarkdownCell).rendered = false;
-    this.decorate(c);
-    this.nb.mode = 'edit';
+    this.decorateAll();
   }
-
-  private cellLabel(c: Cell): string {
-    const n = c.model.type === 'code' ? (c as CodeCell).model.executionCount : null;
-    return n ? `cell [${n}]` : `cell ${this.indexOf(c.model.id) + 1}`;
-  }
-
-  focusComposer(): void {
-    this.composer.focusInput();
-  }
-
-  // ---- streaming notes -------------------------------------------------------------
 
   private addText(t: Turn, text: string): void {
+    if (!t.promptId) {
+      t.pending += text;
+      return;
+    }
     t.noteText += text;
     if (!t.noteId && !t.noteText.trim()) {
       return;
     }
     if (!t.noteId) {
-      const cell = this.insertForTurn(t, 'markdown', t.noteText.trimStart(), { note: true });
+      const cell = this.insertForTurn(t, 'markdown', t.noteText.trim(), { note: true });
       t.noteId = cell.model.id;
       this.scrollTo(cell);
       return;
@@ -716,7 +773,7 @@ export class NotebookAgent {
         this.nb.model!.sharedModel.deleteCell(this.indexOf(gone));
         t.created = t.created.filter(id => id !== gone);
         if (t.cursorId === gone) {
-          t.cursorId = t.created.length ? t.created[t.created.length - 1] : t.promptId;
+          t.cursorId = t.created.length ? t.created[t.created.length - 1] : t.promptId ?? t.target ?? '';
         }
       }
     }
@@ -724,7 +781,7 @@ export class NotebookAgent {
     t.noteText = '';
   }
 
-  // ---- tools -------------------------------------------------------------------------
+  // ---- tools ---------------------------------------------------------------------
 
   private async runTool(t: Turn, m: Msg): Promise<void> {
     let res: IToolResult;
@@ -732,6 +789,7 @@ export class NotebookAgent {
       if (t.stopping) {
         res = { status: 'failed', note: 'Not run: the researcher stopped this turn.' };
       } else if (m.name === 'run_cell') {
+        this.ensureRequest(t);
         res = await this.toolRunCell(t, m.args.code, m.risk || []);
       } else if (m.name === 'peek') {
         res = await this.toolPeek(t, m.args.code);
@@ -747,7 +805,7 @@ export class NotebookAgent {
       res = { status: 'failed', note: `The notebook couldn't do that: ${e}` };
     }
     this.conn.send({ type: 'tool_result', nb: this.nbid, call: m.call, ...res });
-    this.renderHeaderFor(t);
+    this.renderLive();
   }
 
   private needsOk(risks: any[]): any[] {
@@ -761,14 +819,14 @@ export class NotebookAgent {
     this.scrollTo(cell);
     const needs = this.needsOk(risks);
     if (needs.length) {
-      const d = await this.approve(t, cell, needs);
+      const d = await this.approveRun(t, cell, needs);
       if (!d.ok) {
         const i = this.indexOf(cid);
         if (i >= 0) {
           this.nb.model!.sharedModel.deleteCell(i);
         }
         t.created = t.created.filter(id => id !== cid);
-        t.cursorId = t.created.length ? t.created[t.created.length - 1] : t.promptId;
+        t.cursorId = t.created.length ? t.created[t.created.length - 1] : t.promptId ?? t.target ?? '';
         return { status: 'declined', note: d.reason };
       }
     }
@@ -784,12 +842,11 @@ export class NotebookAgent {
       return { status: 'failed', note: 'This notebook has no kernel running, so nothing can run. Ask the researcher to start one.' };
     }
     t.executing = true;
-    this.renderHeaderFor(t);
+    this.renderLive();
     let reply: KernelMessage.IExecuteReplyMsg | void = undefined;
     try {
       reply = await CodeCell.execute(cell, sc);
     } catch (e) {
-      // e.g. the kernel restarted mid-run
       return { status: 'failed', note: `The run was cut off: ${e}`, outputs: cell.model.outputs.toJSON() };
     } finally {
       t.executing = false;
@@ -807,6 +864,10 @@ export class NotebookAgent {
     if (!k) {
       return { status: 'failed', note: 'This notebook has no kernel running.' };
     }
+    const first = code.trim().split('\n')[0];
+    const short = first.length > 60 ? first.slice(0, 59) + '…' : first;
+    t.live = `Looking at ${short}`;
+    this.renderLive();
     const outputs: any[] = [];
     t.executing = true;
     let reply: any;
@@ -825,12 +886,11 @@ export class NotebookAgent {
       };
       reply = await f.done;
     } catch (e) {
-      return { status: 'failed', note: `The peek was cut off: ${e}`, outputs };
+      return { status: 'failed', note: `The look was cut off: ${e}`, outputs };
     } finally {
       t.executing = false;
     }
-    const first = code.trim().split('\n')[0];
-    t.activity.push({ title: `looked at ${first.length > 60 ? first.slice(0, 59) + '…' : first}`, code, output: outputsText(outputs) });
+    t.activity.push({ title: `Looked at ${short}`, code, output: outputsText(outputs) });
     const interrupted = outputs.some(o => o.output_type === 'error' && o.ename === 'KeyboardInterrupt');
     return { status: interrupted ? 'interrupted' : reply?.content?.status === 'ok' ? 'ok' : 'error', outputs };
   }
@@ -844,16 +904,16 @@ export class NotebookAgent {
     if (meta(cell).role === 'prompt') {
       return { status: 'failed', note: "That cell is the researcher's request; it can't be edited." };
     }
+    if (cid === t.target && t.pending.trim()) {
+      t.explanation = (t.explanation + ' ' + t.pending.trim()).trim();
+      t.pending = '';
+    }
     const before = cell.model.sharedModel.getSource();
     const mine = t.created.includes(cid);
     const needs = this.needsOk(risks);
-    if ((!mine && this.settings().askBefore.editMyCells !== false) || needs.length) {
-      const d = await this.approveEdit(t, cell, before, code, needs, mine);
-      if (!d.ok) {
-        return { status: 'declined', note: d.reason || 'they rejected the edit' };
-      }
-    }
-    if (!mine && !(cid in t.edits)) {
+    const review = (!mine && this.settings().askBefore.editMyCells !== false) || needs.length > 0;
+    const firstEdit = !mine && !(cid in t.edits);
+    if (firstEdit) {
       t.edits[cid] = before;
       if (cell.model.type === 'code') {
         const cm = (cell as CodeCell).model;
@@ -861,15 +921,39 @@ export class NotebookAgent {
       }
     }
     cell.model.sharedModel.setSource(code);
+    if (review) {
+      await cell.ready;
+      if (cell.model.type === 'markdown') {
+        (cell as MarkdownCell).rendered = false;
+      }
+      const inEditor = showDiff(cell, before);
+      const d = await this.approveEdit(t, cell, before, code, needs, inEditor, run);
+      hideDiff(cell);
+      if (!d.ok) {
+        cell.model.sharedModel.setSource(before);
+        if (cell.model.type === 'markdown') {
+          (cell as MarkdownCell).rendered = true;
+        }
+        if (firstEdit) {
+          delete t.edits[cid];
+          this.beforeEdit.delete(`${t.id}:${cid}`);
+        }
+        return { status: 'declined', note: d.reason || 'they rejected the change' };
+      }
+    }
+    const now = cell.model.sharedModel.getSource();
+    if (cid === t.target) {
+      t.changedTarget = true;
+    }
     if (cell.model.type === 'markdown') {
       (cell as MarkdownCell).rendered = true;
     }
     if (!run || cell.model.type !== 'code') {
-      return { status: 'ok', cell_id: cid, not_run: true };
+      return { status: 'ok', cell_id: cid, not_run: true, edited: now !== code ? now : undefined };
     }
     this.scrollTo(cell);
     const r = await this.execute(t, cell as CodeCell);
-    return { ...r, cell_id: cid };
+    return { ...r, cell_id: cid, edited: now !== code ? now : undefined };
   }
 
   private toolRead(ids: string[] | undefined, outputs: boolean): IToolResult {
@@ -887,75 +971,97 @@ export class NotebookAgent {
     return { status: 'ok', cells };
   }
 
-  // ---- approvals ---------------------------------------------------------------------
+  // ---- asking the researcher -----------------------------------------------------
 
-  private waitFor(t: Turn, cell: Cell, banner: HTMLElement, onDecide: (ok: boolean, reason: string) => void): Promise<{ ok: boolean; reason: string }> {
+  /** A one-line bar in the cell's header with a question and buttons. */
+  private async decide(
+    t: Turn,
+    cell: Cell,
+    where: 'header' | 'footer',
+    bar: HTMLElement,
+    yes: string,
+    no: string
+  ): Promise<IDecision> {
+    await cell.ready;
     return new Promise(resolve => {
-      const done = (ok: boolean, reason: string) => {
-        banner.remove();
+      const row = el('div', 'mate-bar-actions');
+      const ok = el('button', 'mate-btn mate-btn-primary', yes);
+      const skip = el('button', 'mate-btn', no);
+      const reason = el('input', 'mate-reason');
+      reason.placeholder = 'Why not? (optional, goes to the agent)';
+      row.append(ok, skip, reason);
+      bar.append(row);
+      bar.setAttribute('data-lm-suppress-shortcuts', '');
+      for (const ev of ['keydown', 'focusin', 'mousedown']) {
+        bar.addEventListener(ev, e => e.stopPropagation());
+      }
+      const done = (d: IDecision) => {
+        bar.remove();
+        cell.removeClass('mate-waiting');
         t.approvals.delete(cancel);
         t.waiting = t.approvals.size > 0;
-        this.renderHeaderFor(t);
-        this.composer.setStatus('');
-        onDecide(ok, reason);
-        resolve({ ok, reason });
+        this.renderLive();
+        resolve(d);
       };
-      const cancel = () => done(false, 'the researcher stopped the turn');
+      const cancel = () => done({ ok: false, reason: 'the researcher stopped the turn' });
       t.approvals.add(cancel);
       t.waiting = true;
-      this.renderHeaderFor(t);
-      this.composer.setStatus(`${LABEL[t.agent] || 'The agent'} is waiting for your OK on a cell.`, 'warn');
-      (this.slot(cell, 'footer') ?? cell.node).appendChild(banner);
-      this.scrollTo(cell);
-      const reason = banner.querySelector('input') as HTMLInputElement;
-      banner.querySelector('.cc-yes')!.addEventListener('click', () => done(true, ''));
-      banner.querySelector('.cc-no')!.addEventListener('click', () => done(false, reason.value.trim()));
+      cell.addClass('mate-waiting');
+      ok.addEventListener('click', () => done({ ok: true, reason: '' }));
+      skip.addEventListener('click', () => done({ ok: false, reason: reason.value.trim() }));
       reason.addEventListener('keydown', e => {
         if (e.key === 'Enter') {
           e.preventDefault();
-          done(false, reason.value.trim());
+          done({ ok: false, reason: reason.value.trim() });
         }
-        e.stopPropagation();
       });
+      const host = this.slot(cell, where) ?? cell.node;
+      if (where === 'header') {
+        host.prepend(bar);
+      } else {
+        host.append(bar);
+      }
+      this.renderLive();
+      this.scrollTo(cell);
     });
   }
 
-  private banner(why: string, yes: string, no: string): HTMLElement {
-    const b = el('div', 'cc-approval');
-    b.append(el('div', 'cc-approval-why', why));
-    const row = el('div', 'cc-approval-row');
-    const ok = el('button', 'cc-yes', yes);
-    const skip = el('button', 'cc-no', no);
-    const reason = el('input', 'cc-reason');
-    reason.placeholder = 'optional: tell it why not, or what to do instead';
-    row.append(ok, skip, reason);
-    b.append(row);
-    return b;
+  private approveRun(t: Turn, cell: Cell, risks: any[]): Promise<IDecision> {
+    const bar = el('div', 'mate-bar mate-bar-wait');
+    const why = risks.map(r => `${RISK[r.kind] || r.kind} (${r.detail})`).join('; ');
+    bar.append(el('span', 'mate-bar-text', `Runs only with your OK: it ${why}. You can edit the code first.`));
+    return this.decide(t, cell, 'footer', bar, 'Run', 'Skip');
   }
 
-  private approve(t: Turn, cell: Cell, risks: any[]) {
-    const why = risks.map(r => `${RISK_LABEL[r.kind] || r.kind}: ${r.detail}`).join('\n');
-    const b = this.banner(`Needs your OK before it runs — ${why}\nYou can edit the code above first.`, 'Run', 'Skip');
-    return this.waitFor(t, cell, b, () => undefined);
-  }
-
-  private approveEdit(t: Turn, cell: Cell, before: string, after: string, risks: any[], mine: boolean) {
-    const who = LABEL[t.agent] || 'The agent';
-    let why = mine ? `${who} wants to change this cell` : `${who} wants to change your cell`;
+  private approveEdit(
+    t: Turn,
+    cell: Cell,
+    before: string,
+    after: string,
+    risks: any[],
+    inEditor: boolean,
+    run: boolean
+  ): Promise<IDecision> {
+    const who = agentLabel(this.conn.agents, t.agent);
+    const bar = el('div', 'mate-bar mate-bar-review');
+    let text = t.explanation ? `${who}: ${t.explanation}` : `${who} suggests this change.`;
     if (risks.length) {
-      why += ' — ' + risks.map(r => `${RISK_LABEL[r.kind] || r.kind}: ${r.detail}`).join('; ');
+      text += ` It ${risks.map(r => `${RISK[r.kind] || r.kind} (${r.detail})`).join('; ')}.`;
     }
-    const b = this.banner(why, 'Accept', 'Reject');
-    const pre = el('pre', 'cc-diff');
-    for (const line of lineDiff(before, after)) {
-      const span = el('span', line.op === '+' ? 'cc-add' : line.op === '-' ? 'cc-del' : 'cc-same', `${line.op} ${line.text}\n`);
-      pre.append(span);
+    bar.append(el('span', 'mate-bar-text', text));
+    if (!inEditor) {
+      const pre = el('pre', 'mate-diff');
+      for (const line of lineDiff(before, after)) {
+        pre.append(el('span', line.op === '+' ? 'mate-add' : line.op === '-' ? 'mate-del' : '', `${line.op} ${line.text}\n`));
+      }
+      bar.append(pre);
     }
-    b.insertBefore(pre, b.lastChild);
-    return this.waitFor(t, cell, b, () => undefined);
+    t.explanation = '';
+    const runs = run && cell.model.type === 'code';
+    return this.decide(t, cell, 'header', bar, runs ? 'Accept and run' : 'Accept', 'Reject');
   }
 
-  // ---- stop / finish / undo ----------------------------------------------------------
+  // ---- stop, finish, undo ------------------------------------------------------------
 
   stop(): void {
     const t = this.turn;
@@ -970,12 +1076,16 @@ export class NotebookAgent {
       void this.panel.sessionContext.session?.kernel?.interrupt();
     }
     this.conn.send({ type: 'stop', nb: this.nbid, turn: t.id });
-    this.renderHeaderFor(t);
+    this.renderLive();
     window.setTimeout(() => {
       if (this.turn === t) {
         this.finish({ type: 'done', turn: t.id, status: 'stopped' });
       }
     }, 20000);
+  }
+
+  get running(): boolean {
+    return this.turn !== null;
   }
 
   private finish(m: Msg): void {
@@ -987,38 +1097,106 @@ export class NotebookAgent {
     for (const cancel of [...t.approvals]) {
       cancel();
     }
+    if (t.pending.trim()) {
+      if (t.changedTarget && !t.promptId) {
+        t.explanation = (t.explanation + ' ' + t.pending.trim()).trim();
+        t.pending = '';
+      } else {
+        this.ensureRequest(t);
+        this.closeNote(t);
+      }
+    }
     this.turn = null;
     if (this.timer !== null) {
       window.clearInterval(this.timer);
       this.timer = null;
     }
-    const prompt = this.cellById(t.promptId);
     const elapsed = m.elapsed ?? Math.round((Date.now() - t.started) / 100) / 10;
+    const prompt = t.promptId ? this.cellById(t.promptId) : null;
     if (prompt) {
       setMeta(prompt, {
         status: m.status,
         elapsed,
-        model: m.model || t.model || undefined,
+        model: m.model_label || m.model || undefined,
         cells: t.created.filter(id => this.indexOf(id) >= 0),
         edits: t.edits,
         warnings: t.activity.filter(a => a.warn).map(a => a.title),
         error: m.status === 'error' ? String(m.error || 'unknown error') : undefined
       });
-      this.lastActivity.set(t.promptId, t.activity);
+      this.lastActivity.set(t.promptId!, t.activity);
     }
-    this.composer.setRunning(false);
-    const who = LABEL[t.agent] || 'The agent';
+    if (t.target) {
+      const tc = this.cellById(t.target);
+      tc?.removeClass('mate-target-live');
+      tc && this.slot(tc, 'header')?.querySelector(':scope > .mate-bar-live')?.remove();
+      if (tc && t.changedTarget && !prompt) {
+        this.showChanged(t, tc);
+      }
+    }
+    const refocus = !document.activeElement || document.activeElement === document.body;
+    this.askLine.setRunning(false);
+    const who = agentLabel(this.conn.agents, t.agent);
     if (m.status === 'error') {
-      this.composer.setStatus(`${who} stopped with an error: ${m.error}`, 'error');
+      Notification.error(`${who} stopped: ${m.error}`, { autoClose: 12000 });
     } else if (m.note) {
-      this.composer.setStatus(`${who}: ${m.note}`, 'warn');
-    } else if (m.status !== 'stopped') {
-      this.composer.setStatus('');
+      Notification.warning(`${who}: ${m.note}`, { autoClose: 8000 });
+    } else if (m.status === 'ok' && !prompt && !t.changedTarget) {
+      Notification.info(`${who} finished without changing anything.`, { autoClose: 4000 });
     }
     this.decorateAll();
+    if (refocus && !t.target) {
+      this.askLine.focusInput();
+    }
     if (prompt && m.status === 'ok') {
       this.offerRename(meta(prompt).sent || '');
     }
+  }
+
+  /** After an accepted change to the cell the researcher asked about. */
+  private showChanged(t: Turn, cell: Cell): void {
+    const id = cell.model.id;
+    const before = t.edits[id];
+    if (before === undefined) {
+      return;
+    }
+    this.changed.set(id, { before, snap: this.beforeEdit.get(`${t.id}:${id}`) });
+    this.beforeEdit.delete(`${t.id}:${id}`);
+    const host = this.slot(cell, 'footer');
+    if (!host) {
+      return;
+    }
+    host.querySelector(':scope > .mate-changed')?.remove();
+    const line = el('div', 'mate-changed');
+    const who = agentLabel(this.conn.agents, t.agent);
+    line.append(el('span', 'mate-changed-text', t.explanation ? `${who}: ${t.explanation}` : `${who} changed this cell.`));
+    const undo = el('button', 'mate-link', 'Undo the change');
+    undo.addEventListener('click', () => this.undoChange(cell));
+    const close = el('button', 'mate-link mate-dismiss', 'Dismiss');
+    close.addEventListener('click', () => {
+      this.changed.delete(id);
+      line.remove();
+    });
+    line.append(undo, close);
+    host.append(line);
+  }
+
+  private undoChange(cell: Cell): void {
+    const c = this.changed.get(cell.model.id);
+    if (!c) {
+      return;
+    }
+    this.changed.delete(cell.model.id);
+    cell.model.sharedModel.setSource(c.before);
+    if (cell.model.type === 'code') {
+      const cm = (cell as CodeCell).model;
+      cm.outputs.clear();
+      cm.executionCount = null;
+      if (c.snap) {
+        cm.outputs.fromJSON(c.snap.outputs);
+        cm.executionCount = c.snap.count;
+      }
+    }
+    this.slot(cell, 'footer')?.querySelector(':scope > .mate-changed')?.remove();
   }
 
   undo(prompt: Cell, quiet = false): void {
@@ -1056,19 +1234,20 @@ export class NotebookAgent {
       }
     }
     setMeta(prompt, { cells: [], edits: {}, status: quiet ? m.status : 'undone' });
-    this.decorate(prompt);
+    this.decorateAll();
   }
 
   retry(prompt: Cell): void {
     if (this.turn) {
       return;
     }
-    const text = meta(prompt).sent || prompt.model.sharedModel.getSource().trim();
+    const m = meta(prompt);
+    const text = m.sent || prompt.model.sharedModel.getSource().trim();
     this.undo(prompt, true);
-    void this.ask(text, [], { fromCell: prompt });
+    void this.ask(text, { fromCell: prompt, target: m.target });
   }
 
-  // ---- decoration --------------------------------------------------------------------
+  // ---- how it looks --------------------------------------------------------------
 
   private scheduleDecorate(): void {
     if (this.decoratePending) {
@@ -1081,147 +1260,207 @@ export class NotebookAgent {
     });
   }
 
+  /**
+   * The thread: a request and the cells its turn produced share a line in the
+   * margin, which starts at the request's bead and ends at its last cell.
+   */
   private decorateAll(): void {
-    for (const c of this.nb.widgets) {
-      this.decorate(c);
-    }
+    const ws = this.nb.widgets;
+    ws.forEach((c, i) => this.decorate(c, i));
   }
 
-  private decorate(cell: Cell): void {
+  private decorate(cell: Cell, i: number): void {
+    if (i < 0) {
+      return;
+    }
+    const ws = this.nb.widgets;
     const m = meta(cell);
-    cell.toggleClass('cc-prompt', m.role === 'prompt');
-    cell.toggleClass('cc-agent', m.role === 'agent');
-    cell.toggleClass('cc-note', m.role === 'agent' && !!m.note);
-    for (const a of Object.keys(LABEL)) {
-      cell.toggleClass(`cc-by-${a}`, !!m.role && (m.agent || 'claude') === a);
-    }
+    const turn = m.role ? m.turn : undefined;
+    const next = ws[i + 1] ? meta(ws[i + 1]) : null;
+    const continues = !!turn && next?.role === 'agent' && next.turn === turn;
+    const live = !!turn && this.turn?.id === turn;
+    cell.toggleClass('mate-request', m.role === 'prompt');
+    cell.toggleClass('mate-agent', m.role === 'agent');
+    cell.toggleClass('mate-thread', !!m.role);
+    cell.toggleClass('mate-thread-end', !!m.role && !continues);
+    cell.toggleClass('mate-thread-live', live);
+    cell.toggleClass('mate-target-live', !!this.turn && this.turn.target === cell.model.id && !this.turn.promptId);
     if (m.role === 'prompt') {
-      this.renderHeader(cell);
+      this.renderRequest(cell);
     } else {
-      const header = this.slot(cell, 'header');
-      header?.querySelector(':scope > .cc-head')?.remove();
-      header?.querySelector(':scope > .cc-activity')?.remove();
-    }
-    let label = cell.node.querySelector(':scope > .cc-label');
-    if (m.role === 'agent') {
-      if (!label) {
-        label = el('div', 'cc-label');
-        cell.node.appendChild(label);
+      this.slot(cell, 'footer')?.querySelector(':scope > .mate-meta')?.remove();
+      this.slot(cell, 'footer')?.querySelector(':scope > .mate-steps')?.remove();
+      for (const s of ['draft', 'working', 'waiting', 'stopping', 'ok', 'stopped', 'undone', 'error']) {
+        cell.removeClass(`mate-state-${s}`);
       }
-      label.textContent = LABEL[m.agent || 'claude'] || m.agent || '';
-    } else {
-      label?.remove();
     }
-    if (cell.model.type === 'code' && m.role !== 'prompt') {
+    if (cell.model.type === 'code') {
       this.watchErrors(cell as CodeCell);
       this.updateFixBar(cell as CodeCell);
     }
   }
 
-  private renderHeaderFor(t: Turn): void {
-    const c = this.cellById(t.promptId);
-    if (c) {
-      this.renderHeader(c);
+  /** Status text for the running turn: [what, elapsed]. */
+  private liveStatus(t: Turn): [string, string] {
+    const what = t.stopping
+      ? 'Stopping'
+      : t.waiting
+        ? 'Waiting for your OK'
+        : t.executing
+          ? t.live.startsWith('Looking at') ? t.live : 'Running a cell'
+          : t.live || 'Thinking';
+    return [what, t.waiting ? '' : secs(Date.now() - t.started)];
+  }
+
+  private renderLive(): void {
+    const t = this.turn;
+    if (!t) {
+      this.askLine.setRunning(false);
+      return;
+    }
+    const [what, time] = this.liveStatus(t);
+    const who = agentLabel(this.conn.agents, t.agent);
+    // The details show where the work is (the request, or the cell asked about).
+    this.askLine.setRunning(
+      true,
+      t.promptId || !t.target ? `${who} is working on your request` : `${who} is working on the cell you asked about`
+    );
+    if (t.promptId) {
+      const p = this.cellById(t.promptId);
+      if (p) {
+        this.renderRequest(p);
+      }
+    } else if (t.target) {
+      const tc = this.cellById(t.target);
+      const host = tc && this.slot(tc, 'header');
+      if (tc && host) {
+        tc.addClass('mate-target-live');
+        let bar = host.querySelector(':scope > .mate-bar-live') as HTMLElement | null;
+        if (t.waiting) {
+          bar?.remove(); // the question it's waiting on says enough
+          return;
+        }
+        if (!bar) {
+          bar = el('div', 'mate-bar mate-bar-live');
+          host.prepend(bar);
+        }
+        bar.textContent = '';
+        bar.append(el('span', 'mate-bar-text', `${who}: ${what}`), el('span', 'mate-elapsed', time));
+        const stop = el('button', 'mate-link', 'Stop');
+        stop.addEventListener('click', () => this.stop());
+        bar.append(stop);
+      }
     }
   }
 
-  private renderHeader(cell: Cell): void {
-    const host = this.slot(cell, 'header');
+  private requestState(cell: Cell): string {
+    const m = meta(cell);
+    const t = this.turn && this.turn.promptId === cell.model.id ? this.turn : null;
+    if (t) {
+      return t.stopping ? 'stopping' : t.waiting ? 'waiting' : 'working';
+    }
+    if (m.sent === undefined) {
+      return 'draft';
+    }
+    return m.status || 'ok';
+  }
+
+  private renderRequest(cell: Cell): void {
+    const host = this.slot(cell, 'footer');
     if (!host) {
       return;
     }
-    let head = host.querySelector(':scope > .cc-head') as HTMLDivElement | null;
-    let list = host.querySelector(':scope > .cc-activity') as HTMLDivElement | null;
-    if (!head) {
-      head = el('div', 'cc-head');
-      list = el('div', 'cc-activity cc-hidden');
-      host.append(head, list);
-    }
     const m = meta(cell);
     const t = this.turn && this.turn.promptId === cell.model.id ? this.turn : null;
-    head.textContent = '';
-    const who = el('span', 'cc-who', `→ ${LABEL[m.agent || 'claude'] || m.agent}`);
-    head.append(who);
-    if (m.model) {
-      head.append(el('span', 'cc-model', m.model));
+    const state = this.requestState(cell);
+    for (const s of ['draft', 'working', 'waiting', 'stopping', 'ok', 'stopped', 'undone', 'error']) {
+      cell.toggleClass(`mate-state-${s}`, s === state);
     }
-    let state = '';
-    let cls = '';
-    if (t) {
-      const secs = Math.round((Date.now() - t.started) / 1000);
-      state = t.stopping ? 'stopping…' : t.waiting ? 'waiting for your OK' : t.executing ? `running a cell… ${secs}s` : `working… ${secs}s`;
-      cls = t.waiting ? 'cc-warn' : 'cc-busy';
-    } else if (m.sent === undefined) {
-      state = 'not sent — Shift+Enter to send';
-    } else if (m.status === 'ok') {
-      const n = (m.cells || []).length;
-      state = `${m.elapsed ?? '?'}s${n ? ` · ${n} cell${n > 1 ? 's' : ''}` : ''}`;
-    } else if (m.status === 'stopped') {
-      state = 'stopped';
-    } else if (m.status === 'undone') {
-      state = 'undone';
-    } else if (m.status === 'error') {
-      state = `error: ${m.error || ''}`;
-      cls = 'cc-error';
+    let line = host.querySelector(':scope > .mate-meta') as HTMLElement | null;
+    if (!line) {
+      line = el('div', 'mate-meta');
+      host.prepend(line);
     }
-    head.append(el('span', `cc-state ${cls}`, state));
-    head.append(el('span', 'cc-spacer'));
-
-    const activity: IActivity[] = t ? t.activity : this.lastActivity.get(cell.model.id) || (m.warnings || []).map(w => ({ title: w, warn: true }));
-    if (activity.length && list) {
-      const warns = activity.filter(a => a.warn).length;
-      const btn = el('button', `cc-btn cc-toggle${warns ? ' cc-warn' : ''}`, `${warns ? '⚠ ' : ''}${activity.length} step${activity.length > 1 ? 's' : ''}`);
-      btn.title = 'What it looked at along the way';
-      const l = list;
-      btn.addEventListener('click', () => l.classList.toggle('cc-hidden'));
-      head.append(btn);
-      this.renderActivity(list, activity);
-    } else if (list) {
-      list.classList.add('cc-hidden');
-      list.textContent = '';
-    }
-
-    const button = (text: string, title: string, fn: () => void) => {
-      const b = el('button', 'cc-btn', text);
+    line.textContent = '';
+    const who = agentLabel(this.conn.agents, m.agent || 'claude');
+    const button = (text: string, title: string, fn: () => void, cls = 'mate-link') => {
+      const b = el('button', cls, text);
       b.title = title;
       b.addEventListener('click', e => {
         e.stopPropagation();
         fn();
       });
-      head!.append(b);
+      line!.append(b);
     };
     if (t) {
-      button('Stop', 'Stop the agent (and interrupt its running cell)', () => this.stop());
-    } else if (m.sent === undefined) {
-      button('Send', 'Send this request', () => {
+      const [what, time] = this.liveStatus(t);
+      line.append(el('span', 'mate-meta-text', `${who}: ${what}`), el('span', 'mate-elapsed', time));
+      button('Stop', 'Stop the agent and interrupt its running cell', () => this.stop());
+    } else if (state === 'draft') {
+      line.append(el('span', 'mate-meta-text', `A request for ${who}, not sent yet.`));
+      button('Send', 'Send it (or press Shift+Enter in the cell)', () => {
         const src = cell.model.sharedModel.getSource().trim();
         if (src) {
-          void this.ask(src, [], { fromCell: cell });
+          void this.ask(src, { fromCell: cell, target: m.target });
         }
       });
-    } else if (!this.turn) {
-      button('Retry', 'Undo this answer and ask again', () => this.retry(cell));
-      if ((m.cells || []).length || Object.keys(m.edits || {}).length) {
-        button('Undo', "Remove the cells it added and restore cells it edited (variables it set stay in the kernel)", () => this.undo(cell));
+    } else {
+      const n = (m.cells || []).length;
+      const desc =
+        state === 'error'
+          ? `${who} stopped: ${m.error || 'an error'}`
+          : state === 'stopped'
+            ? 'Stopped.'
+            : state === 'undone'
+              ? 'Undone.'
+              : `${m.model || who}, ${m.elapsed !== undefined ? secs(m.elapsed * 1000) : ''}${n ? `, ${n} cell${n > 1 ? 's' : ''}` : ''}`;
+      line.append(el('span', 'mate-meta-text', desc));
+      const activity = this.lastActivity.get(cell.model.id) ?? (m.warnings || []).map(w => ({ title: w, warn: true }));
+      if (activity.length) {
+        const warns = activity.filter(a => a.warn).length;
+        button(
+          `${activity.length} step${activity.length > 1 ? 's' : ''}${warns ? `, ${warns} to check` : ''}`,
+          'What it looked at along the way',
+          () => this.toggleSteps(cell, activity),
+          warns ? 'mate-link mate-warn' : 'mate-link'
+        );
+      }
+      if (!this.turn) {
+        button('Retry', 'Undo this answer and ask again', () => this.retry(cell));
+        if (n || Object.keys(m.edits || {}).length) {
+          button('Undo', 'Remove the cells it added and restore cells it changed (variables it set stay in the kernel)', () =>
+            this.undo(cell)
+          );
+        }
       }
     }
   }
 
-  private renderActivity(list: HTMLElement, activity: IActivity[]): void {
-    list.textContent = '';
+  private toggleSteps(cell: Cell, activity: IActivity[]): void {
+    const host = this.slot(cell, 'footer');
+    if (!host) {
+      return;
+    }
+    const open = host.querySelector(':scope > .mate-steps');
+    if (open) {
+      open.remove();
+      return;
+    }
+    const list = el('div', 'mate-steps');
     for (const a of activity) {
       if (a.code !== undefined) {
-        const d = el('details', 'cc-peek');
+        const d = el('details', 'mate-step');
         d.append(el('summary', '', a.title));
-        d.append(el('pre', 'cc-peek-code', a.code));
+        d.append(el('pre', 'mate-step-code', a.code));
         if (a.output) {
-          d.append(el('pre', 'cc-peek-out', a.output));
+          d.append(el('pre', 'mate-step-out', a.output));
         }
         list.append(d);
       } else {
-        list.append(el('div', a.warn ? 'cc-step cc-warn' : 'cc-step', `${a.warn ? '⚠ ' : ''}${a.title}`));
+        list.append(el('div', a.warn ? 'mate-step mate-warn' : 'mate-step', a.title));
       }
     }
+    host.append(list);
   }
 
   private watchErrors(cell: CodeCell): void {
@@ -1238,35 +1477,32 @@ export class NotebookAgent {
     }
     const outputs = cell.model.outputs.toJSON() as any[];
     const err = outputs.find(o => o.output_type === 'error' && o.ename !== 'KeyboardInterrupt');
-    const inTurn = this.turn && meta(cell).turn === this.turn.id;
-    const footer = this.slot(cell, 'footer');
-    if (!footer) {
+    const busy = this.turn && (meta(cell).turn === this.turn.id || this.turn.target === cell.model.id);
+    const host = this.slot(cell, 'footer');
+    if (!host) {
       return;
     }
-    let bar = footer.querySelector(':scope > .cc-fixbar');
-    if (!err || inTurn) {
+    let bar = host.querySelector(':scope > .mate-fix');
+    if (!err || busy) {
       bar?.remove();
       return;
     }
     if (bar) {
       return;
     }
-    bar = el('div', 'cc-fixbar');
-    const fix = el('button', 'cc-btn cc-fix', `Fix with ${this.composer.agentLabel}`);
-    fix.title = 'Ask the agent to fix this error (it shows you its edit first)';
-    fix.addEventListener('click', () => {
-      void this.ask('Fix the error in this cell.', [cell.model.id], { after: cell.model.id });
-    });
-    const askBtn = el('button', 'cc-btn', 'Ask about it…');
-    askBtn.addEventListener('click', () => {
-      this.composer.attach(cell.model.id, this.cellLabel(cell));
-      this.composer.focusInput();
-    });
-    bar.append(fix, askBtn);
-    footer.appendChild(bar);
+    bar = el('div', 'mate-fix');
+    const who = agentLabel(this.conn.agents, this.choice().agent);
+    const fix = el('button', 'mate-link mate-link-strong', `Fix with ${who}`);
+    fix.title = `${who} proposes a fix as a change to this cell, for you to accept`;
+    fix.addEventListener('click', () => void this.ask('Fix the error in this cell.', { target: cell.model.id }));
+    const ask = el('button', 'mate-link', 'Ask about it');
+    ask.title = 'Ctrl/Cmd+K';
+    ask.addEventListener('click', () => this.openInline(cell));
+    bar.append(fix, ask);
+    host.append(bar);
   }
 
-  // ---- naming ------------------------------------------------------------------------
+  // ---- naming --------------------------------------------------------------------
 
   private offerRename(text: string): void {
     if (!this.settings().suggestRename || this.renameOffered) {
@@ -1283,44 +1519,39 @@ export class NotebookAgent {
       return;
     }
     this.renameOffered = true;
-    const wrap = el('div', 'cc-rename');
-    wrap.append(el('span', '', 'Name this notebook:'));
-    const input = el('input', 'cc-rename-input');
-    input.value = `${m[1]}-${slug}`;
-    const go = el('button', 'cc-btn cc-primary', 'Rename');
-    const no = el('button', 'cc-btn', '×');
-    no.title = "Keep the date as its name";
-    const rename = async () => {
-      const name = input.value.trim().replace(/\.ipynb$/, '');
-      if (!name) {
-        return;
-      }
+    const name = `${m[1]}-${slug}.ipynb`;
+    const rename = async (to: string) => {
+      const file = to.endsWith('.ipynb') ? to : `${to}.ipynb`;
       try {
-        await this.panel.context.rename(`${name}.ipynb`);
-        this.composer.showBar(null);
+        await this.panel.context.rename(file);
       } catch (e) {
-        this.composer.setStatus(`Couldn't rename: ${e}`, 'error');
+        Notification.error(`Couldn't rename the notebook: ${e}`, { autoClose: 8000 });
       }
     };
-    go.addEventListener('click', () => void rename());
-    input.addEventListener('keydown', e => {
-      e.stopPropagation();
-      if (e.key === 'Enter') {
-        void rename();
-      }
+    Notification.info(`Name this notebook ${name}?`, {
+      autoClose: false,
+      actions: [
+        { label: 'Rename', displayType: 'accent', callback: () => void rename(name) },
+        {
+          label: 'Another name',
+          callback: () => {
+            void InputDialog.getText({ title: 'Rename notebook', text: name.replace(/\.ipynb$/, '') }).then(r => {
+              if (r.button.accept && r.value) {
+                void rename(r.value.trim());
+              }
+            });
+          }
+        },
+        { label: 'Keep the date', callback: () => this.setNbMeta({ rename_dismissed: true }) }
+      ]
     });
-    no.addEventListener('click', () => {
-      this.setNbMeta({ rename_dismissed: true });
-      this.composer.showBar(null);
-    });
-    wrap.append(input, el('span', 'cc-dim', '.ipynb'), go, no);
-    this.composer.showBar(wrap);
   }
 
   private dispose(): void {
     if (this.turn) {
       this.stop();
     }
+    this.closeInline(false);
     this.conn.send({ type: 'detach', nb: this.nbid });
     this.unsubscribe();
     NotebookActions.executed.disconnect(this.onExecuted, this);
@@ -1331,6 +1562,7 @@ export class NotebookAgent {
   }
 
   private turn: Turn | null = null;
+  private inline: { line: AskLine; cellId: string } | null = null;
   private timer: number | null = null;
   private ranSince = new Set<string>();
   private restarted = false;
@@ -1340,6 +1572,7 @@ export class NotebookAgent {
   private pendingReady = new WeakSet<Cell>();
   private batch: { count: number; prompts: { cell: Cell; active: boolean }[] } | null = null;
   private beforeEdit = new Map<string, { outputs: any[]; count: number | null }>();
+  private changed = new Map<string, { before: string; snap?: { outputs: any[]; count: number | null } }>();
   private lastActivity = new Map<string, IActivity[]>();
   private unsubscribe: () => void;
 }

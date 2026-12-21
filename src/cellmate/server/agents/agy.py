@@ -12,6 +12,7 @@ import json
 import shutil
 
 from . import AgentError, child_env
+from .. import catalog
 
 LIMIT = 64 * 1024 * 1024
 ALLOW_KINDS = {"read", "search", "fetch", "think"}
@@ -25,12 +26,13 @@ def available() -> bool:
 class Antigravity:
     name, label = "agy", "Antigravity"
 
-    def __init__(self, cwd: str, mcp_url: str, system: str, session_id: str | None = None):
+    def __init__(self, cwd: str, mcp_url: str, system: str, session_id: str | None = None,
+                 on_catalog=lambda c: None):
         self.cwd, self.mcp_url, self.system = cwd, mcp_url, system
         self.session_id = session_id
         self.proc = None
-        self.models: list = []
-        self.model = None
+        self.config: dict = {}       # the session's current model family and thinking level
+        self.on_catalog = on_catalog  # called with what this agy offers, once a session is up
         self._next = 0
         self._pending: dict = {}
         self._emit = None
@@ -171,18 +173,43 @@ class Antigravity:
                 r = await self._call("session/new", params)
                 self.session_id = r["sessionId"]
                 emit({"type": "session", "id": self.session_id})
-            models = r.get("models") or {}
-            self.models = [(m["modelId"], m.get("name") or m["modelId"])
-                           for m in models.get("availableModels") or []]
-            self.model = models.get("currentModelId")
+            self._read_config(r)
+            cat = catalog.agy_from_session(r)
+            if cat:
+                self.on_catalog(cat)
+
+    def _read_config(self, r: dict):
+        for o in r.get("configOptions") or []:
+            if o.get("id") in ("model", "thought_level"):
+                self.config[o["id"]] = o.get("currentValue")
+        if not r.get("configOptions") and (r.get("models") or {}).get("currentModelId"):
+            self.config["model"] = r["models"]["currentModelId"]
+
+    async def _configure(self, key: str, value: str):
+        if not value or self.config.get(key) == value:
+            return
+        try:
+            r = await self._call("session/set_config_option",
+                                 {"sessionId": self.session_id, "configId": key, "value": value})
+            self._read_config(r or {})
+        except AgentError:
+            if key != "model":
+                raise
+            # an agy without config options: the flat model id
+            await self._call("session/set_model", {"sessionId": self.session_id, "modelId": value})
+            self.config["model"] = value
+
+    @property
+    def model(self) -> str | None:
+        m, t = self.config.get("model"), self.config.get("thought_level")
+        return f"{m} ({t})" if m and t else m
 
     async def turn(self, text: str, model=None, effort=None, emit=lambda ev: None) -> dict:
         try:
-            if not self.alive():
-                await self.start(emit)
-            if model and model != self.model:
-                await self._call("session/set_model", {"sessionId": self.session_id, "modelId": model})
-                self.model = model
+            # Also when a warm-up start is still under way: wait for its session.
+            await self.start(emit)
+            await self._configure("model", model)
+            await self._configure("thought_level", effort)
             self._emit, self._stopping = emit, False
             r = await self._call("session/prompt", {
                 "sessionId": self.session_id, "prompt": [{"type": "text", "text": text}]})

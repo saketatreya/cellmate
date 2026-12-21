@@ -5,16 +5,11 @@
 import { URLExt } from '@jupyterlab/coreutils';
 import { ServerConnection } from '@jupyterlab/services';
 
+
 export type Msg = { type: string; [key: string]: any };
 type Handler = (m: Msg) => void;
 
-export interface IAgentInfo {
-  id: string;
-  label: string;
-  available: boolean;
-  models: { id: string; label: string }[];
-  models_known?: boolean;
-}
+import { IAgentInfo } from './catalog';
 
 export class Connection {
   agents: IAgentInfo[] = [];

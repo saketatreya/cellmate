@@ -13,16 +13,11 @@ from ..prompts import TOOL_NAMES
 from . import AgentError, child_env
 
 READONLY_TOOLS = ["Read", "Glob", "Grep", "WebSearch", "WebFetch"]
-MODELS = [("", "Default"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
 LIMIT = 64 * 1024 * 1024  # stream-json lines carry tool results with images
 
 
 def available() -> bool:
     return shutil.which("claude") is not None
-
-
-def info() -> dict:
-    return {"models": [{"id": i, "label": label} for i, label in MODELS]}
 
 
 class ClaudeCode:

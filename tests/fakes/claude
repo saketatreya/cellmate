@@ -4,8 +4,20 @@ message it calls the notebook MCP tools like the real CLI would."""
 import json, sys, urllib.request
 
 args = sys.argv[1:]
-cfg = json.load(open(args[args.index("--mcp-config") + 1]))
-url = cfg["mcpServers"]["notebook"]["url"]
+url = None
+if "--mcp-config" in args:
+    cfg = json.load(open(args[args.index("--mcp-config") + 1]))
+    url = cfg["mcpServers"]["notebook"]["url"]
+MODELS = [
+    {"value": "default", "resolvedModel": "claude-fake-5", "displayName": "Default (recommended)",
+     "description": "Fake 5", "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]},
+    {"value": "fake", "resolvedModel": "claude-fake-5", "displayName": "Fake 5",
+     "description": "For tests", "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]},
+    {"value": "tiny", "resolvedModel": "claude-tiny-5", "displayName": "Tiny 5",
+     "description": "Small", "supportedEffortLevels": ["low", "medium", "high"]},
+    {"value": "claude-old-4", "resolvedModel": "claude-old-4", "displayName": "Old 4",
+     "description": "Older", "overflow": True},
+]
 resume = args[args.index("--resume") + 1] if "--resume" in args else None
 if resume == "gone":
     print("No conversation found with session ID: gone", file=sys.stderr)
@@ -34,11 +46,13 @@ def text(t):
 for line in sys.stdin:
     m = json.loads(line)
     if m.get("type") == "control_request":
-        out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"]}})
+        resp = {"models": MODELS} if m["request"].get("subtype") == "initialize" else {}
+        out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"],
+                                                     "response": resp}})
         continue
     prompt = m["message"]["content"][0]["text"]
     request = prompt.split("</notebook_context>")[-1]
-    out({"type": "system", "subtype": "init", "session_id": session, "model": "fake-model"})
+    out({"type": "system", "subtype": "init", "session_id": session, "model": "claude-fake-5"})
     mcp("initialize", {"protocolVersion": "2025-06-18"})
     if "SLOW" in request:
         r = mcp("tools/call", {"name": "run_cell", "arguments": {"code": "import time\nfor i in range(60):\n    time.sleep(0.5)"}})
@@ -47,6 +61,7 @@ for line in sys.stdin:
         import re
         about = prompt.split("The researcher is asking about this cell:")[-1]
         cid = re.search(r"\[cell ([0-9a-f]{8})", about).group(1)
+        text("It divides by zero; dividing by 1 instead.")
         r = mcp("tools/call", {"name": "edit_cell", "arguments": {"cell_id": cid, "code": "x = 1 / 1\nprint('fixed', x)"}})
         text(f"FIX_RESULT={r['content'][0]['text'][:200]!r}\n")
     else:
