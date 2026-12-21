@@ -1,0 +1,12 @@
+.venv/
+*.egg-info/
+__pycache__/
+.ipynb_checkpoints/
+node_modules/
+.yarn/
+lib/
+tsconfig.tsbuildinfo
+src/claude_cell/labextension/
+dist/
+build/
+.pytest_cache/

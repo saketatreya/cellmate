@@ -1,0 +1,23 @@
+[project]
+name = "claude-cell"
+version = "0.2.0"
+description = "%%claude / %%agy cell magics: pair-programming agents that run code in your Jupyter kernel"
+requires-python = ">=3.8"
+# The kernel side needs only IPython; kernels made by `cnb` get it via PYTHONPATH,
+# so nothing is installed into project environments.
+dependencies = ["ipython>=7.3"]
+
+[project.optional-dependencies]
+# claude-cell's own env: JupyterLab for `cnb`, the API backend, and a general
+# scientific stack for projects without an environment of their own.
+home = ["jupyterlab>=4", "anthropic>=2.23", "numpy", "pandas", "matplotlib"]
+
+[project.scripts]
+cnb = "claude_cell.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
