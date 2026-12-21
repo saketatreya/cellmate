@@ -1,117 +1,246 @@
 # cellmate
 
-A research notebook with an agent built in. Type `cm` in any project and a
-new notebook opens in JupyterLab, running on that project's Python. Ask Claude
-(Claude Code) or Antigravity on the line at the end of the notebook—or press
-Ctrl/Cmd+K right on a cell; paste equations or plots, `@`-mention files,
-variables or earlier notebooks, and queue follow-ups while long GPU runs
-execute. The agent's code arrives as ordinary cells along a thread in the
-margin, and changes to your own cells show as inline diffs inside them.
+A research notebook in JupyterLab with Claude Code and Antigravity built directly into the notebook surface.
 
-Both agents run on your own subscriptions through their CLIs, not on API
-billing.
+Type `cm` in any project and a notebook opens on that project's own Python environment. Ask on the line at the end of the notebook—or press `Ctrl/Cmd+K` on any cell; paste paper equations or reference plots, `@`-mention files, live tensors/dataframes, or earlier notebooks, and queue follow-up steps while long GPU training cells run.
 
-![a notebook with an Antigravity turn](docs/notebook.png)
+The agent's code arrives as ordinary, rerunnable cells along a thread in the margin. Quick inspections (`df.dtypes`, tensor shapes, NaN checks) run out of sight via `peek()` under `N steps`; changes to your own cells appear as word-level unified diffs inside the cell editor. Both agents run on your existing **Claude Code (`claude`)** and **Antigravity (`agy`)** subscriptions—no API keys or per-token billing required.
 
-## Start
+![A notebook turn in cellmate with margin thread, live chart, LaTeX conclusion note, and ask line](docs/notebook.png)
 
-```
-cm               # new notebook (2026-12-21.ipynb, then -2, -3 …) in this folder
-cm eda           # open or create eda.ipynb
-cm --fork eda    # branch eda.ipynb into a new notebook (optional --up-to CELL)
-cm --check [nb]  # audit reproducibility, ghost variables and out-of-order runs
-cm --export md eda  # distill eda.ipynb to a clean Markdown report (or `py` script)
-cm --list        # notebooks in this project with summaries and open status
-cm --search Q    # search requests, notes, code, outputs and lab notes
-cm --port 8888   # pin the server port (automatic over SSH, with tunnel hint)
-cm --status      # running notebook servers
-cm --logs        # recent server log output for this project
-cm --stop [all]  # stop this project's server (or every one)
-```
+> **Full Manual:** See **[docs/usage.md](docs/usage.md)** for step-by-step workflows, recipes, configuration examples, and troubleshooting.
 
-- One JupyterLab server runs per project (the git root, or the current folder),
-  in the background; `cm` returns at once. A second `cm` reuses it and opens
-  the notebook as a new tab in the window you already have. Over SSH, `cm`
-  picks a stable per-project port and prints the `ssh -N -L` forward command.
-- The kernel is the project's environment: an active venv, `.venv`/`venv`/`env`,
-  an active conda env (including `base`), or `--python PATH`. If that
-  environment has no ipykernel, a small overlay supplies it without touching
-  the project. With no environment at all, a shared one with numpy, pandas and
-  matplotlib is used, and `cm` says so.
-- Notebooks save a plain `python3` kernel, so they open anywhere: GitHub,
-  VS Code, a colleague's machine. There, requests (and any pasted images,
-  stored as standard `nbformat` attachments) show as ordinary markdown.
-- A dated notebook you never typed into is deleted the next time `cm` runs.
+---
 
-## In the notebook
+## Contents
 
-| | |
-|---|---|
-| **Ask & `/`** | Type on the line at the end of the notebook (`Ctrl/Cmd+Shift+K` jumps to it) and press Enter (`Shift+Enter` for a new line, `Alt+↑/↓` for earlier requests). Type `/` for research commands (`/verify`, `/paper`, `/ablate`, `/clean`, `/distill`, `/fork`, `/export`, `/drawer`, `/reset`). Pick the agent, model and effort/thinking level from the chip inside it. |
-| **Images & `@`** | Paste or drop images (paper equations, diagrams, reference plots) directly into the ask line. Type `@` to autocomplete kernel variables (`@model`, `@df`), cells (`@[4]`), project files (`@src/train.py`), or prior notebooks (`@2026-12-20-baseline.ipynb`, whose digest is included automatically). |
-| **On a cell** | `Ctrl/Cmd+K` opens an ask line on the current cell (or across several selected cells in command mode). Changes to that cell appear as a diff inside its editor to **Accept and run** or **Reject**; code edited after running shows an `Edited since [N]` reminder. Every error gets **Fix with Claude/Antigravity** and **Ask about it** buttons. |
-| **In a cell** | In command mode, press `P` to turn a cell into a request, write it, and press `Shift+Enter`. Edit a request you already sent and press `Shift+Enter` to redo it. |
-| **Long runs & queue** | While a cell or turn runs, the ask line stays open so you can queue the next step; browser tab titles show live status (`●`, `?`, `✓`, `!`). Model reasoning and quick `peek` checks live under `N steps` on the request, and `ask_researcher` questions render as clickable choice chips. |
-| **After a turn** | **Collapse** folds intermediate code cells into the request while keeping its conclusion note visible. **Verify with Antigravity / Claude** asks the *other* agent to peer-review shapes, leakage, NaNs and assumptions in the live kernel via `peek()`. **Fork** branches the notebook up to that turn into a new tab. **Undo** reverses added, edited, moved or deleted cells; **Retry** undoes and asks again. |
-| **Research Drawer** | `Ctrl/Cmd+Shift+L` toggles a compact right-side drawer (closed by default) with **Check** (AST + live kernel reproducibility doctor), **Fork**, **Report `.md`** / **Script `.py`** distillation, **Turns & Outline**, **Pinned Results** (`Pin` any plot or table to keep it beside you as you scroll), and shared **Project Lab Notes** (`RESEARCH.md` or `.cellmate/notes.md`). |
-| **Context & usage** | Each request sends active GPU VRAM, tensor/module shapes, devices, parameter counts and NaN flags, stale-edited cells, and cells run since the last turn. The status bar shows live GPU VRAM/utilization (or system RAM), Claude rate-limit usage, and the active notebook's Antigravity context use. |
+- [Install](#install)
+- [Quickstart & `cm` CLI Reference](#quickstart--cm-cli-reference)
+- [Environment Detection & Remote SSH / GPU Servers](#environment-detection--remote-ssh--gpu-servers)
+- [Working in the Notebook](#working-in-the-notebook)
+  - [Asking, Picking Models & Effort / Thinking Levels](#1-asking-picking-models--effort--thinking-levels)
+  - [Slash Commands (`/`)](#2-slash-commands-)
+  - [Multimodal Prompts, `@`-Mentions & ML/GPU Context](#3-multimodal-prompts--mentions--mlgpu-context)
+  - [Inline Cell Prompts (`Ctrl/Cmd+K`), Error Fixes & Diffs](#4-inline-cell-prompts-ctrlcmdk-error-fixes--diffs)
+  - [Long Runs, Prompt Queueing, Choice Chips & Thread Folding](#5-long-runs-prompt-queueing-choice-chips--thread-folding)
+  - [Cross-Agent Peer Review & The Research Drawer (`Ctrl/Cmd+Shift+L`)](#6-cross-agent-peer-review--the-research-drawer-ctrlcmdshiftl)
+  - [Reproducibility Doctor, Branching (`Fork`) & Distillation](#7-reproducibility-doctor-branching-fork--distillation)
+- [Keyboard Shortcuts](#keyboard-shortcuts)
+- [Asking Before Risky Code & Settings](#asking-before-risky-code--settings)
+- [Architecture & Development](#architecture--development)
 
-Run All never sends requests to an agent; request cells are just markdown.
-
-## Asking before risky code
-
-Most code runs immediately. The agent waits for your OK (Run / Skip, with an
-optional reason that goes back to it) when its code would
-
-- run shell commands (`!…`, `%%bash`, `subprocess`, `os.system`), apart from
-  read-only ones like `ls`, `head`, `git log`, `nvidia-smi`;
-- delete or move files;
-- install packages;
-- overwrite a file that already exists (and that the agent didn't create), or
-  write to a computed path that can't be checked statically;
-- change or delete one of **your** cells, shown inline to accept or reject.
-
-![an inline edit waiting for approval](docs/fix-approval.png)
-
-You can edit the proposed code directly in the cell before pressing Run or
-Accept. Settings → Cellmate turns each category off.
-
-This is a best-effort reading of the code, not a sandbox. Claude Code is
-limited to read-only tools of its own (Read, Glob, Grep, web search) plus the
-notebook. **Antigravity's own shell commands are refused, but its CLI edits
-files without asking anything first**, so it can't be gated: it is told to
-work only through notebook cells, and any direct file change it makes is
-flagged in red on the request's steps.
+---
 
 ## Install
 
-Needs [uv](https://docs.astral.sh/uv/), and `claude` (Claude Code) and/or
-`agy` (Antigravity) on PATH and logged in.
+Requires [uv](https://docs.astral.sh/uv/) (Python 3.10+, Linux or macOS), plus `claude` (Claude Code CLI) and/or `agy` (Antigravity CLI) on `PATH` and logged in.
 
-```
+```bash
 git clone https://github.com/saketatreya/cellmate && cd cellmate
-uv tool install .           # puts cm on PATH
+uv tool install .           # puts `cm` (and `cellmate`) on PATH
 ```
 
-## Develop
+To upgrade an existing installation after pulling new changes:
 
+```bash
+uv tool install --force .
 ```
+
+---
+
+## Quickstart & `cm` CLI Reference
+
+```bash
+cm                         # open a new dated notebook (2026-12-21.ipynb, -2, -3 …) here
+cm eda                     # open or create eda.ipynb in this folder
+cm --list                  # (-l) list all notebooks in this project with summaries & open status
+cm --search "cosine lr"    # (-s) search requests, notes, code, outputs, and lab notes
+cm --fork eda ablation-b   # branch eda.ipynb into ablation-b.ipynb (add --up-to N to slice cells)
+cm --check [eda]           # audit reproducibility, ghost variables, and out-of-order runs
+cm --export md eda         # distill eda.ipynb to eda-report.md + eda-report_figures/
+cm --export py eda         # distill eda.ipynb to a runnable `# %%` Python script (eda.py)
+cm --python /path/to/env   # use a specific Python interpreter or virtualenv directory
+cm --port 8888             # run this project's server on a fixed localhost port
+cm --no-open               # start/reuse the server and print the URL without opening a browser
+cm --status                # list running cellmate servers and their open notebooks
+cm --logs                  # print recent server log lines for this project
+cm --stop [all]            # stop this project's server and kernels (or `all` servers)
+```
+
+- **One background server per project**: Each git repository (or folder, outside git) gets a single background JupyterLab server that shuts itself down after an hour with no open notebooks. Running `cm` again reuses it immediately and opens the new notebook as a tab in your existing JupyterLab window.
+- **Zero dated-notebook clutter**: After your first turn in a dated notebook (`2026-12-21.ipynb`), cellmate offers a slugified filename from your question (`2026-12-21-sales-revenue.ipynb`). Any dated notebook you never typed into is automatically cleaned up the next time `cm` runs (named notebooks like `cm eda` are never auto-deleted).
+- **Portable `.ipynb` files**: Notebooks save a stock `python3` kernelspec and standard markdown/code cells, so they open cleanly on GitHub, VS Code, or a colleague's machine without cellmate installed.
+
+---
+
+## Environment Detection & Remote SSH / GPU Servers
+
+`cm` runs your notebook kernel on your project's own Python—with the project root on `PYTHONPATH` so local modules (`import src.model`) work from any subfolder without editable-install boilerplate:
+
+1. `--python PATH` (interpreter binary or environment directory), if passed.
+2. Active `$VIRTUAL_ENV`.
+3. `.venv/`, `venv/`, or `env/` at the project root.
+4. Active Conda environment (`$CONDA_PREFIX`, including `base`).
+5. **Non-invasive `ipykernel` overlay**: If your project environment lacks `ipykernel`, `cm` builds a tiny overlay venv under `~/.local/share/cellmate/` linked to your environment's `site-packages` via `.pth`—your project venv is never modified.
+6. **Fallback shared kernel**: If no project environment exists, `cm` uses its own environment (`numpy`, `pandas`, `matplotlib`) and tells you in the terminal output.
+
+**Remote GPU / SSH sessions**: When `$SSH_CONNECTION` or `$SSH_CLIENT` is present, `cm` automatically skips remote browser launch, selects a deterministic per-project port (`18800–19799`) so your tunnel survives restarts, and prints the ready-to-paste SSH port-forward command:
+
+```text
+→ ablation.ipynb · myrepo/.venv (Python 3.12) · remote SSH session
+  http://127.0.0.1:19142/lab?token=...
+  ssh -N -L 19142:127.0.0.1:19142 researcher@gpu-node
+```
+
+---
+
+## Working in the Notebook
+
+### 1. Asking, Picking Models & Effort / Thinking Levels
+
+Type on the ask line at the bottom of the notebook (`Ctrl/Cmd+Shift+K` jumps straight to it from anywhere) and press `Enter` to send (`Shift+Enter` inserts a newline; `Alt+↑` / `Alt+↓` cycles through earlier requests).
+
+Click the model chip on the right end of the ask line to open a native JupyterLab menu populated live from your installed `claude` and `agy` CLIs—so newly released models and effort/thinking tiers appear automatically without updating cellmate. Each notebook remembers your chosen agent, model, and effort level; **New conversation** starts a fresh agent session while keeping all existing cells and kernel variables intact.
+
+![Model, effort/thinking level, and New conversation menu](docs/model-menu.png)
+
+---
+
+### 2. Slash Commands (`/`)
+
+Type `/` at the start of the ask line to open the keyboard-navigable research command palette:
+
+| Command | Effect |
+|---|---|
+| `/verify [focus]` | Cross-agent peer review of the latest turn (or notebook) checking shapes, broadcasting, leakage, NaNs, `model.eval()`, seeds, and equations via live `peek()` calls. |
+| `/paper <spec>` | Structured paper-to-code reproduction: states equations, tensor shapes, and hyperparameters, asks via choice chips for ambiguities, and implements with shape assertions and a toy sanity check. |
+| `/ablate <factor>` | Controlled ablation holding baseline settings fixed, comparing against the baseline in a table/plot, and logging the takeaway to project lab notes. |
+| `/clean` | Calls `check_reproducibility()` and fixes ghost variables, out-of-order cells, stale edits, or missing random seeds so the notebook runs top to bottom. |
+| `/distill` | Synthesizes experiments, metrics, and caveats so far into a concise markdown executive summary cell. |
+| `/fork [name]` | Branches the notebook up to the active cell into a new `.ipynb` tab with outputs preserved and fresh agent sessions. |
+| `/export [md\|py]` | Exports a clean Markdown research report (`<stem>-report.md` + extracted figures) or a runnable `# %%` Python script (`<stem>.py`). |
+| `/drawer` | Toggles the right-side Research Drawer (`Ctrl/Cmd+Shift+L`). |
+| `/reset` | Starts a new agent conversation in this notebook (cells and kernel state are kept). |
+
+![Slash commands palette in the ask line](docs/slash-commands.png)
+
+---
+
+### 3. Multimodal Prompts, `@`-Mentions & ML/GPU Context
+
+- **Paste or drop images**: Paste (`Ctrl/Cmd+V`) or drag-and-drop `PNG`, `JPEG`, or `WebP` images (paper equations, architecture diagrams, baseline loss curves) into the ask line. Attached images appear as removable thumbnail pills, are stored portably as standard `nbformat` cell `attachments` on the request cell, and are sent natively as multimodal image blocks to Claude Code and Antigravity.
+- **`@`-mention autocomplete**: Type `@` anywhere in your prompt to autocomplete:
+  - **`VAR` (`@sales`, `@model`, `@logits`)** — live variables in the kernel with shapes, dtypes, devices, and column names.
+  - **`CELL` (`@[1]`, `@[4]`)** — attaches that cell's full code and outputs to the request context.
+  - **`NB` (`@2026-12-20-baseline.ipynb`)** — automatically extracts a compact digest of that prior notebook's requests, markdown conclusions, and code outputs into `<notebook_context>`.
+  - **`FILE` (`@src/model.py`, `@data/sales.csv`)** — project files tracked or untracked in the workspace.
+- **ML & GPU kernel awareness**: Every turn automatically reports active CUDA VRAM (`allocated / total GB`), PyTorch `nn.Module` parameter counts (`124.4M params, cuda:0, train/eval`), tensor shapes/dtypes/devices/`requires_grad`, and floating-point `[HAS NaN!]` / `[HAS Inf!]` warnings—without importing `torch` if your notebook hasn't loaded it.
+
+![Pasted image attachment pill and live @-mention autocomplete menu](docs/mentions-and-images.png)
+
+---
+
+### 4. Inline Cell Prompts (`Ctrl/Cmd+K`), Error Fixes & Diffs
+
+- **Ask on a cell (or selection)**: Press `Ctrl/Cmd+K` on any cell—or select multiple cells in command mode (`Shift+↓`) and press `Ctrl/Cmd+K`—to open an inline ask line right in the cell header.
+- **In-editor unified merge diffs**: When an agent proposes changing one of your cells, the change renders inside the cell's own CodeMirror editor as a word-level red/green unified diff with **Accept and run** (or **Accept**), **Reject**, and an optional reason box. You can edit the code directly inside the cell before accepting, or click **Undo the change** in the cell footer afterwards.
+- **1-click error recovery**: Every code cell that raises an exception gets **Fix with Claude / Antigravity** and **Ask about it** buttons right below the traceback.
+- **Command-mode request cells (`P`)**: Press `P` in command mode to turn any cell into an editable markdown request cell (`Shift+Enter` sends it; editing an earlier request and pressing `Shift+Enter` undoes its previous answer and re-asks). **Run All** never triggers request cells.
+
+![In-editor CodeMirror unified merge diff waiting for approval](docs/fix-approval.png)
+
+---
+
+### 5. Long Runs, Prompt Queueing, Choice Chips & Thread Folding
+
+- **Non-blocking prompt queue**: While a multi-minute training loop or sweep cell executes, the ask line stays open above a slim live status strip. Type your next thought and press `Enter` to queue it (`Queued #1`, with **Edit** and **Remove** buttons). Queued prompts run automatically when the active turn succeeds, and pause safely (with **Send now**) if the turn stops or errors.
+- **Inline clarifying choice chips (`ask_researcher`)**: When a paper leaves a hyperparameter ambiguous or an analysis hits a methodological fork, the agent presents clickable choice chips (plus a custom answer input) inline on the request—avoiding permanent Q&A chat prose in your notebook.
+- **Live thinking & `N steps`**: Model reasoning (`thinking_delta` / `agent_thought_chunk`) streams live in the status line and is stored alongside `peek()` inspections and file reads under `N steps` on the request.
+- **Background tab badges**: Browser tab titles show `●` while running, `?` when waiting on an approval or choice chip, `✓` when finished in a background tab, and `!` on error.
+- **Foldable margin threads & full Undo**: Click **Collapse** on any multi-cell request to fold intermediate code cells while keeping the concluding markdown note visible. **Undo** removes cells a turn created and restores cells it edited, moved, or deleted (including original code outputs); **Retry** undoes and asks again.
+
+![Inline clickable choice chips, embedded request figure, and queued follow-up prompt](docs/choice-chips-and-queue.png)
+
+---
+
+### 6. Cross-Agent Peer Review & The Research Drawer (`Ctrl/Cmd+Shift+L`)
+
+- **1-click cross-agent verification**: Every completed turn offers **Verify with Claude** (on Antigravity turns) or **Verify with Antigravity** (on Claude turns). The second frontier model audits the turn by running live `peek()` checks in your kernel—verifying tensor shapes, broadcasting semantics, train/val/test leakage, silent NaNs or `dropna`, `model.eval()` / `torch.no_grad()`, and fidelity to equations.
+- **Toggleable Research Drawer (`Ctrl/Cmd+Shift+L`)**: Closed by default so the notebook stays distraction-free. Opening it reveals:
+  1. **Quick Actions**: **Check** (reproducibility audit), **Fork**, **Report `.md`**, and **Script `.py`**.
+  2. **Turns & Outline**: Jump to any markdown heading or agent turn, or **Fold turns** / **Expand turns** across the whole notebook.
+  3. **Pinned Results**: Click **Pin** below any figure or table output to keep a baseline chart visible in the right drawer while you scroll down to cell `[45]` to run new ablations. Click **Compare** on a pin to attach its image and `@[cell]` reference straight into the ask line.
+  4. **Project Lab Notes & Notebooks**: Auto-saving shared research log (`RESEARCH.md` at project root if present, otherwise `.cellmate/notes.md`), also updated when the agent calls `log_finding`. Included automatically on the first turn of every new notebook in the project so tomorrow's dated notebook remembers today's findings.
+- **Live hardware & quota status bar**: Shows live GPU utilization & VRAM (`nvidia-smi`, highlighting amber at ≥90% VRAM before OOM) or system RAM, Claude 5-hour/weekly subscription usage, and the active notebook's Antigravity context usage.
+
+![Research Drawer open alongside a cross-agent peer verification turn and pinned chart](docs/research-drawer.png)
+
+---
+
+### 7. Reproducibility Doctor, Branching (`Fork`) & Distillation
+
+- **Reproducibility & Hidden-State Doctor**: Static AST + execution-order + live kernel audit (`Check` in the drawer, `/clean`, `check_reproducibility` MCP tool, or `cm --check`) detects:
+  - **Ghost variables**: names used by a cell that only exist in `user_ns` memory from a deleted or overwritten earlier cell.
+  - **Used-before-defined & out-of-order runs**: variables defined in a later cell `j > i`, decreasing execution counts (`[5]` above `[2]`), or unexecuted code cells sitting above executed ones.
+  - **Stale edits**: code cells modified after their last run (also flagged live under the cell as `Edited since [N]` and noted in `<notebook_context>`).
+  - **Unseeded stochastic ops**: `torch` / `numpy.random` / `random` sampling or `DataLoader` calls with no seed set in the notebook.
+- **Hypothesis branching (`Fork`)**: Click **Fork** on any turn (or run `/fork name` / `cm --fork src dst --up-to N`) to branch a clean `.ipynb` up to that point with outputs preserved, isolated agent sessions, and clickable `Branched from …` lineage in the drawer.
+- **Artifact distillation**: Export any notebook to a publication-clean Markdown report (`<stem>-report.md` + `<stem>_figures/`, skipping folded/undone scratch cells) or a standalone runnable `# %%` Python script (`<stem>.py`, with IPython magics safely commented).
+
+![Reproducibility Doctor flagging an edited-since-run cell, ghost variable, and missing random seed](docs/reproducibility-doctor.png)
+
+---
+
+## Keyboard Shortcuts
+
+| Shortcut | Context | Action |
+|---|---|---|
+| `Ctrl/Cmd + Shift + K` | Anywhere in notebook | Focus the ask line at the end of the notebook |
+| `Ctrl/Cmd + K` | Active cell or multi-cell selection | Open inline ask line on the cell(s) |
+| `Ctrl/Cmd + Shift + L` | Anywhere in JupyterLab | Toggle the right-side Research Drawer |
+| `P` | Notebook command mode | Turn the active cell into an editable request cell |
+| `Enter` / `Shift + Enter` | Inside `AskLine` | Send (or queue) request / Insert newline |
+| `Alt + ↑` / `Alt + ↓` | Inside `AskLine` | Recall previous / next request in history |
+| `@` / `/` | Inside `AskLine` | Open `@`-mention autocomplete / `/` slash commands |
+| `Escape` (or `↑` when empty) | Inside `AskLine` | Return focus to the notebook in command mode |
+| `I, I` (or toolbar Stop) | Notebook command mode | Interrupt running kernel cell **and** stop the agent |
+
+---
+
+## Asking Before Risky Code & Settings
+
+Ordinary analysis and plotting cells run immediately. The agent pauses and waits for **Run** / **Skip** (with an optional reason sent back to the agent, and full ability to edit the proposed code first) whenever static analysis in `server/risk.py` sees code that would:
+
+- **Run shell commands** (`!…`, `%%bash`, `subprocess`, `os.system`), except read-only inspection commands (`ls`, `head`, `wc`, `nvidia-smi`, `git status/log/diff`, `pip list`, etc.);
+- **Delete or move files** (`rm`, `mv`, `os.remove`, `shutil.rmtree`, `Path.unlink`, `xargs rm`);
+- **Install or modify packages** (`pip install`, `uv pip install`, `conda install`, `%pip install`);
+- **Overwrite existing files** that the agent did not create itself (including variable-held paths, `Path` joins, `open(..., 'r+')`, `>>` shell appends, `sort -o`, and dynamic/computed write paths);
+- **Edit or delete your cells**, shown inline as a diff or confirmation bar.
+
+`peek()` is strictly read-only: any code flagged with a risk or file write/append is refused by the server before reaching the kernel. Each category can be toggled in **Settings → Settings Editor → Cellmate** (`askBefore.shell`, `delete`, `install`, `overwrite`, `editMyCells`, default agent/models, and `suggestRename`).
+
+> **Security note:** `risk.py` is a best-effort static AST/shell check for interactive research convenience, not an OS sandbox. Claude Code is restricted to read-only built-in tools (`Read`, `Glob`, `Grep`, `WebSearch`, `WebFetch`) plus the notebook MCP server. Antigravity's built-in terminal requests are refused, though `agy`'s file-edit tool does not request client permission first; it is instructed to work strictly through notebook cells, and any direct file edit it makes is flagged as a warning on the turn's steps.
+
+---
+
+## Architecture & Development
+
+```bash
 uv venv && source .venv/bin/activate && uv pip install -e '.[test]'
 cd labextension && jlpm install && jlpm run build:prod && jlpm test
 mkdir -p ../.venv/share/jupyter/labextensions
 ln -sfn "$PWD/../src/cellmate/labextension" ../.venv/share/jupyter/labextensions/cellmate
-cd .. && pytest                                  # fake claude/agy CLIs in tests/fakes
+cd .. && pytest -v
 ```
 
-The pieces: `cli.py` (launcher, `--fork`/`--check`/`--export`, `--list`/`--search`,
-SSH port hints), `server/` (jupyter_server extension: the WebSocket the notebooks
-use, an MCP endpoint the agent CLIs call for notebook tools, model discovery from
-the CLIs, `doctor.py` reproducibility analyzer, `export.py` Markdown/Python
-distiller, hardware telemetry, adapters for `claude -p` stream-json and `agy acp`,
-and the risk check), and `labextension/` (multimodal ask line with `@`-mentions,
-`/` commands and prompt queue, inline cell prompts and CodeMirror merge diffs,
-collapsible margin threads, choice chips, cross-agent verification, right-side
-Research Drawer, and the notebook tools).
+- **`src/cellmate/cli.py`** — `cm` launcher, virtualenv/Conda/`ipykernel`-overlay setup, per-project server lifecycle, `--list`/`--search`/`--check`/`--export`/`--fork`, and SSH tunnel detection.
+- **`src/cellmate/server/`** — `jupyter_server` extension:
+  - `hub.py`, `handlers.py`, `mcp.py` — per-window WebSocket, per-notebook `/cellmate/mcp/<token>` streamable HTTP MCP endpoint, project index, lab notes, fork/export handlers, and GPU/RAM telemetry.
+  - `agents/claude_code.py`, `agents/agy.py`, `catalog.py` — persistent `claude -p` (`stream-json`) and `agy acp` (JSON-RPC) adapters with live CLI model discovery, multimodal prompts, and thinking streams.
+  - `risk.py`, `doctor.py`, `export.py`, `outputs.py`, `prompts.py` — static risk checker, AST reproducibility doctor, Markdown/Python distiller, rich HTML/Styler/SVG/Plotly output parser, and tool schemas.
+- **`labextension/`** — JupyterLab 4 prebuilt extension (`agent.ts`, `askline.ts`, `mentions.ts`, `drawer.ts`, `mergediff.ts`, `modelmenu.ts`, `catalog.ts`, `connection.ts`, `util.ts`).
+- **`src/cellmate/magics.py` & `bridge.py`** — Legacy IPython `%load_ext cellmate` (`%%claude`, `%%agy`) magics for terminal IPython or VS Code notebooks.
 
-The v2 cell magics still load with `%load_ext cellmate` (`%%claude`,
-`%%agy`) for terminal IPython or VS Code, but are no longer developed.
+## License
+
+[MIT](LICENSE)
