@@ -24,6 +24,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -385,6 +386,28 @@ def _status():
         print("cnb: no servers running")
 
 
+def _wait_exit(pid, seconds: float) -> bool:
+    """True once process `pid` is gone (or there is no pid to wait for)."""
+    if not isinstance(pid, int):
+        return True
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        # a zombie child of ours counts as gone
+        try:
+            if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                return True
+        except ChildProcessError:
+            pass
+        time.sleep(0.1)
+    return False
+
+
 def _stop(root: Path | None):
     regs = [_registry(root)] if root else sorted((STATE / "servers").glob("*.json"))
     stopped = False
@@ -397,10 +420,14 @@ def _stop(root: Path | None):
                 _request(info, "/api/shutdown", "POST", timeout=10)
             except (OSError, urllib.error.URLError, ValueError):
                 pass
-            for _ in range(50):
-                if not _alive(info):
-                    break
-                time.sleep(0.1)
+            # /api/shutdown answers at once; the process exits once its kernels
+            # and agents are closed. Wait for that, then make sure.
+            if not _wait_exit(info.get("pid"), 15):
+                try:
+                    os.killpg(info["pid"], signal.SIGTERM)
+                except (ProcessLookupError, PermissionError, KeyError, TypeError):
+                    pass
+                _wait_exit(info.get("pid"), 5)
             print(f"cnb: stopped the server for {info['root']}")
             stopped = True
         reg.unlink(missing_ok=True)
