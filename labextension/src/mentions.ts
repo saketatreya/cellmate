@@ -1,27 +1,121 @@
 /**
- * @-mention parsing, filtering, and keyboard-navigable autocomplete popover for AskLine.
+ * @-mention and /-slash-command parsing, filtering, and keyboard-navigable
+ * autocomplete popover for AskLine.
  *
- * Supports @variable (kernel state), @[N] / @cell (notebook cells), @*.ipynb
- * (prior project notebooks), and @path/to/file (project code, data, papers).
+ * Supports:
+ *  - @variable (kernel state), @[N] (notebook cells), @*.ipynb (prior notebooks), @file
+ *  - /verify, /paper, /ablate, /clean, /distill, /fork, /export, /drawer, /reset
  */
 
 export interface IMentionCandidate {
-  kind: 'var' | 'cell' | 'notebook' | 'file';
-  /** Token inserted after `@`, e.g. `train_df`, `[3]`, `src/model.py`. */
+  kind: 'var' | 'cell' | 'notebook' | 'file' | 'cmd';
+  /** Token inserted after `@` or `/` (e.g. `train_df`, `[3]`, `src/model.py`, `verify`). */
   token: string;
   label: string;
   detail: string;
-  /** Optional cell id when kind === 'cell'. */
   cellId?: string;
+  /** For slash commands that execute immediately when picked without arguments. */
+  immediate?: boolean;
 }
 
 export interface IMentionQuery {
-  /** Index of the `@` character in text. */
+  mode: 'mention' | 'slash';
+  /** Index of `@` or `/` in text. */
   start: number;
   /** Cursor index in text. */
   end: number;
-  /** Text typed after `@`. */
+  /** Text typed after `@` or `/`. */
   query: string;
+}
+
+export interface ISlashCommand {
+  name: string;
+  args?: string;
+  summary: string;
+  immediate?: boolean;
+}
+
+export const SLASH_COMMANDS: ISlashCommand[] = [
+  {
+    name: 'verify',
+    args: '[focus]',
+    summary: 'Cross-agent peer review of shapes, leakage, NaNs, and assumptions via peek()'
+  },
+  {
+    name: 'paper',
+    args: '<equation or section>',
+    summary: 'Reproduce a paper spec/equation step-by-step with shape assertions & toy checks'
+  },
+  {
+    name: 'ablate',
+    args: '<factor>',
+    summary: 'Run a controlled ablation against baseline, plot/table comparison, and log finding'
+  },
+  {
+    name: 'clean',
+    summary: 'Audit with check_reproducibility() and fix out-of-order or ghost-variable cells',
+    immediate: true
+  },
+  {
+    name: 'distill',
+    summary: 'Synthesize experiments and results so far into a concise markdown summary cell',
+    immediate: true
+  },
+  {
+    name: 'fork',
+    args: '[branch-name]',
+    summary: 'Branch this notebook up to the current cell into a new tab'
+  },
+  {
+    name: 'export',
+    args: '[md|py]',
+    summary: 'Export a clean Markdown research report (with figures) or runnable .py script'
+  },
+  {
+    name: 'drawer',
+    summary: 'Toggle the right-side Research Drawer (Ctrl/Cmd+Shift+L)',
+    immediate: true
+  },
+  {
+    name: 'reset',
+    summary: 'Start a fresh agent conversation (keeps cells and kernel state)',
+    immediate: true
+  }
+];
+
+export function slashCandidates(): IMentionCandidate[] {
+  return SLASH_COMMANDS.map(c => ({
+    kind: 'cmd',
+    token: c.name,
+    label: c.args ? `/${c.name} ${c.args}` : `/${c.name}`,
+    detail: c.summary,
+    immediate: c.immediate
+  }));
+}
+
+/** Detect an active `/command` at the very start of text. */
+export function activeSlashQuery(text: string, cursor: number): IMentionQuery | null {
+  if (cursor !== text.length) {
+    return null;
+  }
+  const m = /^\/([a-zA-Z]*)$/.exec(text);
+  if (!m) {
+    return null;
+  }
+  return { mode: 'slash', start: 0, end: cursor, query: m[1].toLowerCase() };
+}
+
+/** Parse a submitted `/cmd [rest]` string if `cmd` is a known slash command. */
+export function parseSlashSubmission(text: string): { cmd: string; rest: string } | null {
+  const m = /^\/([a-zA-Z]+)(?:\s+([\s\S]*))?$/.exec(text.trim());
+  if (!m) {
+    return null;
+  }
+  const cmd = m[1].toLowerCase();
+  if (!SLASH_COMMANDS.some(c => c.name === cmd)) {
+    return null;
+  }
+  return { cmd, rest: (m[2] || '').trim() };
 }
 
 /** Detect an active `@...` mention right before `cursor`. */
@@ -32,13 +126,14 @@ export function activeMentionQuery(text: string, cursor: number): IMentionQuery 
     return null;
   }
   return {
+    mode: 'mention',
     start: cursor - m[0].length,
     end: cursor,
     query: m[1]
   };
 }
 
-/** Score and filter mention candidates against `query`. */
+/** Score and filter mention or slash candidates against `query`. */
 export function filterMentions(candidates: IMentionCandidate[], query: string, limit = 10): IMentionCandidate[] {
   const q = query.toLowerCase();
   if (!q) {
@@ -92,7 +187,8 @@ const KIND_TAG: Record<IMentionCandidate['kind'], string> = {
   var: 'var',
   cell: 'cell',
   notebook: 'nb',
-  file: 'file'
+  file: 'file',
+  cmd: 'cmd'
 };
 
 export class MentionPopup {
@@ -106,7 +202,6 @@ export class MentionPopup {
     this.node.className = 'mate-mentions';
     this.node.hidden = true;
     this.node.addEventListener('mousedown', e => {
-      // Keep textarea focused when clicking an option
       e.preventDefault();
       e.stopPropagation();
     });
@@ -181,7 +276,7 @@ export class MentionPopup {
       badge.textContent = KIND_TAG[item.kind];
       const name = document.createElement('span');
       name.className = 'mate-mention-label';
-      name.textContent = `@${item.token}`;
+      name.textContent = item.kind === 'cmd' ? item.label : `@${item.token}`;
       const detail = document.createElement('span');
       detail.className = 'mate-mention-detail';
       detail.textContent = item.detail;

@@ -328,9 +328,17 @@ def context_block(ctx: dict, *, path: str, kernel_cwd: str, root: str, first_tur
         parts.append(f"Kernel: {ctx['kernel']}")
     if ctx.get("gpu"):
         parts.append(f"GPU: {ctx['gpu']}")
+    if first_turn and ctx.get("forked_from"):
+        ff = ctx["forked_from"]
+        src_p = ff.get("path") if isinstance(ff, dict) else str(ff)
+        if src_p:
+            parts.append(f"Branch lineage: forked from {src_p}")
     if ctx.get("restarted"):
         parts.append("The kernel was restarted since your last turn: variables from before are "
                      "gone (cells are still in the notebook; re-run what you need).")
+    if ctx.get("stale"):
+        parts.append("Note: these cells were edited after their last run (their displayed outputs "
+                     "and kernel variables reflect the older code): " + ", ".join(ctx["stale"]))
     if ctx.get("variables") is not None:
         parts.append("Variables in the kernel:\n" + (ctx["variables"].strip() or "(none)"))
     elif ctx.get("busy"):

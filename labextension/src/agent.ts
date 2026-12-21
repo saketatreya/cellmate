@@ -18,8 +18,8 @@ import { AskLine } from './askline';
 import { agentLabel, agentOf, IChoice, modelName, modelOf } from './catalog';
 import { Connection, Msg } from './connection';
 import { lineDiff } from './diff';
-import { IDrawerNotebook, IOutlineEntry } from './drawer';
-import { IMentionCandidate, extractCellReferences } from './mentions';
+import { IDrawerNotebook, IAuditReport, IOutlineEntry } from './drawer';
+import { IMentionCandidate, extractCellReferences, parseSlashSubmission } from './mentions';
 import { hideDiff, showDiff } from './mergediff';
 import { openModelMenu } from './modelmenu';
 import {
@@ -156,6 +156,11 @@ function latestThoughtLine(raw: string): string {
   return last.length > 72 ? last.slice(0, 71) + '…' : last;
 }
 
+export interface IHostHooks {
+  openDoc?: (path: string) => void;
+  toggleDrawer?: () => void;
+}
+
 export class NotebookAgent implements IDrawerNotebook {
   readonly nbid = UUID.uuid4();
   readonly askLine: AskLine;
@@ -164,7 +169,8 @@ export class NotebookAgent implements IDrawerNotebook {
     readonly panel: NotebookPanel,
     private conn: Connection,
     private settings: () => ISettings,
-    private onChanged: () => void = () => undefined
+    private onChanged: () => void = () => undefined,
+    private hooks: IHostHooks = {}
   ) {
     this.askLine = new AskLine(
       {
@@ -204,6 +210,11 @@ export class NotebookAgent implements IDrawerNotebook {
     panel.disposed.connect(() => this.dispose());
     void panel.context.ready.then(() => {
       this.contextReady = true;
+      for (const w of this.nb.widgets) {
+        if (w.model.type === 'code' && (w as CodeCell).model.executionCount !== null) {
+          this.executedSource.set(w.model.id, w.model.sharedModel.getSource().trim());
+        }
+      }
       this.nb.model?.cells.changed.connect(() => this.scheduleDecorate());
       this.decorateAll();
       this.showChoice();
@@ -216,6 +227,11 @@ export class NotebookAgent implements IDrawerNotebook {
 
   get path(): string {
     return this.panel.context.path;
+  }
+
+  get forkedFrom(): string | null {
+    const ff = this.nbMeta().forked_from;
+    return ff && typeof ff.path === 'string' ? ff.path : null;
   }
 
   // ---- notebook helpers --------------------------------------------------------
@@ -623,6 +639,22 @@ export class NotebookAgent implements IDrawerNotebook {
           t.activity.push({ title: m.text, warn: true });
         }
         return;
+      case 'audit_result':
+        this.latestAudit = { clean: !!m.clean, issues: m.issues || [], summary: m.summary || '' };
+        this.onChanged();
+        return;
+      case 'exported':
+        Notification.success(`Exported ${m.rel_path}`, {
+          autoClose: 6000,
+          actions: this.hooks.openDoc
+            ? [{ label: 'Open', displayType: 'accent', callback: () => this.hooks.openDoc?.(m.rel_path) }]
+            : []
+        });
+        return;
+      case 'forked':
+        Notification.success(`Branched to ${m.path}`, { autoClose: 4000 });
+        this.hooks.openDoc?.(m.path);
+        return;
     }
     if (!t || m.turn !== t.id) {
       if (m.type === 'tool') {
@@ -661,6 +693,19 @@ export class NotebookAgent implements IDrawerNotebook {
   // ---- asking & prompt queue ---------------------------------------------------
 
   private async submitFromAskLine(text: string, images: IImageAttachment[], opts: IAskOpts = {}): Promise<void> {
+    const slash = parseSlashSubmission(text);
+    if (slash) {
+      this.askLine.setText('');
+      if (this.handleImmediateSlash(slash.cmd, slash.rest)) {
+        return;
+      }
+      const expanded = this.expandSlashPrompt(slash.cmd, slash.rest);
+      if (!expanded) {
+        return;
+      }
+      text = expanded.text;
+      opts = { ...opts, ...expanded.opts };
+    }
     if (this.turn) {
       this.enqueue(text, images, opts);
       this.askLine.setText('');
@@ -672,6 +717,78 @@ export class NotebookAgent implements IDrawerNotebook {
       this.askLine.setText('');
       this.askLine.setImages([]);
     }
+  }
+
+  private handleImmediateSlash(cmd: string, rest: string): boolean {
+    if (cmd === 'drawer') {
+      this.hooks.toggleDrawer?.();
+      return true;
+    }
+    if (cmd === 'reset') {
+      this.resetConversation();
+      return true;
+    }
+    if (cmd === 'fork') {
+      this.forkHere(undefined, rest || undefined);
+      return true;
+    }
+    if (cmd === 'export') {
+      const fmt = rest.toLowerCase().startsWith('py') ? 'py' : 'md';
+      this.exportNotebook(fmt);
+      return true;
+    }
+    return false;
+  }
+
+  private expandSlashPrompt(cmd: string, rest: string): { text: string; opts?: IAskOpts } | null {
+    if (cmd === 'verify') {
+      const prompts = this.nb.widgets.filter(w => meta(w).role === 'prompt' && meta(w).kind !== 'verify');
+      const last = prompts.length ? prompts[prompts.length - 1] : null;
+      if (last && !rest && !this.turn) {
+        this.verifyTurn(last);
+        return null;
+      }
+      const curAgent = this.choice().agent;
+      const rev = this.reviewerFor(curAgent);
+      return {
+        text: rest
+          ? `Peer-review this notebook (${rest}): verify shapes, leakage, NaNs, eval/seeds, and equations via peek().`
+          : 'Peer-review the analysis in this notebook: verify shapes, leakage, NaNs, eval/seeds, and assumptions via peek().',
+        opts: { agentOverride: rev.id, verify: true }
+      };
+    }
+    if (cmd === 'clean') {
+      return {
+        text:
+          'Call check_reproducibility() on this notebook and fix any ghost variables, out-of-order cells, ' +
+          'stale edits, or missing random seeds so it runs cleanly top to bottom.' +
+          (rest ? ` Additional instructions: ${rest}` : '')
+      };
+    }
+    if (cmd === 'distill') {
+      return {
+        text:
+          'Distill the experiments and results in this notebook so far into a concise, self-contained markdown ' +
+          'summary cell (key setup, metrics/findings, and caveats/next steps).' +
+          (rest ? ` Focus on: ${rest}` : '')
+      };
+    }
+    if (cmd === 'paper') {
+      return {
+        text:
+          `Reproduce from paper specification${rest ? `: ${rest}` : ''}. First state the equations, tensor shapes, ` +
+          'and hyperparameters; call ask_researcher for any ambiguity that affects results; then implement step by ' +
+          'step with explicit shape/invariant assertions and a toy sanity check.'
+      };
+    }
+    if (cmd === 'ablate') {
+      return {
+        text:
+          `Run a controlled ablation${rest ? ` varying: ${rest}` : ''}. Keep all baseline settings fixed, ` +
+          'compare against the baseline in a concise table/plot, and record the takeaway with log_finding.'
+      };
+    }
+    return { text: rest };
   }
 
   private enqueue(text: string, images: IImageAttachment[], opts: IAskOpts = {}): void {
@@ -859,7 +976,23 @@ export class NotebookAgent implements IDrawerNotebook {
   private async gatherContext(attached: string[]): Promise<any> {
     const sc = this.panel.sessionContext;
     const k = sc.session?.kernel ?? null;
-    const ctx: any = { kernel: sc.kernelDisplayName, restarted: this.restarted };
+    const ctx: any = {
+      kernel: sc.kernelDisplayName,
+      restarted: this.restarted,
+      forked_from: this.nbMeta().forked_from
+    };
+    if (this.staleCells.size) {
+      const staleLabels: string[] = [];
+      this.nb.widgets.forEach((w, idx) => {
+        if (this.staleCells.has(w.model.id)) {
+          const ec = w.model.type === 'code' ? (w as CodeCell).model.executionCount : null;
+          staleLabels.push(`[cell ${w.model.id.slice(0, 8)}, run [${ec ?? idx + 1}]]`);
+        }
+      });
+      if (staleLabels.length) {
+        ctx.stale = staleLabels;
+      }
+    }
     if (k && k.status === 'idle') {
       const raw = await this.variables(k);
       if (raw !== null) {
@@ -1037,6 +1170,11 @@ export class NotebookAgent implements IDrawerNotebook {
         return;
       }
     }
+    if (cell.model.type === 'code') {
+      this.executedSource.set(cell.model.id, cell.model.sharedModel.getSource().trim());
+      this.staleCells.delete(cell.model.id);
+      this.updateOutputActions(cell as CodeCell);
+    }
     this.changed.delete(cell.model.id);
     this.slot(cell, 'footer')?.querySelector(':scope > .mate-changed')?.remove();
     this.ranSince.add(cell.model.id);
@@ -1194,6 +1332,8 @@ export class NotebookAgent implements IDrawerNotebook {
         res = this.toolMoveCell(t, m.args.cell_id, m.args.after_cell_id);
       } else if (m.name === 'ask_researcher') {
         res = await this.toolAskResearcher(t, m.args.question, m.args.options || [], !!m.args.allow_multiple);
+      } else if (m.name === 'check_reproducibility') {
+        res = await this.toolCheckReproducibility();
       } else if (m.name === 'read_notebook') {
         res = this.toolRead(m.args.cell_ids, m.args.include_outputs !== false);
       } else {
@@ -1252,6 +1392,8 @@ export class NotebookAgent implements IDrawerNotebook {
       this.varsCachedAt = 0;
     }
     const outputs = cell.model.outputs.toJSON() as any[];
+    cell.model.id && this.executedSource.set(cell.model.id, cell.model.sharedModel.getSource().trim());
+    this.staleCells.delete(cell.model.id);
     const interrupted = outputs.some(o => o.output_type === 'error' && o.ename === 'KeyboardInterrupt');
     const ok = reply && (reply.content as any).status === 'ok';
     return { status: interrupted ? 'interrupted' : ok ? 'ok' : 'error', outputs };
@@ -1588,6 +1730,29 @@ export class NotebookAgent implements IDrawerNotebook {
       return j;
     });
     return { status: 'ok', cells };
+  }
+
+  private async collectAuditPayload(): Promise<{ cells: any[]; kernel_vars: string[]; stale_ids: string[] }> {
+    const sc = this.panel.sessionContext;
+    const k = sc.session?.kernel ?? null;
+    if (k && k.status === 'idle' && Date.now() - this.varsCachedAt > 3000) {
+      const raw = await this.variables(k);
+      if (raw !== null) {
+        this.cachedVars = parseVarsOutput(raw).vars;
+        this.varsCachedAt = Date.now();
+      }
+    }
+    const cells = this.nb.widgets.map(w => this.cellJSON(w.model.id, true)).filter(Boolean);
+    return {
+      cells,
+      kernel_vars: this.cachedVars.map(v => v.name),
+      stale_ids: [...this.staleCells]
+    };
+  }
+
+  private async toolCheckReproducibility(): Promise<IToolResult> {
+    const payload = await this.collectAuditPayload();
+    return { status: 'ok', ...payload };
   }
 
   // ---- asking the researcher (approvals) ---------------------------------------
@@ -1951,6 +2116,57 @@ export class NotebookAgent implements IDrawerNotebook {
       afterCellId: lastId,
       attached,
       verify: true
+    });
+  }
+
+  // ---- reproducibility audit, export & fork ------------------------------------
+
+  auditReport(): IAuditReport | null {
+    return this.latestAudit;
+  }
+
+  runAudit(): void {
+    void this.collectAuditPayload().then(payload => {
+      this.conn.send({ type: 'audit', nb: this.nbid, ...payload });
+    });
+  }
+
+  fixReproducibility(): void {
+    void this.ask(
+      'Call check_reproducibility() and fix the reported reproducibility and hidden-state issues so this notebook runs cleanly top to bottom.'
+    );
+  }
+
+  exportNotebook(fmt: 'md' | 'py'): void {
+    const nbJson = (this.nb.model as any)?.toJSON?.();
+    this.conn.send({ type: 'export', nb: this.nbid, format: fmt, notebook: nbJson });
+  }
+
+  forkHere(cellId?: string, name?: string): void {
+    const anchor = cellId || this.nb.activeCell?.model.id;
+    const base = (this.panel.context.path.split('/').pop() || 'notebook').replace(/\.ipynb$/, '');
+    const sendFork = (chosenName: string) => {
+      const nbJson = (this.nb.model as any)?.toJSON?.();
+      this.conn.send({
+        type: 'fork',
+        nb: this.nbid,
+        cell_id: anchor,
+        name: chosenName,
+        notebook: nbJson
+      });
+    };
+    if (name) {
+      sendFork(name);
+      return;
+    }
+    void InputDialog.getText({
+      title: 'Fork notebook up to current cell',
+      label: 'Branch notebook name:',
+      text: `${base}-branch`
+    }).then(r => {
+      if (r.button.accept && r.value?.trim()) {
+        sendFork(r.value.trim());
+      }
     });
   }
 
@@ -2343,6 +2559,11 @@ export class NotebookAgent implements IDrawerNotebook {
             () => this.verifyTurn(cell)
           );
         }
+        const createdIds = (m.cells || []).filter(id => this.indexOf(id) >= 0);
+        const endId = createdIds.length ? createdIds[createdIds.length - 1] : cell.model.id;
+        button('Fork', 'Branch a new notebook containing everything up to the end of this turn', () =>
+          this.forkHere(endId)
+        );
         button('Retry', 'Undo this answer and ask again', () => this.retry(cell));
         if (this.hasUndoableChanges(m)) {
           button(
@@ -2397,6 +2618,20 @@ export class NotebookAgent implements IDrawerNotebook {
       this.updateFixBar(cell);
       this.updateOutputActions(cell);
     });
+    cell.model.sharedModel.changed.connect((_, change: any) => {
+      if (change?.sourceChange && cell.model.executionCount !== null) {
+        const ranSrc = this.executedSource.get(cell.model.id);
+        if (ranSrc !== undefined) {
+          const cur = cell.model.sharedModel.getSource().trim();
+          if (cur !== ranSrc) {
+            this.staleCells.add(cell.model.id);
+          } else {
+            this.staleCells.delete(cell.model.id);
+          }
+          this.updateOutputActions(cell);
+        }
+      }
+    });
   }
 
   private updateFixBar(cell: CodeCell): void {
@@ -2443,8 +2678,9 @@ export class NotebookAgent implements IDrawerNotebook {
     const outputs = cell.model.outputs.toJSON() as any[];
     const hasErr = outputs.some(o => o.output_type === 'error');
     const pinnable = !hasErr && this.extractPinnable(cell) !== null;
+    const isStale = this.staleCells.has(cell.model.id) && cell.model.executionCount !== null;
     let bar = host.querySelector(':scope > .mate-out-actions') as HTMLElement | null;
-    if (!pinnable) {
+    if (!pinnable && !isStale) {
       bar?.remove();
       return;
     }
@@ -2454,17 +2690,28 @@ export class NotebookAgent implements IDrawerNotebook {
       host.append(bar);
     }
     bar.textContent = '';
-    const pinBtn = el('button', isPinned ? 'mate-link mate-link-strong' : 'mate-link', isPinned ? 'Pinned ✓' : 'Pin');
-    pinBtn.type = 'button';
-    pinBtn.title = isPinned
-      ? 'Unpin from the Research Drawer'
-      : 'Pin this plot or output into the Research Drawer (Ctrl/Cmd+Shift+L) to compare while scrolling';
-    pinBtn.addEventListener('click', () => this.togglePin(cell));
-    const askBtn = el('button', 'mate-link', 'Ask about output');
-    askBtn.type = 'button';
-    askBtn.title = 'Open an inline prompt on this cell (Ctrl/Cmd+K)';
-    askBtn.addEventListener('click', () => this.openInline(cell));
-    bar.append(pinBtn, askBtn);
+    if (isStale) {
+      const staleTag = el(
+        'span',
+        'mate-stale-tag',
+        `Edited since [${cell.model.executionCount}]`
+      );
+      staleTag.title = 'Code changed after this cell last ran; re-run so outputs and kernel variables match.';
+      bar.append(staleTag);
+    }
+    if (pinnable) {
+      const pinBtn = el('button', isPinned ? 'mate-link mate-link-strong' : 'mate-link', isPinned ? 'Pinned ✓' : 'Pin');
+      pinBtn.type = 'button';
+      pinBtn.title = isPinned
+        ? 'Unpin from the Research Drawer'
+        : 'Pin this plot or output into the Research Drawer (Ctrl/Cmd+Shift+L) to compare while scrolling';
+      pinBtn.addEventListener('click', () => this.togglePin(cell));
+      const askBtn = el('button', 'mate-link', 'Ask about output');
+      askBtn.type = 'button';
+      askBtn.title = 'Open an inline prompt on this cell (Ctrl/Cmd+K)';
+      askBtn.addEventListener('click', () => this.openInline(cell));
+      bar.append(pinBtn, askBtn);
+    }
   }
 
   // ---- naming ------------------------------------------------------------------
@@ -2539,6 +2786,9 @@ export class NotebookAgent implements IDrawerNotebook {
   private history: string[] = [];
   private cachedVars: IVarEntry[] = [];
   private varsCachedAt = 0;
+  private executedSource = new Map<string, string>();
+  private staleCells = new Set<string>();
+  private latestAudit: IAuditReport | null = null;
   private ranSince = new Set<string>();
   private restarted = false;
   private decoratePending = false;

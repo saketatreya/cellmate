@@ -81,7 +81,7 @@ def test_turn_round_trip(server):
     seen = asyncio.run(run_turn(info))
     assert seen["done"]["status"] == "ok", seen["done"]
     assert seen["session"] == "fake-session-1"
-    assert "TOOLS=ask_researcher,delete_cell,edit_cell,insert_markdown,log_finding,move_cell,peek,read_notebook,run_cell" in seen["text"]
+    assert "TOOLS=ask_researcher,check_reproducibility,delete_cell,edit_cell,insert_markdown,log_finding,move_cell,peek,read_notebook,run_cell" in seen["text"]
     assert "RESULT='[cell c0ffee00]\\n2'" in seen["text"]
     assert "researcher declined this: not now" in seen["text"]
     assert "PEEK_REFUSED=True" in seen["text"]
@@ -369,6 +369,14 @@ def test_workbench_multimodal_thoughts_tools_notes_and_verify(server):
                 if m["name"] == "ask_researcher":
                     ws.write_message(json.dumps({"type": "tool_result", "nb": "wb1", "call": m["call"],
                                                  "status": "ok", "answer": "cosine"}))
+                elif m["name"] == "check_reproducibility":
+                    ws.write_message(json.dumps({
+                        "type": "tool_result", "nb": "wb1", "call": m["call"], "status": "ok",
+                        "cells": [{"id": "c1111111", "cell_type": "code", "execution_count": 1,
+                                   "source": "y = ghost_x + 1"}],
+                        "kernel_vars": ["ghost_x"],
+                        "stale_ids": [],
+                    }))
                 else:
                     ws.write_message(json.dumps({"type": "tool_result", "nb": "wb1", "call": m["call"],
                                                  "status": "ok", "cell_id": "abcd1234"}))
@@ -383,9 +391,42 @@ def test_workbench_multimodal_thoughts_tools_notes_and_verify(server):
         assert "Cell moved" in text
         assert "Cell deleted" in text
         assert "Recorded finding in .cellmate/notes.md" in text
+        assert "ghost variable `ghost_x`" in text
         assert "VERIFY=True" in text
         assert notes_broadcast is not None and "Cosine schedule converged 2x faster" in notes_broadcast["text"]
         assert (proj / ".cellmate" / "notes.md").is_file()
+
+        # Test WebSocket audit, export (md & py), and fork endpoints
+        nb_sample = {
+            "cells": [{"id": "a1b2c3d4", "cell_type": "code", "execution_count": 1,
+                       "metadata": {}, "outputs": [], "source": ["seed = 7\nx = seed * 2"]},
+                      {"id": "e5f60718", "cell_type": "code", "execution_count": 2,
+                       "metadata": {}, "outputs": [], "source": ["y = x + 1"]}],
+            "metadata": {"cellmate": {"sessions": {"claude": "claude-s1"}}},
+            "nbformat": 4, "nbformat_minor": 5,
+        }
+        ws.write_message(json.dumps({"type": "audit", "nb": "wb1", "cells": nb_sample["cells"],
+                                     "kernel_vars": ["seed", "x", "y"], "stale_ids": []}))
+        ws.write_message(json.dumps({"type": "export", "nb": "wb1", "format": "md", "notebook": nb_sample}))
+        ws.write_message(json.dumps({"type": "export", "nb": "wb1", "format": "py", "notebook": nb_sample}))
+        ws.write_message(json.dumps({"type": "fork", "nb": "wb1", "cell_id": "a1b2c3d4",
+                                     "name": "exp-branch", "notebook": nb_sample}))
+        got_audit, exported_paths, forked_path = None, set(), None
+        while not (got_audit and len(exported_paths) == 2 and forked_path):
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 10))
+            if m["type"] == "audit_result":
+                got_audit = m
+            elif m["type"] == "exported":
+                exported_paths.add(m["rel_path"])
+            elif m["type"] == "forked":
+                forked_path = m["path"]
+        assert got_audit["clean"] is True
+        assert exported_paths == {"exp-report.md", "exp.py"}
+        assert forked_path == "exp-branch.ipynb"
+        forked_json = json.loads((proj / "exp-branch.ipynb").read_text())
+        assert len(forked_json["cells"]) == 1
+        assert "sessions" not in forked_json["metadata"]["cellmate"]
+        assert forked_json["metadata"]["cellmate"]["forked_from"]["path"] == "exp.ipynb"
 
         # Also check multimodal + thinking on Antigravity
         ws.write_message(json.dumps({

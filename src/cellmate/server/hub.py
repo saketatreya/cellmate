@@ -13,10 +13,14 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import secrets
+import shutil
 import time
 
 from . import catalog
+from . import doctor
+from . import export as nb_export
 from . import outputs as out
 from . import risk
 from .agents import agy, claude_code
@@ -284,6 +288,18 @@ class NotebookSession:
             per = 4000 if len(cells) <= 25 else 800
             text = "\n\n".join(out.cell_to_text(c, outputs=include, limit=per) for c in cells)
             return _text(out.clean_text(text or "(the notebook is empty)", 80_000))
+        if name == "check_reproducibility":
+            rep = doctor.audit_cells(
+                res.get("cells") or [],
+                kernel_vars=set(res.get("kernel_vars") or []),
+                stale_ids=set(res.get("stale_ids") or []),
+            )
+            lines = [rep["summary"]]
+            for item in rep["issues"]:
+                cid = str(item.get("cell_id") or "")[:8]
+                tag = item["severity"].upper()
+                lines.append(f"- [{tag}] [cell {cid}] {item['message']}")
+            return _text("\n".join(lines))
         if name == "ask_researcher":
             return _text(f"Researcher answered: {res.get('answer', '')}")
         if name == "insert_markdown":
@@ -324,9 +340,11 @@ class Hub:
         self.sessions: dict = {}    # nbid -> NotebookSession
         self.by_token: dict = {}    # MCP token -> NotebookSession
         self.usage: dict = {}
+        self.hardware: dict = {}
         self.catalog: dict = catalog.load()  # last known; refreshed from the CLIs below
         self.fresh: set = set()  # agents whose list was confirmed since this server started
         self._open_waits: dict = {}
+        self._hw_task = asyncio.ensure_future(self._hardware_loop())
         if claude_code.available():
             asyncio.ensure_future(self._refresh_claude_catalog())
 
@@ -391,7 +409,8 @@ class Hub:
         self.windows.append(w)
         w.send({"type": "hello", "root": self.root, "agents": self.agents_info(),
                 "usage": list(self.usage.values()), "notes": self.get_notes(),
-                "notebooks": self.list_project_notebooks()})
+                "notebooks": self.list_project_notebooks(), "hardware": self.hardware})
+        asyncio.ensure_future(self._refresh_hardware())
 
     # ---- project index & research notes -----------------------------------------
 
@@ -489,6 +508,146 @@ class Hub:
             next_text = cur.rstrip() + f"\n{entry}\n"
         return self.save_notes(next_text)
 
+    # ---- hardware telemetry, export & fork --------------------------------------
+
+    async def _probe_hardware(self) -> dict:
+        hw: dict = {}
+        try:
+            import psutil
+            vm = psutil.virtual_memory()
+            hw["ram_used_gb"] = round((vm.total - vm.available) / (1024 ** 3), 1)
+            hw["ram_total_gb"] = round(vm.total / (1024 ** 3), 1)
+            hw["ram_pct"] = round(vm.percent)
+        except Exception:
+            try:
+                mem: dict[str, int] = {}
+                with open("/proc/meminfo", encoding="utf-8") as f:
+                    for ln in f:
+                        k, _, rest = ln.partition(":")
+                        if k in ("MemTotal", "MemAvailable"):
+                            mem[k] = int(rest.strip().split()[0])
+                if "MemTotal" in mem and "MemAvailable" in mem:
+                    tot = mem["MemTotal"] / (1024 ** 2)
+                    used = (mem["MemTotal"] - mem["MemAvailable"]) / (1024 ** 2)
+                    hw["ram_used_gb"] = round(used, 1)
+                    hw["ram_total_gb"] = round(tot, 1)
+                    hw["ram_pct"] = round(100 * used / tot) if tot else 0
+            except OSError:
+                pass
+        nvsmi = shutil.which("nvidia-smi")
+        if nvsmi:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    nvsmi,
+                    "--query-gpu=index,name,utilization.gpu,memory.used,memory.total",
+                    "--format=csv,noheader,nounits",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                raw, _ = await asyncio.wait_for(proc.communicate(), 2)
+                if proc.returncode == 0 and raw:
+                    gpus = []
+                    for ln in raw.decode(errors="replace").strip().splitlines():
+                        parts = [p.strip() for p in ln.split(",")]
+                        if len(parts) >= 5:
+                            used_mb, tot_mb = float(parts[3]), float(parts[4])
+                            gpus.append({
+                                "index": int(parts[0]),
+                                "name": parts[1],
+                                "util_pct": int(float(parts[2])),
+                                "vram_used_gb": round(used_mb / 1024, 1),
+                                "vram_total_gb": round(tot_mb / 1024, 1),
+                                "vram_pct": round(100 * used_mb / tot_mb) if tot_mb else 0,
+                            })
+                    if gpus:
+                        hw["gpus"] = gpus
+            except (OSError, ValueError, asyncio.TimeoutError):
+                pass
+        return hw
+
+    async def _refresh_hardware(self):
+        if not self.windows:
+            return
+        hw = await self._probe_hardware()
+        if hw and hw != self.hardware:
+            self.hardware = hw
+            self.broadcast({"type": "hardware", **hw})
+
+    async def _hardware_loop(self):
+        try:
+            while True:
+                await asyncio.sleep(10)
+                if self.windows:
+                    await self._refresh_hardware()
+        except asyncio.CancelledError:
+            return
+
+    def _safe_nb_dir(self, nb_rel_path: str) -> Path:
+        real_root = Path(self.root).resolve()
+        candidate = (real_root / os.path.dirname(nb_rel_path or "")).resolve()
+        if candidate != real_root and real_root not in candidate.parents:
+            return real_root
+        return candidate
+
+    def export_notebook(self, s: NotebookSession, fmt: str, nb_data: dict | None) -> dict:
+        real_root = Path(self.root).resolve()
+        folder = self._safe_nb_dir(s.path)
+        stem = Path(s.path or "notebook.ipynb").stem
+        if not isinstance(nb_data, dict):
+            disk = (folder / Path(s.path).name).resolve()
+            nb_data = json.loads(disk.read_text(encoding="utf-8"))
+        if fmt == "py":
+            dest = folder / f"{stem}.py"
+            res = nb_export.export_python(nb_data, dest, source_name=Path(s.path or "notebook.ipynb").name)
+        else:
+            dest = folder / f"{stem}-report.md"
+            res = nb_export.export_markdown(nb_data, dest, title=stem)
+        rel = dest.resolve().relative_to(real_root).as_posix()
+        return {"format": fmt, "rel_path": rel, **{k: v for k, v in res.items() if k != "path"}}
+
+    def fork_notebook(self, s: NotebookSession, nb_data: dict | None, up_to_cell_id: str | None,
+                      requested_name: str | None) -> str:
+        real_root = Path(self.root).resolve()
+        folder = self._safe_nb_dir(s.path)
+        src_name = Path(s.path or "notebook.ipynb").stem
+        if not isinstance(nb_data, dict):
+            disk = (folder / Path(s.path).name).resolve()
+            nb_data = json.loads(disk.read_text(encoding="utf-8"))
+        cells = list(nb_data.get("cells") or [])
+        if up_to_cell_id:
+            cut = next((i for i, c in enumerate(cells)
+                        if str(c.get("id") or "").startswith(str(up_to_cell_id))), None)
+            if cut is not None:
+                cells = cells[: cut + 1]
+        clean_slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", (requested_name or f"{src_name}-fork").strip()).strip("-")
+        if clean_slug.endswith(".ipynb"):
+            clean_slug = clean_slug[: -len(".ipynb")]
+        clean_slug = clean_slug or f"{src_name}-fork"
+        dest = folder / f"{clean_slug}.ipynb"
+        n = 2
+        while dest.exists():
+            dest = folder / f"{clean_slug}-{n}.ipynb"
+            n += 1
+        meta_copy = json.loads(json.dumps(nb_data.get("metadata") or {}))
+        cm_meta = dict(meta_copy.get("cellmate") or {})
+        cm_meta.pop("sessions", None)
+        cm_meta["forked_from"] = {
+            "path": s.path,
+            "cell_id": up_to_cell_id or None,
+            "at": dt.datetime.now().isoformat(timespec="seconds"),
+        }
+        meta_copy["cellmate"] = cm_meta
+        forked = {
+            "cells": cells,
+            "metadata": meta_copy,
+            "nbformat": nb_data.get("nbformat", 4),
+            "nbformat_minor": nb_data.get("nbformat_minor", 5),
+        }
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps(forked, indent=1) + "\n", encoding="utf-8")
+        self.broadcast({"type": "notebooks", "notebooks": self.list_project_notebooks()})
+        return dest.resolve().relative_to(real_root).as_posix()
+
     def window_closed(self, w):
         if w in self.windows:
             self.windows.remove(w)
@@ -554,6 +713,25 @@ class Hub:
         elif t == "notes_save":
             if isinstance(msg.get("text"), str):
                 self.save_notes(msg["text"])
+        elif t == "audit" and s is not None:
+            rep = doctor.audit_cells(
+                msg.get("cells") or [],
+                kernel_vars=set(msg.get("kernel_vars") or []),
+                stale_ids=set(msg.get("stale_ids") or []),
+            )
+            s.send({"type": "audit_result", **rep})
+        elif t == "export" and s is not None:
+            try:
+                info = self.export_notebook(s, msg.get("format") or "md", msg.get("notebook"))
+                s.send({"type": "exported", **info})
+            except Exception as e:  # noqa: BLE001
+                s.send({"type": "notice", "text": f"Export failed: {e}"})
+        elif t == "fork" and s is not None:
+            try:
+                fork_rel = self.fork_notebook(s, msg.get("notebook"), msg.get("cell_id"), msg.get("name"))
+                s.send({"type": "forked", "path": fork_rel})
+            except Exception as e:  # noqa: BLE001
+                s.send({"type": "notice", "text": f"Fork failed: {e}"})
         elif t == "focus":
             if w in self.windows:
                 self.windows.remove(w)
@@ -583,5 +761,7 @@ class Hub:
             self._open_waits.pop(req, None)
 
     async def shutdown(self):
+        if self._hw_task is not None:
+            self._hw_task.cancel()
         for s in list(self.sessions.values()):
             await s.close()

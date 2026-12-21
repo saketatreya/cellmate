@@ -13,7 +13,7 @@ import { IStatusBar } from '@jupyterlab/statusbar';
 import { Widget } from '@lumino/widgets';
 
 import { DEFAULT_SETTINGS, ISettings, NotebookAgent } from './agent';
-import { Connection, Msg } from './connection';
+import { Connection, IHardwareInfo, Msg } from './connection';
 import { ResearchDrawer, drawerIcon } from './drawer';
 
 const PLUGIN = 'cellmate:plugin';
@@ -36,9 +36,26 @@ class UsageItem extends Widget {
     super();
     this.addClass('mate-usage');
   }
-  setUsage(usage: Record<string, Msg>): void {
+  setUsage(usage: Record<string, Msg>, hw: IHardwareInfo = {}): void {
     const parts: string[] = [];
+    const tips: string[] = [];
     let warn = false;
+    if (hw.gpus && hw.gpus.length) {
+      const g = hw.gpus[0];
+      const prefix = hw.gpus.length > 1 ? `${hw.gpus.length}×GPU ` : 'GPU ';
+      parts.push(`${prefix}${g.util_pct}% · ${g.vram_used_gb}/${g.vram_total_gb} GB`);
+      warn = warn || hw.gpus.some(x => x.vram_pct >= 90);
+      for (const x of hw.gpus) {
+        tips.push(`GPU ${x.index} (${x.name}): ${x.util_pct}% util, ${x.vram_used_gb}/${x.vram_total_gb} GB VRAM (${x.vram_pct}%)`);
+      }
+      if (hw.ram_total_gb) {
+        tips.push(`System RAM: ${hw.ram_used_gb}/${hw.ram_total_gb} GB (${hw.ram_pct}%)`);
+      }
+    } else if (hw.ram_total_gb) {
+      parts.push(`RAM ${hw.ram_used_gb}/${hw.ram_total_gb} GB`);
+      warn = warn || (hw.ram_pct ?? 0) >= 92;
+      tips.push(`System RAM: ${hw.ram_used_gb}/${hw.ram_total_gb} GB (${hw.ram_pct}%)`);
+    }
     const c = usage['claude'];
     if (c && typeof c.five_hour === 'number') {
       const five = Math.round(c.five_hour * 100);
@@ -46,15 +63,18 @@ class UsageItem extends Widget {
       parts.push(`Claude ${five}% of 5-hour limit${week !== null ? `, ${week}% of week` : ''}`);
       warn = warn || c.five_hour >= 0.8 || (c.seven_day ?? 0) >= 0.9 || (c.status && c.status !== 'allowed');
       const resets = formatResetTime(c.resets_at);
-      this.node.title = resets
-        ? `Claude subscription usage. The 5-hour window resets at ${resets}.`
-        : 'Claude subscription usage';
+      tips.push(
+        resets
+          ? `Claude subscription usage. The 5-hour window resets at ${resets}.`
+          : 'Claude subscription usage.'
+      );
     }
     const a = usage['agy'];
     if (a && a.context_used && a.context_size) {
       parts.push(`Antigravity ${Math.round((100 * a.context_used) / a.context_size)}% of context`);
     }
     this.node.textContent = parts.join('    ');
+    this.node.title = tips.join('\n');
     this.node.classList.toggle('mate-warn', !!warn);
   }
 }
@@ -91,24 +111,34 @@ const plugin: JupyterFrontEndPlugin<void> = {
     const agents = new WeakMap<NotebookPanel, NotebookAgent>();
     const current = () => (tracker.currentWidget ? agents.get(tracker.currentWidget) : undefined);
 
+    const openDoc = (path: string) => {
+      void app.commands.execute('docmanager:open', { path });
+    };
+    const toggleDrawer = () => {
+      void app.commands.execute('cellmate:drawer');
+    };
+
     let drawer: ResearchDrawer | null = null;
     if (labShell) {
-      drawer = new ResearchDrawer(conn, path => {
-        void app.commands.execute('docmanager:open', { path });
-      });
+      drawer = new ResearchDrawer(conn, openDoc);
       labShell.add(drawer, 'right', { rank: 200 });
-      // Keep the right sidebar collapsed on startup unless something else already opened it
       if (labShell.rightCollapsed) {
         labShell.collapseRight();
       }
     }
 
     tracker.widgetAdded.connect((_, panel) => {
-      const nbAgent = new NotebookAgent(panel, conn, () => settings, () => {
-        if (tracker.currentWidget === panel) {
-          drawer?.refreshNotebook();
-        }
-      });
+      const nbAgent = new NotebookAgent(
+        panel,
+        conn,
+        () => settings,
+        () => {
+          if (tracker.currentWidget === panel) {
+            drawer?.refreshNotebook();
+          }
+        },
+        { openDoc, toggleDrawer }
+      );
       agents.set(panel, nbAgent);
       if (tracker.currentWidget === panel) {
         drawer?.setNotebook(nbAgent);
@@ -123,14 +153,14 @@ const plugin: JupyterFrontEndPlugin<void> = {
 
     const refreshActive = () => {
       const cur = current();
-      usage?.setUsage(conn.usageFor(cur?.nbid));
+      usage?.setUsage(conn.usageFor(cur?.nbid), conn.hardware);
       drawer?.setNotebook(cur ?? null);
     };
     tracker.currentChanged.connect(refreshActive);
 
     conn.onGlobal(m => {
-      if (m.type === 'usage' || m.type === 'hello') {
-        usage?.setUsage(conn.usageFor(current()?.nbid));
+      if (m.type === 'usage' || m.type === 'hello' || m.type === 'hardware') {
+        usage?.setUsage(conn.usageFor(current()?.nbid), conn.hardware);
       }
       if (m.type === 'hello' || m.type === 'notes' || m.type === 'notebooks') {
         drawer?.refresh();
@@ -168,6 +198,21 @@ const plugin: JupyterFrontEndPlugin<void> = {
       label: 'Start a new agent conversation',
       execute: () => current()?.resetConversation(),
       isEnabled: () => !!current()?.canReset
+    });
+    app.commands.addCommand('cellmate:fork', {
+      label: 'Fork notebook from active cell',
+      execute: () => current()?.forkHere(),
+      isEnabled: () => !!current()
+    });
+    app.commands.addCommand('cellmate:audit', {
+      label: 'Check notebook reproducibility',
+      execute: () => {
+        current()?.runAudit();
+        if (labShell && drawer && (labShell.rightCollapsed || drawer.isHidden)) {
+          labShell.activateById(drawer.id);
+        }
+      },
+      isEnabled: () => !!current()
     });
     app.commands.addCommand('cellmate:drawer', {
       label: 'Toggle Cellmate Research Drawer',

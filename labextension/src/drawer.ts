@@ -1,10 +1,11 @@
 /**
  * Minimal toggleable right-side Research Drawer (Ctrl/Cmd+Shift+L).
  *
- * Three focused sections:
- *  1. Turns & Outline — jump to headings or requests, fold/expand turns
- *  2. Pinned Results — keep baseline plots/tables visible while scrolling down
- *  3. Project Lab Notes & Notebooks — persistent RESEARCH.md / .cellmate/notes.md
+ * Sections:
+ *  1. Hygiene & Actions — Reproducibility check, Fork branch, Export .md / .py
+ *  2. Turns & Outline — jump to headings or requests, fold/expand turns
+ *  3. Pinned Results — keep baseline plots/tables visible while scrolling down
+ *  4. Project Lab Notes & Notebooks — persistent RESEARCH.md / .cellmate/notes.md
  */
 import { LabIcon } from '@jupyterlab/ui-components';
 import { Widget } from '@lumino/widgets';
@@ -22,10 +23,30 @@ export interface IOutlineEntry {
   folded?: boolean;
 }
 
+export interface IAuditIssue {
+  kind: string;
+  severity: 'error' | 'warn';
+  cell_id: string;
+  cell_num: number;
+  message: string;
+}
+
+export interface IAuditReport {
+  clean: boolean;
+  issues: IAuditIssue[];
+  summary: string;
+}
+
 export interface IDrawerNotebook {
   readonly path: string;
+  readonly forkedFrom: string | null;
   outline(): IOutlineEntry[];
   pins(): IPinnedItem[];
+  auditReport(): IAuditReport | null;
+  runAudit(): void;
+  fixReproducibility(): void;
+  exportNotebook(fmt: 'md' | 'py'): void;
+  forkHere(cellId?: string, name?: string): void;
   hasFoldableTurns(): { any: boolean; allFolded: boolean };
   toggleFoldAll(): void;
   jumpToCell(cellId: string): void;
@@ -47,6 +68,9 @@ export const drawerIcon = new LabIcon({
 
 export class ResearchDrawer extends Widget {
   private active: IDrawerNotebook | null = null;
+  private lineageBox: HTMLDivElement;
+  private actionsRow: HTMLDivElement;
+  private auditBody: HTMLDivElement;
   private outlineBody: HTMLDivElement;
   private foldAllBtn: HTMLButtonElement;
   private pinsBody: HTMLDivElement;
@@ -72,7 +96,29 @@ export class ResearchDrawer extends Widget {
     const head = el('div', 'mate-drawer-top', 'Research Workbench');
     this.node.append(head);
 
-    // 1. Turns & Outline
+    // 1. Reproducibility, Branching & Distillation tools
+    const secTools = el('section', 'mate-drawer-sec');
+    this.lineageBox = el('div', 'mate-drawer-lineage');
+    this.lineageBox.hidden = true;
+    this.actionsRow = el('div', 'mate-drawer-actions');
+    const mkBtn = (label: string, title: string, fn: () => void) => {
+      const b = el('button', 'mate-btn', label);
+      b.type = 'button';
+      b.title = title;
+      b.addEventListener('click', fn);
+      return b;
+    };
+    this.actionsRow.append(
+      mkBtn('Check', 'Audit top-to-bottom reproducibility, ghost variables, and stale cells', () => this.active?.runAudit()),
+      mkBtn('Fork', 'Branch this notebook from the active cell into a new tab', () => this.active?.forkHere()),
+      mkBtn('Report .md', 'Export a clean Markdown research report with extracted figures', () => this.active?.exportNotebook('md')),
+      mkBtn('Script .py', 'Export a runnable # %% Python script', () => this.active?.exportNotebook('py'))
+    );
+    this.auditBody = el('div', 'mate-audit-box');
+    this.auditBody.hidden = true;
+    secTools.append(this.lineageBox, this.actionsRow, this.auditBody);
+
+    // 2. Turns & Outline
     const secOutline = el('section', 'mate-drawer-sec');
     const outHdr = el('div', 'mate-drawer-hdr');
     outHdr.append(el('span', 'mate-drawer-title', 'Turns & Outline'));
@@ -84,7 +130,7 @@ export class ResearchDrawer extends Widget {
     this.outlineBody = el('div', 'mate-drawer-list');
     secOutline.append(outHdr, this.outlineBody);
 
-    // 2. Pinned Plots & Results
+    // 3. Pinned Plots & Results
     const secPins = el('section', 'mate-drawer-sec');
     const pinHdr = el('div', 'mate-drawer-hdr');
     pinHdr.append(el('span', 'mate-drawer-title', 'Pinned Results'));
@@ -93,7 +139,7 @@ export class ResearchDrawer extends Widget {
     this.pinsBody = el('div', 'mate-drawer-pins');
     secPins.append(pinHdr, this.pinsBody);
 
-    // 3. Project Lab Notes & Recent Notebooks
+    // 4. Project Lab Notes & Recent Notebooks
     const secNotes = el('section', 'mate-drawer-sec');
     const notesHdr = el('div', 'mate-drawer-hdr');
     notesHdr.append(el('span', 'mate-drawer-title', 'Project Lab Notes'));
@@ -127,7 +173,7 @@ export class ResearchDrawer extends Widget {
     this.notebooksBody = el('div', 'mate-drawer-list');
     secNbs.append(nbsHdr, this.notebooksBody);
 
-    this.node.append(secOutline, secPins, secNotes, secNbs);
+    this.node.append(secTools, secOutline, secPins, secNotes, secNbs);
     this.refresh();
   }
 
@@ -146,12 +192,55 @@ export class ResearchDrawer extends Widget {
   refreshNotebook(): void {
     this.outlineBody.textContent = '';
     this.pinsBody.textContent = '';
+    this.auditBody.textContent = '';
     if (!this.active) {
+      this.lineageBox.hidden = true;
+      this.auditBody.hidden = true;
       this.foldAllBtn.hidden = true;
       this.pinsCount.textContent = '';
       this.outlineBody.append(el('div', 'mate-drawer-empty', 'Open a notebook to view its turns and outline.'));
       this.pinsBody.append(el('div', 'mate-drawer-empty', 'No active notebook.'));
       return;
+    }
+
+    const parentPath = this.active.forkedFrom;
+    if (parentPath) {
+      this.lineageBox.hidden = false;
+      this.lineageBox.textContent = '';
+      this.lineageBox.append(el('span', '', 'Branched from '));
+      const parentBtn = el('button', 'mate-link mate-link-strong', parentPath);
+      parentBtn.type = 'button';
+      parentBtn.addEventListener('click', () => this.openNotebook(parentPath));
+      this.lineageBox.append(parentBtn);
+    } else {
+      this.lineageBox.hidden = true;
+    }
+
+    const rep = this.active.auditReport();
+    if (!rep) {
+      this.auditBody.hidden = true;
+    } else {
+      this.auditBody.hidden = false;
+      const hdr = el('div', 'mate-audit-summary ' + (rep.clean ? 'mate-audit-ok' : 'mate-audit-warn'));
+      hdr.append(el('span', '', (rep.clean ? '✓ ' : '! ') + rep.summary));
+      if (!rep.clean) {
+        const fix = el('button', 'mate-link mate-link-strong', 'Fix with agent');
+        fix.type = 'button';
+        fix.addEventListener('click', () => this.active?.fixReproducibility());
+        hdr.append(fix);
+      }
+      this.auditBody.append(hdr);
+      for (const issue of rep.issues) {
+        const row = el('button', `mate-audit-issue mate-sev-${issue.severity}`);
+        row.type = 'button';
+        row.textContent = issue.message;
+        row.addEventListener('click', () => {
+          if (issue.cell_id) {
+            this.active?.jumpToCell(issue.cell_id);
+          }
+        });
+        this.auditBody.append(row);
+      }
     }
 
     const foldInfo = this.active.hasFoldableTurns();

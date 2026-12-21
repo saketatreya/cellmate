@@ -3,7 +3,14 @@ import test from 'node:test';
 
 import { agentLabel, agentOf, effortsOf, modelName, modelOf } from '../lib/catalog.js';
 import { lineDiff } from '../lib/diff.js';
-import { activeMentionQuery, extractCellReferences, filterMentions } from '../lib/mentions.js';
+import {
+  activeMentionQuery,
+  activeSlashQuery,
+  extractCellReferences,
+  filterMentions,
+  parseSlashSubmission,
+  slashCandidates
+} from '../lib/mentions.js';
 import { KEY, meta, outputsText, parseVarsOutput, setMeta, slugify } from '../lib/util.js';
 
 const AGENTS = [
@@ -99,11 +106,18 @@ test('parseVarsOutput extracts GPU memory and structured ML variables', () => {
 
 test('@-mention query detection, candidate ranking, and cell reference extraction', () => {
   assert.deepEqual(activeMentionQuery('Compare @tra with baseline', 12), {
+    mode: 'mention',
     start: 8,
     end: 12,
     query: 'tra'
   });
   assert.equal(activeMentionQuery('email user@example.com', 22), null);
+
+  assert.deepEqual(activeSlashQuery('/ver', 4), { mode: 'slash', start: 0, end: 4, query: 'ver' });
+  assert.equal(activeSlashQuery('path/to/file', 12), null);
+  assert.deepEqual(parseSlashSubmission('/ablate weight_decay=0.05'), { cmd: 'ablate', rest: 'weight_decay=0.05' });
+  assert.equal(parseSlashSubmission('/unknown foo'), null);
+  assert.equal(filterMentions(slashCandidates(), 'cl')[0].token, 'clean');
 
   const cands = [
     { kind: 'var', token: 'train_loss', label: 'train_loss', detail: 'Tensor shape=(100,)' },

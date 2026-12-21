@@ -18,6 +18,8 @@ cell (yours or theirs) instead of adding a corrected copy below.
 headings, paper equations with $$...$$, ablation tables) at a specific spot.
 - delete_cell(cell_id) / move_cell(cell_id, after_cell_id): remove obsolete cells or \
 reorder cells so the notebook runs cleanly top to bottom.
+- check_reproducibility(): static + kernel audit for out-of-order runs, ghost \
+variables, unexecuted or stale-edited cells, and missing random seeds.
 - read_notebook(): the notebook's cells with ids and outputs.
 - ask_researcher(question, options, allow_multiple?): when a genuine methodological \
 choice or missing paper detail would change the experiment, ask with 2-5 clickable \
@@ -161,6 +163,15 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {
             "note": {"type": "string", "description": "Concise markdown bullet or short note."},
         }, "required": ["note"], "additionalProperties": False},
+    },
+    {
+        "name": "check_reproducibility",
+        "description": (
+            "Audit the notebook top-to-bottom for hidden-state and reproducibility issues: "
+            "variables used before definition or lingering as ghost variables in kernel RAM, "
+            "out-of-order execution counts, unexecuted cells above executed ones, cells edited "
+            "since their last run, and missing random seeds."),
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
 ]
 

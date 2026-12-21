@@ -18,9 +18,26 @@ export interface IProjectNotebook {
   open: boolean;
 }
 
+export interface IHardwareGpu {
+  index: number;
+  name: string;
+  util_pct: number;
+  vram_used_gb: number;
+  vram_total_gb: number;
+  vram_pct: number;
+}
+
+export interface IHardwareInfo {
+  ram_used_gb?: number;
+  ram_total_gb?: number;
+  ram_pct?: number;
+  gpus?: IHardwareGpu[];
+}
+
 export class Connection {
   agents: IAgentInfo[] = [];
   usage: Record<string, Msg> = {};
+  hardware: IHardwareInfo = {};
   root = '';
   files: string[] = [];
   notebooks: IProjectNotebook[] = [];
@@ -112,6 +129,11 @@ export class Connection {
         if (Array.isArray(m.notebooks)) {
           this.notebooks = m.notebooks;
         }
+        if (m.hardware) {
+          this.hardware = m.hardware;
+        }
+      } else if (m.type === 'hardware') {
+        this.hardware = m as IHardwareInfo;
       } else if (m.type === 'agents') {
         this.agents = m.agents || [];
       } else if (m.type === 'files') {

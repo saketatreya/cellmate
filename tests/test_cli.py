@@ -148,3 +148,24 @@ def test_explicit_python_conda_base_opening_grace_and_cli_flags(cli, tmp_path, m
     ssh_out = capsys.readouterr().out
     assert "remote SSH session" in ssh_out
     assert f"ssh -N -L {expected_ssh_port}:127.0.0.1:{expected_ssh_port} researcher@192.168.1.50" in ssh_out
+
+    # 7) cm --check, cm --export (md & py), and cm --fork --up-to
+    cli.main(["--check", "pinned"])
+    check_out = capsys.readouterr().out
+    assert "✓ pinned.ipynb" in check_out
+
+    cli.main(["--export", "md", "pinned"])
+    cli.main(["--export", "py", "pinned"])
+    export_out = capsys.readouterr().out
+    assert "pinned-report.md" in export_out and "pinned.py" in export_out
+    assert (proj / "pinned-report.md").is_file() and (proj / "pinned.py").is_file()
+
+    cli.main(["--fork", "pinned", "pinned-branch", "--up-to", "1", "--no-open"])
+    fork_nb = json.loads((proj / "pinned-branch.ipynb").read_text())
+    assert len(fork_nb["cells"]) == 1
+    assert fork_nb["metadata"]["cellmate"]["forked_from"]["path"] == "pinned.ipynb"
+
+    write_source(proj / "pinned-branch.ipynb", "z = missing_var + 1")
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--check", "pinned-branch"])
+    assert exc.value.code == 1

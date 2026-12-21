@@ -457,6 +457,10 @@
   color: var(--jp-success-color1);
 }
 
+.mate-kind-cmd {
+  color: var(--jp-warn-color0);
+}
+
 .mate-mention-label {
   font-family: var(--jp-code-font-family);
   font-size: var(--jp-code-font-size);
@@ -522,8 +526,13 @@
 
 .jp-Cell.mate-request:is(:hover, .jp-mod-active, :focus-within) .mate-meta .mate-link,
 .jp-Cell:is(:hover, .jp-mod-active, :focus-within) .mate-out-actions,
-.jp-Cell .mate-out-actions:has(.mate-link-strong) {
+.jp-Cell .mate-out-actions:has(.mate-link-strong, .mate-stale-tag) {
   opacity: 1;
+}
+
+.mate-stale-tag {
+  color: var(--jp-warn-color0);
+  font-size: var(--jp-ui-font-size0);
 }
 
 .mate-out-actions {
@@ -852,6 +861,72 @@
 .mate-drawer-sec {
   padding: 10px 12px;
   border-bottom: var(--jp-border-width) solid var(--jp-border-color2);
+}
+
+.mate-drawer-lineage {
+  margin-bottom: 6px;
+  font-size: var(--jp-ui-font-size0);
+  color: var(--jp-ui-font-color2);
+}
+
+.mate-drawer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.mate-audit-box {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mate-audit-box[hidden],
+.mate-drawer-lineage[hidden] {
+  display: none !important;
+}
+
+.mate-audit-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 3px;
+  font-size: var(--jp-ui-font-size0);
+  font-weight: 500;
+}
+
+.mate-audit-ok {
+  color: var(--jp-success-color0);
+  background: color-mix(in srgb, var(--jp-success-color1) 12%, transparent);
+}
+
+.mate-audit-warn {
+  color: var(--jp-warn-color0);
+  background: color-mix(in srgb, var(--jp-warn-color1) 12%, transparent);
+}
+
+.mate-audit-issue {
+  text-align: left;
+  padding: 4px 6px;
+  border: none;
+  border-left: 2px solid var(--jp-warn-color1);
+  background: var(--jp-layout-color2);
+  color: var(--jp-ui-font-color1);
+  font-family: var(--jp-ui-font-family);
+  font-size: var(--jp-ui-font-size0);
+  line-height: 1.35;
+  cursor: pointer;
+}
+
+.mate-audit-issue.mate-sev-error {
+  border-left-color: var(--jp-error-color1);
+}
+
+.mate-audit-issue:hover {
+  background: var(--jp-layout-color3);
 }
 
 .mate-drawer-hdr {

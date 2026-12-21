@@ -77,9 +77,11 @@ def handle_prompt(prompt: str, n_images: int = 0):
         mv = mcp("tools/call", {"name": "move_cell", "arguments": {"cell_id": "c1", "after_cell_id": ""}})
         dl = mcp("tools/call", {"name": "delete_cell", "arguments": {"cell_id": "c2"}})
         lg = mcp("tools/call", {"name": "log_finding", "arguments": {"note": "Cosine schedule converged 2x faster"}})
+        chk = mcp("tools/call", {"name": "check_reproducibility", "arguments": {}})
         text(f"IMAGES={n_images}\nASK={q['content'][0]['text']!r}\nMD={md['content'][0]['text']!r}\n"
              f"MV={mv['content'][0]['text']!r}\nDL={dl['content'][0]['text']!r}\n"
-             f"LOG={lg['content'][0]['text']!r}\nVERIFY={'Peer-review request' in prompt}\n")
+             f"LOG={lg['content'][0]['text']!r}\nCHK={chk['content'][0]['text']!r}\n"
+             f"VERIFY={'Peer-review request' in prompt}\n")
     elif "Fix the error" in request:
         about = prompt.split("The researcher is asking about this cell:")[-1]
         cid = re.search(r"\[cell ([0-9a-f]{8})", about).group(1)

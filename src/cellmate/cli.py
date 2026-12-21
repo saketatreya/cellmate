@@ -2,6 +2,9 @@
 
     cm              new notebook here (2026-12-21.ipynb, then -2, -3 ...)
     cm NAME         open NAME.ipynb here (created if it doesn't exist)
+    cm --fork SRC   branch SRC.ipynb into a new notebook (optionally --up-to CELL)
+    cm --check [NB] check reproducibility & hidden-state traps across notebooks
+    cm --export FMT distill a notebook to a clean Markdown report (`md`) or script (`py`)
     cm --list       list notebooks in this project with summaries
     cm --search Q   search requests, notes, code and outputs across notebooks
     cm --port PORT  run (or reuse) this project's server on a fixed port
@@ -546,6 +549,102 @@ def _search_project(root: Path, cwd: Path, query: str):
     if not total_hits:
         print(f"cm: nothing matched {query!r} in {root}")
 
+
+def _resolve_nb_arg(raw: str, cwd: Path) -> Path:
+    p = Path(raw).expanduser()
+    if p.suffix != ".ipynb":
+        p = p.with_name(p.name + ".ipynb")
+    return (p if p.is_absolute() else cwd / p).resolve()
+
+
+def _check_notebooks(root: Path, cwd: Path, target: str | None):
+    from .server import doctor
+
+    if target and target != "__ALL__":
+        p = _resolve_nb_arg(target, cwd)
+        if not p.is_file():
+            sys.exit(f"cm: notebook not found: {target}")
+        targets = [p]
+    else:
+        targets = [p for _, p in _iter_project_notebooks(root)]
+    if not targets:
+        print(f"cm: no notebooks in {root}")
+        return
+    had_errors = False
+    for p in targets:
+        rep = doctor.audit_notebook_file(p)
+        shown = os.path.relpath(p, cwd)
+        mark = "✓" if rep["clean"] else ("✗" if any(i["severity"] == "error" for i in rep["issues"]) else "!")
+        print(f"{mark} {shown} — {rep['summary']}")
+        for item in rep["issues"]:
+            if item["severity"] == "error":
+                had_errors = True
+            print(f"  [{item['severity']}] {item['message']}")
+    if had_errors:
+        sys.exit(1)
+
+
+def _export_cli(cwd: Path, fmt: str, nb_arg: str, out_arg: str | None):
+    from .server import export as nb_export
+
+    nb_path = _resolve_nb_arg(nb_arg, cwd)
+    if not nb_path.is_file():
+        sys.exit(f"cm: notebook not found: {nb_arg}")
+    out_path = Path(out_arg).expanduser().resolve() if out_arg else None
+    res = nb_export.export_notebook_file(nb_path, fmt, out_path)
+    shown = os.path.relpath(res["path"], cwd)
+    extra = f" ({res['figures']} figure{'s' if res['figures'] != 1 else ''})" if "figures" in res else ""
+    print(f"→ exported {shown}{extra}")
+
+
+def _fork_cli(root: Path, cwd: Path, src_arg: str, new_name: str | None, up_to: int | None) -> Path:
+    src_path = _resolve_nb_arg(src_arg, cwd)
+    if not src_path.is_file():
+        sys.exit(f"cm: source notebook not found: {src_arg}")
+    data = json.loads(src_path.read_text(encoding="utf-8"))
+    cells = list(data.get("cells") or [])
+    if up_to is not None:
+        if up_to < 1:
+            sys.exit("cm: --up-to must be >= 1")
+        cells = cells[:up_to]
+    if new_name:
+        dest = _resolve_nb_arg(new_name, cwd)
+    else:
+        base = f"{src_path.stem}-fork"
+        dest = src_path.with_name(f"{base}.ipynb")
+        n = 2
+        while dest.exists():
+            dest = src_path.with_name(f"{base}-{n}.ipynb")
+            n += 1
+    try:
+        dest.relative_to(root)
+    except ValueError:
+        sys.exit(f"cm: {dest} is outside this project ({root})")
+    if dest.exists():
+        sys.exit(f"cm: {dest} already exists")
+    meta_copy = json.loads(json.dumps(data.get("metadata") or {}))
+    cm_meta = dict(meta_copy.get("cellmate") or {})
+    cm_meta.pop("sessions", None)
+    try:
+        src_rel = src_path.relative_to(root).as_posix()
+    except ValueError:
+        src_rel = str(src_path)
+    cm_meta["forked_from"] = {
+        "path": src_rel,
+        "up_to": up_to,
+        "at": dt.datetime.now().isoformat(timespec="seconds"),
+    }
+    meta_copy["cellmate"] = cm_meta
+    forked = {
+        "cells": cells,
+        "metadata": meta_copy,
+        "nbformat": data.get("nbformat", 4),
+        "nbformat_minor": data.get("nbformat_minor", 5),
+    }
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps(forked, indent=1) + "\n", encoding="utf-8")
+    return dest
+
 def _migrate_name():
     """claude-cell was renamed cellmate: move its data and state folders over."""
     for new in (DATA, STATE):
@@ -667,6 +766,13 @@ def main(argv=None):
     ap.add_argument("--no-open", action="store_true", help="don't open a browser; print the URL")
     ap.add_argument("-l", "--list", action="store_true", help="list notebooks in this project")
     ap.add_argument("-s", "--search", metavar="QUERY", help="search across project notebooks and research notes")
+    ap.add_argument("--check", nargs="?", const="__ALL__", metavar="NOTEBOOK",
+                    help="check notebook(s) for hidden-state and reproducibility issues")
+    ap.add_argument("--export", choices=["md", "py"], metavar="md|py",
+                    help="export NOTEBOOK (given as positional name) to a clean Markdown report or .py script")
+    ap.add_argument("-o", "--output", metavar="PATH", help="output file path for --export")
+    ap.add_argument("--fork", metavar="SOURCE", help="fork SOURCE.ipynb into a new notebook (optional NAME)")
+    ap.add_argument("--up-to", type=int, metavar="N", help="with --fork: keep only the first N cells")
     ap.add_argument("--status", action="store_true", help="list running notebook servers")
     ap.add_argument("--logs", action="store_true", help="print recent server log output for this project")
     ap.add_argument("--stop", nargs="?", const="here", metavar="all",
@@ -677,6 +783,12 @@ def main(argv=None):
     _migrate_v2()
     cwd = Path.cwd().resolve()
     root = _project_root(cwd).resolve()
+    if a.check is not None:
+        return _check_notebooks(root, cwd, a.name if (a.check == "__ALL__" and a.name) else a.check)
+    if a.export:
+        if not a.name:
+            sys.exit("cm: --export requires a notebook name (e.g. `cm --export md eda`)")
+        return _export_cli(cwd, a.export, a.name, a.output)
     if a.list:
         return _list_notebooks(root, cwd)
     if a.search is not None:
@@ -688,7 +800,10 @@ def main(argv=None):
     if a.stop:
         return _stop(None if a.stop == "all" else root)
 
-    if a.name:
+    if a.fork:
+        nb = _fork_cli(root, cwd, a.fork, a.name, a.up_to)
+        cleanup_untouched(keep=nb)
+    elif a.name:
         nb = Path(a.name).expanduser()
         if nb.suffix != ".ipynb":
             nb = nb.with_name(nb.name + ".ipynb")

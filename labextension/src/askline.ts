@@ -8,7 +8,15 @@
  */
 import { Widget } from '@lumino/widgets';
 
-import { IMentionCandidate, IMentionQuery, MentionPopup, activeMentionQuery, filterMentions } from './mentions';
+import {
+  IMentionCandidate,
+  IMentionQuery,
+  MentionPopup,
+  activeMentionQuery,
+  activeSlashQuery,
+  filterMentions,
+  slashCandidates
+} from './mentions';
 import { IImageAttachment, el } from './util';
 
 export interface IAskHandlers {
@@ -254,10 +262,17 @@ export class AskLine extends Widget {
   }
 
   private async refreshMentions(): Promise<void> {
-    if (!this.h.mentions) {
+    const cursor = this.input.selectionStart ?? this.input.value.length;
+    const sq = this.where === 'end' ? activeSlashQuery(this.input.value, cursor) : null;
+    if (sq) {
+      this.mentionQuery = sq;
+      this.popup.show(filterMentions(slashCandidates(), sq.query, 9));
       return;
     }
-    const cursor = this.input.selectionStart ?? this.input.value.length;
+    if (!this.h.mentions) {
+      this.popup.hide();
+      return;
+    }
     const mq = activeMentionQuery(this.input.value, cursor);
     if (!mq) {
       this.mentionQuery = null;
@@ -278,6 +293,21 @@ export class AskLine extends Widget {
     if (!mq) {
       return;
     }
+    if (item.kind === 'cmd') {
+      this.mentionQuery = null;
+      if (item.immediate) {
+        this.input.value = '';
+        this.autosize();
+        this.h.submit(`/${item.token}`, this.images);
+        return;
+      }
+      const next = `/${item.token} `;
+      this.input.value = next;
+      this.input.setSelectionRange(next.length, next.length);
+      this.autosize();
+      this.input.focus();
+      return;
+    }
     const val = this.input.value;
     const insert = `@${item.token} `;
     this.input.value = val.slice(0, mq.start) + insert + val.slice(mq.end);
@@ -290,9 +320,9 @@ export class AskLine extends Widget {
 
   private updatePlaceholder(): void {
     if (this.running) {
-      this.input.placeholder = `Queue the next step while ${this.agentLabel} works (Enter to queue, @ to mention)`;
+      this.input.placeholder = `Queue the next step while ${this.agentLabel} works (Enter to queue, @ mention, / commands)`;
     } else if (this.where === 'end') {
-      this.input.placeholder = `Ask ${this.agentLabel} for the next step (@ to mention files/vars, paste images)`;
+      this.input.placeholder = `Ask ${this.agentLabel} for the next step (@ files/vars, / commands, paste images)`;
     } else if (this.selectedCount > 1) {
       this.input.placeholder = `Ask ${this.agentLabel} about these ${this.selectedCount} selected cells`;
     } else {
