@@ -1,5 +1,5 @@
 {
-  "name": "claude-cell",
+  "name": "cellmate",
   "version": "0.3.0",
   "description": "Claude Code and Antigravity agents that work in your JupyterLab notebooks",
   "license": "MIT",
@@ -41,12 +41,7 @@
   "styleModule": "style/index.js",
   "jupyterlab": {
     "extension": true,
-    "outputDir": "../src/claude_cell/labextension",
-    "schemaDir": "schema",
-    "_build": {
-      "load": "static/remoteEntry.f92b776376091617.js",
-      "extension": "./extension",
-      "style": "./style"
-    }
+    "outputDir": "../src/cellmate/labextension",
+    "schemaDir": "schema"
   }
 }

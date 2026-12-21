@@ -22,7 +22,7 @@ def server(tmp_path, monkeypatch):
     proj = tmp_path / "proj"
     proj.mkdir()
     import importlib
-    from claude_cell import cli
+    from cellmate import cli
     importlib.reload(cli)  # pick up the XDG dirs
     info = cli._start_server(proj)
     yield info, proj
@@ -34,7 +34,7 @@ def server(tmp_path, monkeypatch):
 
 
 async def run_turn(info, sessions=None, answer_risky="declined", agent="claude", nb="n1"):
-    ws = await websocket_connect(f"ws://127.0.0.1:{info['port']}/claude-cell/ws?token={info['token']}")
+    ws = await websocket_connect(f"ws://127.0.0.1:{info['port']}/cellmate/ws?token={info['token']}")
     hello = json.loads(await ws.read_message())
     assert hello["type"] == "hello" and {a["id"] for a in hello["agents"]} == {"claude", "agy"}
     ws.write_message(json.dumps({"type": "attach", "nb": nb, "path": "a.ipynb", "sessions": sessions or {}}))
@@ -93,8 +93,8 @@ def test_lost_conversation_starts_fresh(server):
 
 def test_open_without_window_falls_back(server):
     info, _ = server
-    from claude_cell import cli
-    assert cli._request(info, "/claude-cell/open", "POST", {"path": "a.ipynb"}) == {"opened": False}
+    from cellmate import cli
+    assert cli._request(info, "/cellmate/open", "POST", {"path": "a.ipynb"}) == {"opened": False}
 
 
 def test_antigravity_turn(server):

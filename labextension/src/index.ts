@@ -1,5 +1,5 @@
 /**
- * claude-cell: agents that work in your notebooks.
+ * cellmate: agents that work in your notebooks.
  *
  * Every notebook gets a composer at the bottom. A request becomes a prompt cell;
  * the agent's code and notes arrive as real cells below it.
@@ -13,7 +13,7 @@ import { Widget } from '@lumino/widgets';
 import { DEFAULT_SETTINGS, ISettings, NotebookAgent } from './agent';
 import { Connection, Msg } from './connection';
 
-const PLUGIN = 'claude-cell:plugin';
+const PLUGIN = 'cellmate:plugin';
 
 class UsageItem extends Widget {
   constructor() {
@@ -63,7 +63,7 @@ const plugin: JupyterFrontEndPlugin<void> = {
         };
         read();
         s.changed.connect(read);
-      }, e => console.warn('claude-cell settings', e));
+      }, e => console.warn('cellmate settings', e));
     }
 
     const conn = new Connection();
@@ -76,15 +76,15 @@ const plugin: JupyterFrontEndPlugin<void> = {
     let usage: UsageItem | null = null;
     if (statusBar) {
       usage = new UsageItem();
-      statusBar.registerStatusItem('claude-cell:usage', { item: usage, align: 'left', rank: 50 });
+      statusBar.registerStatusItem('cellmate:usage', { item: usage, align: 'left', rank: 50 });
     }
 
     conn.onGlobal(m => {
       if (m.type === 'usage' || m.type === 'hello') {
         usage?.setUsage(conn.usage);
       } else if (m.type === 'open') {
-        // `cnb` ran while this window is open: open the notebook here if the
-        // tab is in front, otherwise let cnb open a browser tab (which also
+        // `cm` ran while this window is open: open the notebook here if the
+        // tab is in front, otherwise let cm open a browser tab (which also
         // raises the browser).
         const visible = document.visibilityState === 'visible';
         if (visible) {
@@ -94,22 +94,22 @@ const plugin: JupyterFrontEndPlugin<void> = {
       }
     });
 
-    app.commands.addCommand('claude-cell:ask', {
+    app.commands.addCommand('cellmate:ask', {
       label: 'Ask the agent about this cell',
       execute: () => current()?.askAboutActiveCell(),
       isEnabled: () => !!current()
     });
-    app.commands.addCommand('claude-cell:to-prompt', {
+    app.commands.addCommand('cellmate:to-prompt', {
       label: 'Turn this cell into a request to the agent',
       execute: () => current()?.toPrompt(),
       isEnabled: () => !!current()
     });
-    app.commands.addCommand('claude-cell:focus', {
+    app.commands.addCommand('cellmate:focus', {
       label: 'Focus the agent composer',
       execute: () => current()?.focusComposer(),
       isEnabled: () => !!current()
     });
-    app.commands.addCommand('claude-cell:stop', {
+    app.commands.addCommand('cellmate:stop', {
       label: 'Stop the agent',
       execute: () => current()?.stop(),
       isEnabled: () => !!current()

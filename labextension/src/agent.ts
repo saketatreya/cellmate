@@ -31,7 +31,7 @@ export const DEFAULT_SETTINGS: ISettings = {
   suggestRename: true
 };
 
-const KEY = 'claude_cell';
+const KEY = 'cellmate';
 const LABEL: Record<string, string> = { claude: 'Claude', agy: 'Antigravity' };
 const RISK_LABEL: Record<string, string> = {
   shell: 'runs a shell command',
@@ -486,7 +486,7 @@ export class NotebookAgent {
     try {
       context = await this.gatherContext(attached);
     } catch (e) {
-      console.warn('claude-cell: context', e);
+      console.warn('cellmate: context', e);
     }
     this.ranSince.clear();
     this.restarted = false;
@@ -743,7 +743,7 @@ export class NotebookAgent {
         res = { status: 'failed', note: `unknown tool ${m.name}` };
       }
     } catch (e) {
-      console.error('claude-cell tool', e);
+      console.error('cellmate tool', e);
       res = { status: 'failed', note: `The notebook couldn't do that: ${e}` };
     }
     this.conn.send({ type: 'tool_result', nb: this.nbid, call: m.call, ...res });

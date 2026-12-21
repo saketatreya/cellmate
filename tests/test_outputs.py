@@ -1,4 +1,4 @@
-from claude_cell.server import outputs as out
+from cellmate.server import outputs as out
 
 
 def test_stream_figure_result_traceback_order():

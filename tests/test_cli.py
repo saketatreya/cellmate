@@ -1,4 +1,4 @@
-"""The `cnb` launcher on throwaway projects (starts real servers, no browser)."""
+"""The `cm` launcher on throwaway projects (starts real servers, no browser)."""
 import importlib
 import json
 import subprocess
@@ -13,7 +13,7 @@ import pytest
 def cli(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    from claude_cell import cli
+    from cellmate import cli
     importlib.reload(cli)
     yield cli
     cli._stop(None)
@@ -51,7 +51,7 @@ def test_new_dated_notebooks_and_cleanup(cli, tmp_path, monkeypatch, capsys):
     cli.main(["--no-open"])
     assert (proj / "nb" / "analysis.ipynb").exists()
 
-    servers = list((tmp_path / "state" / "claude-cell" / "servers").glob("*.json"))
+    servers = list((tmp_path / "state" / "cellmate" / "servers").glob("*.json"))
     assert len(servers) == 1  # one server per project, reused
 
 

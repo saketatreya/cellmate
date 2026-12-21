@@ -1,5 +1,5 @@
 """The agents' notebook tools as an MCP server (streamable HTTP, plain JSON
-responses), served by Jupyter at /claude-cell/mcp/<token>. The token is per
+responses), served by Jupyter at /cellmate/mcp/<token>. The token is per
 notebook session, unguessable, and only ever written to a private file (Claude)
 or a pipe (agy); requests must come from this machine."""
 from __future__ import annotations

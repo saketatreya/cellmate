@@ -1,4 +1,4 @@
-"""claude_cell: a pair-programming agent for Jupyter.
+"""cellmate: a pair-programming agent for Jupyter.
 
     %%claude
     load data.csv, show me the distribution of `latency` per region
@@ -24,7 +24,7 @@ Options, before the request (one-line form: `%claude -m sonnet what is df?`):
     %claude_reset [claude|agy|api]   start fresh (kernel state is kept)
     %claude_code                     put all code the agents ran into a new cell
 
-Load with `%load_ext claude_cell`, or create notebooks with `cnb`, whose
+Load with `%load_ext cellmate`, or create notebooks with `cm`, whose
 kernels load it automatically.
 """
 
@@ -344,7 +344,7 @@ class ClaudeMagics(Magics):
         self.api_messages: list = []
         self._api_client = None
         self.ask = False
-        root = os.environ.get("CLAUDE_CELL_ROOT")
+        root = os.environ.get("CELLMATE_ROOT")
         self.root = root if root and os.path.isdir(root) else None
 
     # ---- running code in the kernel --------------------------------------
@@ -449,7 +449,7 @@ class ClaudeMagics(Magics):
         """MCP config for claude, in a private file (an argv would expose the
         bridge URL, which grants code execution, to other users via `ps`)."""
         if self._mcp_file is None:
-            d = tempfile.mkdtemp(prefix="claude-cell-")
+            d = tempfile.mkdtemp(prefix="cellmate-")
             path = os.path.join(d, "mcp.json")
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w") as f:
@@ -809,13 +809,13 @@ class ClaudeMagics(Magics):
             self.api_messages.clear()
         if which == "all":
             self.code_log.clear()
-        print(f"[claude_cell] reset: {which}")
+        print(f"[cellmate] reset: {which}")
 
     @line_magic
     def claude_code(self, line=""):
         """Put all code the agents have run this session into a new cell."""
         if not self.code_log:
-            print("[claude_cell] no code run yet.")
+            print("[cellmate] no code run yet.")
             return
         self.shell.set_next_input("\n\n# ----\n\n".join(self.code_log), replace=False)
 

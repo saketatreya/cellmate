@@ -2,7 +2,7 @@ import os
 
 import pytest
 
-from claude_cell.server.risk import check, shell_risks
+from cellmate.server.risk import check, shell_risks
 
 
 @pytest.fixture

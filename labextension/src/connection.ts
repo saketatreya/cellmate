@@ -1,5 +1,5 @@
 /**
- * One WebSocket per JupyterLab window to the claude-cell server extension.
+ * One WebSocket per JupyterLab window to the cellmate server extension.
  * Messages for a notebook carry its `nb` id; the rest are window-wide.
  */
 import { URLExt } from '@jupyterlab/coreutils';
@@ -51,7 +51,7 @@ export class Connection {
 
   private connect(): void {
     const s = ServerConnection.makeSettings();
-    let url = URLExt.join(s.wsUrl, 'claude-cell', 'ws');
+    let url = URLExt.join(s.wsUrl, 'cellmate', 'ws');
     if (s.token) {
       url += `?token=${encodeURIComponent(s.token)}`;
     }

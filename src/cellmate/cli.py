@@ -1,14 +1,14 @@
-"""cnb: a new notebook in this folder, open in JupyterLab, with Claude and Antigravity built in.
+"""cm: a new notebook in this folder, open in JupyterLab, with a coding agent built in (Claude Code or Antigravity).
 
-    cnb              new notebook here (2026-12-21.ipynb, then -2, -3 ...)
-    cnb NAME         open NAME.ipynb here (created if it doesn't exist)
-    cnb --status     running notebook servers
-    cnb --stop       stop this project's server and its kernels (--stop all: every server)
+    cm              new notebook here (2026-12-21.ipynb, then -2, -3 ...)
+    cm NAME         open NAME.ipynb here (created if it doesn't exist)
+    cm --status     running notebook servers
+    cm --stop       stop this project's server and its kernels (--stop all: every server)
 
 The notebook runs in the project's own Python (an active venv, the project's
 .venv/venv/env, or an active conda env), with the project root importable. Nothing
-is installed into that environment: if it lacks ipykernel, cnb builds a small
-overlay venv beside it (under ~/.local/share/claude-cell) that sees its packages.
+is installed into that environment: if it lacks ipykernel, cm builds a small
+overlay venv beside it (under ~/.local/share/cellmate) that sees its packages.
 
 Each project (git root, else this folder) gets one JupyterLab server that runs in
 the background and stops itself after an hour with no open notebooks. Notebooks
@@ -35,11 +35,11 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-HOME_ENV_PY = Path(sys.executable)  # claude-cell's own env: the fallback kernel
+HOME_ENV_PY = Path(sys.executable)  # cellmate's own env: the fallback kernel
 
 
 def _xdg(var: str, default: str) -> Path:
-    return Path(os.environ.get(var) or Path.home() / default) / "claude-cell"
+    return Path(os.environ.get(var) or Path.home() / default) / "cellmate"
 
 
 DATA = _xdg("XDG_DATA_HOME", ".local/share")
@@ -103,7 +103,7 @@ def _make_overlay(py: Path, d: Path) -> Path:
     process tree and forwards SIGINT, so every interrupt arrives twice.)"""
     uv = shutil.which("uv")
     if not uv:
-        sys.exit(f"cnb: {py} has no ipykernel and uv isn't on PATH to build an overlay. "
+        sys.exit(f"cm: {py} has no ipykernel and uv isn't on PATH to build an overlay. "
                  f"Install ipykernel there, or pass --python.")
     info = json.loads(subprocess.run(
         [str(py), "-c", "import json, site, sys; print(json.dumps({'sp': site.getsitepackages(), "
@@ -116,13 +116,13 @@ def _make_overlay(py: Path, d: Path) -> Path:
         if ver != info["ver"]:  # project env was rebuilt on another Python
             shutil.rmtree(d)
     if not opy.exists():
-        print("cnb: building a kernel overlay for this environment (once)...", flush=True)
+        print("cm: building a kernel overlay for this environment (once)...", flush=True)
         subprocess.run([uv, "venv", "-q", "--python", str(py), str(d)], check=True)
         subprocess.run([uv, "pip", "install", "-q", "--python", str(opy), "ipykernel"], check=True)
     sp = subprocess.run([str(opy), "-c", "import site; print(site.getsitepackages()[0])"],
                         capture_output=True, text=True, check=True).stdout.strip()
     lines = [f"import site; site.addsitedir({p!r})" for p in info["sp"]]
-    (Path(sp) / "_claude_cell_project.pth").write_text("\n".join(lines) + "\n")
+    (Path(sp) / "_cellmate_project.pth").write_text("\n".join(lines) + "\n")
     return opy
 
 
@@ -138,13 +138,13 @@ def ensure_kernel(root: Path, explicit_python: str | None) -> str:
     py, why = _find_python(root, explicit_python)
     probe = _probe(py) if py else None
     if py and probe is None:
-        sys.exit(f"cnb: {py} doesn't run")
+        sys.exit(f"cm: {py} doesn't run")
     general = py is None
     if general:
         py, probe = HOME_ENV_PY, _probe(HOME_ENV_PY)
     ver, has_ipykernel = probe
     if tuple(map(int, ver.split("."))) < (3, 8):
-        sys.exit(f"cnb: {py} is Python {ver}; claude-cell needs 3.8+")
+        sys.exit(f"cm: {py} is Python {ver}; cellmate needs 3.8+")
     kpy = py if has_ipykernel else _make_overlay(py, pdir / "overlay")
     label = "general env: no project venv" if general else why.rstrip("/").replace("active venv ", "")
     pythonpath = os.pathsep.join(p for p in (str(root), os.environ.get("PYTHONPATH", "")) if p)
@@ -156,7 +156,7 @@ def ensure_kernel(root: Path, explicit_python: str | None) -> str:
         # project root importable: `import models` works from notebooks/ in repos
         # that aren't installed as packages
         "env": {"PYTHONPATH": pythonpath},
-        "metadata": {"claude_cell": {"root": str(root), "python": str(py), "general": general}},
+        "metadata": {"cellmate": {"root": str(root), "python": str(py), "general": general}},
     }
     kdir = pdir / "kernels" / "python3"
     kdir.mkdir(parents=True, exist_ok=True)
@@ -213,7 +213,7 @@ def _start_server(root: Path) -> dict:
     env = dict(os.environ)
     pdir = DATA / "projects" / _slug(root)
     env["JUPYTER_PATH"] = os.pathsep.join(p for p in (str(pdir), env.get("JUPYTER_PATH", "")) if p)
-    env["CLAUDE_CELL_ROOT"] = str(root)
+    env["CELLMATE_ROOT"] = str(root)
     for attempt in range(3):
         port, token = _free_port(), secrets.token_hex(24)
         cmd = [sys.executable, "-m", "jupyterlab", "--no-browser",
@@ -227,7 +227,7 @@ def _start_server(root: Path) -> dict:
                "--MappingKernelManager.cull_connected=False",
                "--LabApp.check_for_updates_class=jupyterlab.NeverCheckForUpdate"]
         with open(log, "a") as lf:
-            lf.write(f"\n--- {dt.datetime.now().isoformat(timespec='seconds')} cnb start {root}\n")
+            lf.write(f"\n--- {dt.datetime.now().isoformat(timespec='seconds')} cm start {root}\n")
             lf.flush()
             proc = subprocess.Popen(cmd, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=lf,
                                     stderr=subprocess.STDOUT, start_new_session=True)
@@ -243,7 +243,7 @@ def _start_server(root: Path) -> dict:
         if proc.poll() is None:
             proc.terminate()
     tail = log.read_text(errors="replace").splitlines()[-15:]
-    sys.exit("cnb: JupyterLab didn't start. Last lines of " + str(log) + ":\n" + "\n".join(tail))
+    sys.exit("cm: JupyterLab didn't start. Last lines of " + str(log) + ":\n" + "\n".join(tail))
 
 
 def server_for(root: Path) -> dict:
@@ -290,8 +290,8 @@ def _untouched(path: Path) -> bool:
 
 
 def cleanup_untouched(keep: Path | None = None):
-    """Delete dated notebooks cnb created that were never written in (and aren't
-    open), so that `cnb` always making a new notebook doesn't litter folders."""
+    """Delete dated notebooks cm created that were never written in (and aren't
+    open), so that `cm` always making a new notebook doesn't litter folders."""
     created = STATE / "created.json"
     paths = _load(created) or []
     if not paths:
@@ -333,7 +333,7 @@ def _open(info: dict, rel: str) -> str:
     """Open the notebook in the project's JupyterLab window if one is open, else
     in a new browser tab. Returns how it was opened."""
     try:
-        r = _request(info, "/claude-cell/open", "POST", {"path": rel})
+        r = _request(info, "/cellmate/open", "POST", {"path": rel})
         if r and r.get("opened"):
             return "opened in your JupyterLab window"
     except (OSError, urllib.error.URLError, ValueError):
@@ -345,6 +345,16 @@ def _open(info: dict, rel: str) -> str:
 
 
 # ------------------------------------------------------------------ admin --
+
+def _migrate_name():
+    """claude-cell was renamed cellmate: move its data and state folders over."""
+    for new in (DATA, STATE):
+        old = new.with_name("claude-cell")
+        if old.is_dir() and not new.exists():
+            old.rename(new)
+    for pth in DATA.glob("projects/*/overlay/lib/python*/site-packages/_claude_cell_project.pth"):
+        pth.unlink(missing_ok=True)
+
 
 def _migrate_v2():
     """Remove the per-project kernelspecs and overlays the magic-based v2 registered."""
@@ -383,7 +393,7 @@ def _status():
         print(f"{info['root']}\n  http://127.0.0.1:{info['port']}/lab?token={info['token']}"
               f"\n  open notebooks: {', '.join(nbs) if nbs else 'none'}")
     if not shown:
-        print("cnb: no servers running")
+        print("cm: no servers running")
 
 
 def _wait_exit(pid, seconds: float) -> bool:
@@ -428,16 +438,16 @@ def _stop(root: Path | None):
                 except (ProcessLookupError, PermissionError, KeyError, TypeError):
                     pass
                 _wait_exit(info.get("pid"), 5)
-            print(f"cnb: stopped the server for {info['root']}")
+            print(f"cm: stopped the server for {info['root']}")
             stopped = True
         reg.unlink(missing_ok=True)
     if not stopped:
-        print("cnb: nothing running" + (f" for {root}" if root else ""))
+        print("cm: nothing running" + (f" for {root}" if root else ""))
     cleanup_untouched()
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="cnb", description=__doc__.split("\n\n")[0],
+    ap = argparse.ArgumentParser(prog="cm", description=__doc__.split("\n\n")[0],
                                  epilog=__doc__.split("\n\n", 1)[1],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("name", nargs="?", help="notebook to open or create (default: a new dated one)")
@@ -448,6 +458,7 @@ def main(argv=None):
                     help="stop this project's server (or `all`)")
     a = ap.parse_args(argv)
 
+    _migrate_name()
     _migrate_v2()
     cwd = Path.cwd().resolve()
     root = _project_root(cwd).resolve()
@@ -464,7 +475,7 @@ def main(argv=None):
         try:
             nb.relative_to(root)
         except ValueError:
-            sys.exit(f"cnb: {nb} is outside this project ({root}); run cnb from its folder")
+            sys.exit(f"cm: {nb} is outside this project ({root}); run cm from its folder")
         cleanup_untouched(keep=nb)
     else:
         cleanup_untouched()

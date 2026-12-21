@@ -1,5 +1,5 @@
-"""The browser side: one WebSocket per JupyterLab window, and /claude-cell/open
-(used by `cnb` to open a notebook in a window that's already open)."""
+"""The browser side: one WebSocket per JupyterLab window, and /cellmate/open
+(used by `cm` to open a notebook in a window that's already open)."""
 from __future__ import annotations
 
 import asyncio
@@ -12,7 +12,7 @@ from jupyter_server.base.handlers import APIHandler, JupyterHandler
 from jupyter_server.base.websocket import WebSocketMixin
 from tornado import web, websocket
 
-log = logging.getLogger("claude_cell")
+log = logging.getLogger("cellmate")
 
 
 class WindowSocket(WebSocketMixin, websocket.WebSocketHandler, JupyterHandler):
@@ -54,7 +54,7 @@ class WindowSocket(WebSocketMixin, websocket.WebSocketHandler, JupyterHandler):
 
 def _log_failure(task):
     if not task.cancelled() and task.exception() is not None:
-        log.error("claude-cell: %r", task.exception(), exc_info=task.exception())
+        log.error("cellmate: %r", task.exception(), exc_info=task.exception())
 
 
 class OpenHandler(APIHandler):

@@ -1,6 +1,6 @@
-# claude-cell
+# cellmate
 
-A research notebook with an agent built in. Type `cnb` in any project and a
+A research notebook with an agent built in. Type `cm` in any project and a
 new notebook opens in JupyterLab, running on that project's Python. Ask Claude
 (Claude Code) or Gemini (Antigravity) for something in the box at the bottom;
 the agent's code arrives as ordinary cells that run in your kernel, right below
@@ -14,22 +14,22 @@ billing.
 ## Start
 
 ```
-cnb               # new notebook (2026-12-21.ipynb, then -2, -3 …) in this folder
-cnb eda           # open or create eda.ipynb
-cnb --status      # running notebook servers
-cnb --stop [all]  # stop this project's server (or every one)
+cm               # new notebook (2026-12-21.ipynb, then -2, -3 …) in this folder
+cm eda           # open or create eda.ipynb
+cm --status      # running notebook servers
+cm --stop [all]  # stop this project's server (or every one)
 ```
 
 - One JupyterLab server runs per project (the git root, or the current folder),
-  in the background; `cnb` returns at once. A second `cnb` reuses it and opens
+  in the background; `cm` returns at once. A second `cm` reuses it and opens
   the notebook as a new tab in the window you already have.
 - The kernel is the project's environment: `.venv`, `venv`, the active venv or
   conda env, or `--python PATH`. If that environment has no ipykernel, a small
   overlay supplies it without touching the project. With no environment at all,
-  a shared one with numpy, pandas and matplotlib is used, and `cnb` says so.
+  a shared one with numpy, pandas and matplotlib is used, and `cm` says so.
 - Notebooks save a plain `python3` kernel, so they open anywhere: GitHub,
   VS Code, a colleague's machine. There, requests show as ordinary markdown.
-- A dated notebook you never typed into is deleted the next time `cnb` runs.
+- A dated notebook you never typed into is deleted the next time `cm` runs.
 
 ## In the notebook
 
@@ -59,7 +59,7 @@ optional reason that goes back to it) when its code would
 
 ![an edit waiting for approval](docs/fix-approval.png)
 
-You can edit the proposed code before pressing Run. Settings → Claude Cell
+You can edit the proposed code before pressing Run. Settings → Cellmate
 turns each category off.
 
 This is a best-effort reading of the code, not a sandbox. Claude Code is
@@ -75,16 +75,16 @@ Needs [uv](https://docs.astral.sh/uv/), and `claude` (Claude Code) and/or
 `agy` (Antigravity) on PATH and logged in.
 
 ```
-git clone https://github.com/saketatreya/claude-cell && cd claude-cell
-uv tool install .           # puts cnb on PATH
+git clone https://github.com/saketatreya/cellmate && cd cellmate
+uv tool install .           # puts cm on PATH
 ```
 
 ## Develop
 
 ```
 uv venv && uv pip install -e '.[test]'
-cd labextension && jlpm install && jlpm build   # the prebuilt extension lives in src/claude_cell/labextension
-ln -sfn "$PWD/../src/claude_cell/labextension" ../.venv/share/jupyter/labextensions/claude-cell
+cd labextension && jlpm install && jlpm build   # the prebuilt extension lives in src/cellmate/labextension
+ln -sfn "$PWD/../src/cellmate/labextension" ../.venv/share/jupyter/labextensions/cellmate
 cd .. && .venv/bin/pytest                        # fake claude/agy CLIs in tests/fakes
 ```
 
@@ -94,5 +94,5 @@ tools, adapters for `claude -p` stream-json and `agy acp`, and the risk check),
 and `labextension/` (composer, request and agent cells, approvals, and the
 notebook tools, which run in the browser on the live notebook).
 
-The v2 cell magics still load with `%load_ext claude_cell` (`%%claude`,
+The v2 cell magics still load with `%load_ext cellmate` (`%%claude`,
 `%%agy`) for terminal IPython or VS Code, but are no longer developed.

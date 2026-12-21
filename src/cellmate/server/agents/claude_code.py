@@ -45,7 +45,7 @@ class ClaudeCode:
         """In a private file: on the command line the URL (which grants code
         execution in the kernel) would be visible to other users via `ps`."""
         if self._cfgdir is None:
-            self._cfgdir = tempfile.mkdtemp(prefix="claude-cell-")
+            self._cfgdir = tempfile.mkdtemp(prefix="cellmate-")
             path = os.path.join(self._cfgdir, "mcp.json")
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w") as f:

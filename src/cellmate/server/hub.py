@@ -18,7 +18,7 @@ from . import risk
 from .agents import agy, claude_code
 from .prompts import AGY_EXTRA, CANCELLED, CLAUDE_EXTRA, CLOSED, INTERRUPTED, SYSTEM, TOOL_NAMES
 
-log = logging.getLogger("claude_cell")
+log = logging.getLogger("cellmate")
 DETACHED_GRACE = 600  # keep a notebook's agents this long after its window goes away
 
 
@@ -244,7 +244,7 @@ class Hub:
     @property
     def mcp_base(self) -> str:
         base = self.app.base_url if self.app.base_url.endswith("/") else self.app.base_url + "/"
-        return f"http://127.0.0.1:{self.app.port}{base}claude-cell/mcp/"
+        return f"http://127.0.0.1:{self.app.port}{base}cellmate/mcp/"
 
     def agents_info(self) -> list:
         agy_models = [{"id": "", "label": "Default"}] + [{"id": i, "label": lbl} for i, lbl in self.agy_models]
@@ -310,7 +310,7 @@ class Hub:
 
     async def open_in_window(self, path: str) -> bool:
         """Ask the most recently focused window to open a notebook. It only does
-        if its tab is visible; otherwise cnb opens a browser tab (which also
+        if its tab is visible; otherwise cm opens a browser tab (which also
         brings the browser forward)."""
         if not self.windows:
             return False

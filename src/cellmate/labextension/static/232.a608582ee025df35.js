@@ -1,4 +1,4 @@
-"use strict";(self.rspackChunkclaude_cell=self.rspackChunkclaude_cell||[]).push([[232],{475(r,o,c){var e=c(601),a=c.n(e),t=c(314),n=(c.n(t))()(a());n.push([r.id,`/* claude-cell. Theme variables only, so light and dark both work. */
+"use strict";(self.rspackChunkcellmate=self.rspackChunkcellmate||[]).push([[232],{475(r,o,c){var e=c(601),a=c.n(e),t=c(314),n=(c.n(t))()(a());n.push([r.id,`/* cellmate. Theme variables only, so light and dark both work. */
 
 :root {
   --cc-claude: #d97757;

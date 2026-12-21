@@ -15,11 +15,11 @@ def _load_jupyter_server_extension(serverapp):
     _hub = Hub(serverapp)
     base = serverapp.web_app.settings["base_url"]
     serverapp.web_app.add_handlers(".*$", [
-        (url_path_join(base, "claude-cell", "ws"), WindowSocket, {"hub": _hub}),
-        (url_path_join(base, "claude-cell", "open"), OpenHandler, {"hub": _hub}),
-        (url_path_join(base, "claude-cell", "mcp", r"([0-9a-f]+)"), MCPHandler, {"hub": _hub}),
+        (url_path_join(base, "cellmate", "ws"), WindowSocket, {"hub": _hub}),
+        (url_path_join(base, "cellmate", "open"), OpenHandler, {"hub": _hub}),
+        (url_path_join(base, "cellmate", "mcp", r"([0-9a-f]+)"), MCPHandler, {"hub": _hub}),
     ])
-    serverapp.log.info("claude-cell: agents ready (root %s)", _hub.root)
+    serverapp.log.info("cellmate: agents ready (root %s)", _hub.root)
 
 
 async def _unload_jupyter_server_extension(serverapp):

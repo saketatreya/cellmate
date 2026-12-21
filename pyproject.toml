@@ -3,7 +3,7 @@ requires = ["hatchling>=1.21"]
 build-backend = "hatchling.build"
 
 [project]
-name = "claude-cell"
+name = "cellmate"
 version = "0.3.0"
 description = "A research notebook with Claude Code and Antigravity agents built into JupyterLab"
 readme = "README.md"
@@ -25,14 +25,15 @@ api = ["anthropic>=2.23"]  # only for the legacy %%claude -b api magic
 test = ["pytest"]
 
 [project.scripts]
-cnb = "claude_cell.cli:main"
+cm = "cellmate.cli:main"
+cellmate = "cellmate.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/claude_cell"]
+packages = ["src/cellmate"]
 
 [tool.hatch.build.targets.wheel.shared-data]
 # prebuilt from labextension/ (cd labextension && jlpm build:prod); no node needed to install
-"src/claude_cell/labextension" = "share/jupyter/labextensions/claude-cell"
+"src/cellmate/labextension" = "share/jupyter/labextensions/cellmate"
 "jupyter-config/server-config" = "etc/jupyter/jupyter_server_config.d"
 "jupyter-config/lab-overrides" = "share/jupyter/lab/settings/overrides.d"
 

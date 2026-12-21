@@ -1,10 +1,10 @@
 {
-  "title": "Claude Cell",
+  "title": "Cellmate",
   "description": "Agents that work in your notebooks.",
   "jupyter.lab.shortcuts": [
-    {"command": "claude-cell:ask", "keys": ["Accel K"], "selector": ".jp-NotebookPanel"},
-    {"command": "claude-cell:to-prompt", "keys": ["P"], "selector": ".jp-Notebook.jp-mod-commandMode:not(.jp-mod-readWrite) :focus"},
-    {"command": "claude-cell:focus", "keys": ["Accel Shift K"], "selector": ".jp-NotebookPanel"}
+    {"command": "cellmate:ask", "keys": ["Accel K"], "selector": ".jp-NotebookPanel"},
+    {"command": "cellmate:to-prompt", "keys": ["P"], "selector": ".jp-Notebook.jp-mod-commandMode:not(.jp-mod-readWrite) :focus"},
+    {"command": "cellmate:focus", "keys": ["Accel Shift K"], "selector": ".jp-NotebookPanel"}
   ],
   "type": "object",
   "properties": {
