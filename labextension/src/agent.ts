@@ -1,14 +1,11 @@
 /**
- * One notebook's agent.
+ * One notebook's agent and research workbench controller.
  *
  * The researcher asks in the notebook itself: on the line at its end (the next
- * step), or with Ctrl/Cmd+K on a cell (this cell). The agent's work arrives as
- * ordinary cells, tied to the request by a thread in the margin; its changes to
- * existing cells show as diffs inside those cells, to accept or reject.
- *
- * The notebook tools the agent calls (run_cell, peek, edit_cell, read_notebook)
- * run here, on the live notebook, so cells and outputs behave exactly like the
- * researcher's own.
+ * step), or with Ctrl/Cmd+K on a cell (this cell). Images can be pasted and
+ * files/variables/cells @-mentioned; follow-ups can be queued while long GPU
+ * runs execute; completed turns can be folded or cross-verified by the other
+ * agent; figures/tables can be pinned into the toggleable Research Drawer.
  */
 import { InputDialog, Notification } from '@jupyterlab/apputils';
 import { Cell, CodeCell, MarkdownCell } from '@jupyterlab/cells';
@@ -18,12 +15,29 @@ import { UUID } from '@lumino/coreutils';
 import { Widget } from '@lumino/widgets';
 
 import { AskLine } from './askline';
-import { agentLabel, IChoice, modelName, modelOf } from './catalog';
+import { agentLabel, agentOf, IChoice, modelName, modelOf } from './catalog';
 import { Connection, Msg } from './connection';
 import { lineDiff } from './diff';
+import { IDrawerNotebook, IOutlineEntry } from './drawer';
+import { IMentionCandidate, extractCellReferences } from './mentions';
 import { hideDiff, showDiff } from './mergediff';
 import { openModelMenu } from './modelmenu';
-import { ICCMeta, KEY, VARS_CODE, el, meta, outputsText, setMeta, slugify } from './util';
+import {
+  ICCMeta,
+  IDeletedCell,
+  IImageAttachment,
+  IMovedCell,
+  IPinnedItem,
+  IVarEntry,
+  KEY,
+  VARS_CODE,
+  el,
+  meta,
+  outputsText,
+  parseVarsOutput,
+  setMeta,
+  slugify
+} from './util';
 
 export interface ISettings {
   agent: string;
@@ -52,6 +66,8 @@ const RISK: Record<string, string> = {
   overwrite: 'overwrites a file'
 };
 
+const TAB_PREFIX_RE = /^(?:[●?✓!]\s+)/;
+
 interface IActivity {
   title: string;
   warn?: boolean;
@@ -69,6 +85,22 @@ interface IDecision {
   reason: string;
 }
 
+interface IAskOpts {
+  target?: string;
+  attached?: string[];
+  fromCell?: Cell;
+  images?: IImageAttachment[];
+  agentOverride?: string;
+  afterCellId?: string;
+  verify?: boolean;
+}
+
+interface IQueuedPrompt {
+  text: string;
+  images: IImageAttachment[];
+  opts: IAskOpts;
+}
+
 class Turn {
   constructor(
     readonly id: string,
@@ -77,16 +109,21 @@ class Turn {
     /** Asked from this cell (Ctrl/Cmd+K). */
     readonly target: string | null,
     /** The request cell; for a cell's request, made only once the agent adds cells. */
-    public promptId: string | null
+    public promptId: string | null,
+    readonly images: IImageAttachment[] = [],
+    readonly verify = false
   ) {
     this.cursorId = promptId ?? target ?? '';
   }
   cursorId: string;
   created: string[] = [];
   edits: Record<string, string> = {};
+  deleted: IDeletedCell[] = [];
+  moved: IMovedCell[] = [];
   noteId: string | null = null;
   noteText = '';
   noteTimer: number | null = null;
+  thought = '';
   /** A cell's request: the agent's words before it's clear where they belong. */
   pending = '';
   /** ...which explain its change to that cell, if that's what it did. */
@@ -107,28 +144,47 @@ function secs(ms: number): string {
   return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`;
 }
 
-export class NotebookAgent {
+function latestThoughtLine(raw: string): string {
+  const lines = raw
+    .split('\n')
+    .map(l => l.replace(/^[#>*\-\s]+/, '').trim())
+    .filter(Boolean);
+  if (!lines.length) {
+    return '';
+  }
+  const last = lines[lines.length - 1];
+  return last.length > 72 ? last.slice(0, 71) + '…' : last;
+}
+
+export class NotebookAgent implements IDrawerNotebook {
   readonly nbid = UUID.uuid4();
   readonly askLine: AskLine;
 
   constructor(
     readonly panel: NotebookPanel,
     private conn: Connection,
-    private settings: () => ISettings
+    private settings: () => ISettings,
+    private onChanged: () => void = () => undefined
   ) {
     this.askLine = new AskLine(
       {
-        submit: text => {
-          void this.ask(text).then(ok => ok && this.askLine.setText(''));
+        submit: (text, images) => {
+          void this.submitFromAskLine(text, images);
         },
         stop: () => this.stop(),
         openMenu: anchor => this.openMenu(anchor),
-        leave: () => this.toNotebook()
+        leave: () => this.toNotebook(),
+        mentions: () => this.mentionCandidates()
       },
-      'end'
+      'end',
+      this.history
     );
     // The line at the end of the notebook replaces "Click to add a cell".
     (panel.content.layout as any).footer = this.askLine;
+
+    this.onWindowFocus = () => this.clearCompletedBadge();
+    window.addEventListener('focus', this.onWindowFocus);
+    document.addEventListener('visibilitychange', this.onWindowFocus);
 
     this.unsubscribe = conn.onNotebook(this.nbid, m => this.onMessage(m));
     NotebookActions.executed.connect(this.onExecuted, this);
@@ -141,18 +197,25 @@ export class NotebookAgent {
     panel.sessionContext.kernelChanged.connect(() => {
       this.restarted = true;
     });
-    panel.context.pathChanged.connect(() =>
-      this.conn.send({ type: 'path', nb: this.nbid, path: panel.context.path })
-    );
+    panel.context.pathChanged.connect(() => {
+      this.conn.send({ type: 'path', nb: this.nbid, path: panel.context.path });
+      this.onChanged();
+    });
     panel.disposed.connect(() => this.dispose());
     void panel.context.ready.then(() => {
+      this.contextReady = true;
       this.nb.model?.cells.changed.connect(() => this.scheduleDecorate());
       this.decorateAll();
       this.showChoice();
+      this.onChanged();
       if (this.conn.connected) {
         this.attachToServer();
       }
     });
+  }
+
+  get path(): string {
+    return this.panel.context.path;
   }
 
   // ---- notebook helpers --------------------------------------------------------
@@ -166,7 +229,13 @@ export class NotebookAgent {
   }
 
   private setNbMeta(patch: any): void {
-    this.nb.model?.setMetadata(KEY, { ...this.nbMeta(), ...patch });
+    const next: any = { ...this.nbMeta(), ...patch };
+    for (const k of Object.keys(next)) {
+      if (next[k] === undefined) {
+        delete next[k];
+      }
+    }
+    this.nb.model?.setMetadata(KEY, next);
   }
 
   private indexOf(id: string): number {
@@ -174,6 +243,9 @@ export class NotebookAgent {
   }
 
   private cellById(id: string): Cell | null {
+    if (!id) {
+      return null;
+    }
     const exact = this.nb.widgets.find(w => w.model.id === id);
     if (exact) {
       return exact;
@@ -191,9 +263,61 @@ export class NotebookAgent {
     );
   }
 
-  private insertCell(index: number, type: 'code' | 'markdown', source: string, m: ICCMeta): Cell {
+  private buildAttachmentsPayload(
+    text: string,
+    images: IImageAttachment[]
+  ): { source: string; attachments?: Record<string, Record<string, string>> } {
+    if (!images.length) {
+      return { source: text };
+    }
+    const attachments: Record<string, Record<string, string>> = {};
+    const refs: string[] = [];
+    images.forEach((img, idx) => {
+      const ext = img.media_type === 'image/jpeg' ? 'jpg' : img.media_type === 'image/webp' ? 'webp' : 'png';
+      const safe = (img.name || `image-${idx + 1}.${ext}`).replace(/[^a-zA-Z0-9._-]/g, '_');
+      const key = safe in attachments ? `${idx + 1}-${safe}` : safe;
+      attachments[key] = { [img.media_type]: img.data };
+      if (!text.includes(`attachment:${key}`)) {
+        refs.push(`![${key}](attachment:${key})`);
+      }
+    });
+    const source = refs.length ? `${text}\n\n${refs.join(' ')}` : text;
+    return { source, attachments };
+  }
+
+  private extractCellAttachments(cell: Cell): IImageAttachment[] {
+    const raw = (cell.model.sharedModel as any).attachments as Record<string, Record<string, string>> | undefined;
+    if (!raw || typeof raw !== 'object') {
+      return [];
+    }
+    const out: IImageAttachment[] = [];
+    for (const [name, bundle] of Object.entries(raw)) {
+      if (!bundle || typeof bundle !== 'object') {
+        continue;
+      }
+      for (const mime of ['image/png', 'image/jpeg', 'image/webp'] as const) {
+        if (typeof bundle[mime] === 'string' && bundle[mime]) {
+          out.push({ name, media_type: mime, data: bundle[mime].replace(/\s+/g, '') });
+          break;
+        }
+      }
+    }
+    return out;
+  }
+
+  private insertCell(
+    index: number,
+    type: 'code' | 'markdown',
+    source: string,
+    m: ICCMeta,
+    attachments?: Record<string, Record<string, string>>
+  ): Cell {
     const sm = this.nb.model!.sharedModel;
-    sm.insertCell(index, { cell_type: type, source, metadata: { [KEY]: m } as any });
+    const spec: any = { cell_type: type, source, metadata: { [KEY]: m } };
+    if (type === 'markdown' && attachments && Object.keys(attachments).length) {
+      spec.attachments = attachments;
+    }
+    sm.insertCell(index, spec);
     const cell = this.nb.widgets[index];
     if (type === 'markdown') {
       (cell as MarkdownCell).rendered = true;
@@ -258,6 +382,24 @@ export class NotebookAgent {
     requestAnimationFrame(() => cell.node.scrollIntoView({ block: 'nearest', behavior: 'smooth' }));
   }
 
+  jumpToCell(cellId: string): void {
+    const i = this.indexOf(cellId);
+    if (i < 0) {
+      return;
+    }
+    const cell = this.nb.widgets[i];
+    // If jumping to a cell inside a folded turn, unfold it first
+    const t = meta(cell).turn;
+    if (t && cell.hasClass('mate-folded-cell')) {
+      const req = this.nb.widgets.find(w => meta(w).role === 'prompt' && meta(w).turn === t);
+      if (req) {
+        this.toggleFold(req);
+      }
+    }
+    this.nb.activeCellIndex = i;
+    this.scrollTo(cell);
+  }
+
   /** Back to the notebook in command mode (Escape, or ArrowUp from an empty line). */
   private toNotebook(index?: number): void {
     if (index !== undefined) {
@@ -267,12 +409,106 @@ export class NotebookAgent {
     this.nb.activeCell?.node.focus();
   }
 
-  // ---- agent and model -----------------------------------------------------------
+  // ---- @-mentions & kernel variables -------------------------------------------
 
-  private choice(): IChoice {
+  private async mentionCandidates(): Promise<IMentionCandidate[]> {
+    const out: IMentionCandidate[] = [];
+    const sc = this.panel.sessionContext;
+    const k = sc.session?.kernel ?? null;
+    if (k && k.status === 'idle' && Date.now() - this.varsCachedAt > 4000) {
+      const raw = await this.variables(k);
+      if (raw !== null) {
+        this.cachedVars = parseVarsOutput(raw).vars;
+        this.varsCachedAt = Date.now();
+      }
+    }
+    for (const v of this.cachedVars) {
+      out.push({ kind: 'var', token: v.name, label: v.name, detail: v.detail });
+    }
+    this.nb.widgets.forEach((w, idx) => {
+      const m = meta(w);
+      if (m.role === 'prompt') {
+        return;
+      }
+      const num = w.model.type === 'code' && (w as CodeCell).model.executionCount
+        ? Number((w as CodeCell).model.executionCount)
+        : idx + 1;
+      const first = w.model.sharedModel.getSource().trim().split('\n')[0] || '(empty)';
+      out.push({
+        kind: 'cell',
+        token: `[${num}]`,
+        label: `cell [${num}]`,
+        detail: first.slice(0, 64),
+        cellId: w.model.id
+      });
+    });
+    const files = await this.conn.requestFiles();
+    const curPath = this.panel.context.path;
+    for (const f of files) {
+      if (f === curPath) {
+        continue;
+      }
+      const isNb = f.endsWith('.ipynb');
+      out.push({
+        kind: isNb ? 'notebook' : 'file',
+        token: f,
+        label: f,
+        detail: isNb ? 'prior notebook (includes digest)' : 'project file'
+      });
+    }
+    return out;
+  }
+
+  private resolveMentionedCells(text: string): string[] {
+    const refs = extractCellReferences(text);
+    const ids = new Set<string>();
+    for (const num of refs.numbers) {
+      const byExec = this.nb.widgets.find(
+        w => w.model.type === 'code' && Number((w as CodeCell).model.executionCount) === num
+      );
+      if (byExec) {
+        ids.add(byExec.model.id);
+      } else if (num >= 1 && num <= this.nb.widgets.length) {
+        ids.add(this.nb.widgets[num - 1].model.id);
+      }
+    }
+    for (const cid of refs.ids) {
+      const c = this.cellById(cid);
+      if (c) {
+        ids.add(c.model.id);
+      }
+    }
+    return [...ids];
+  }
+
+  // ---- tab title status badges -------------------------------------------------
+
+  private setTabBadge(badge: 'working' | 'waiting' | 'done' | 'error' | null): void {
+    const clean = document.title.replace(TAB_PREFIX_RE, '');
+    if (!badge) {
+      if (document.title !== clean) {
+        document.title = clean;
+      }
+      this.completedBadge = false;
+      return;
+    }
+    const sym = badge === 'working' ? '●' : badge === 'waiting' ? '?' : badge === 'done' ? '✓' : '!';
+    document.title = `${sym} ${clean}`;
+    this.completedBadge = badge === 'done' || badge === 'error';
+  }
+
+  private clearCompletedBadge(): void {
+    if (this.completedBadge && document.visibilityState === 'visible') {
+      this.setTabBadge(null);
+    }
+  }
+
+  // ---- agent and model ---------------------------------------------------------
+
+  private choice(agentOverride?: string): IChoice {
     const m = this.nbMeta();
     const s = this.settings();
-    const agent = m.agent || s.agent || 'claude';
+    const agent = agentOverride || m.agent || s.agent || 'claude';
     const saved = this.remembered()[agent];
     if (saved) {
       return { agent, ...saved };
@@ -317,11 +553,29 @@ export class NotebookAgent {
         if (agent === 'agy') {
           this.conn.send({ type: 'warm', nb: this.nbid, agent });
         }
-      }
+      },
+      hasSession: this.canReset,
+      reset: () => this.resetConversation()
     });
   }
 
-  // ---- server --------------------------------------------------------------------
+  get canReset(): boolean {
+    return !this.turn && Object.keys(this.nbMeta().sessions || {}).length > 0;
+  }
+
+  resetConversation(): void {
+    if (this.turn) {
+      Notification.info('Stop the running request before starting a new conversation.', { autoClose: 4000 });
+      return;
+    }
+    this.conn.send({ type: 'reset', nb: this.nbid });
+    this.setNbMeta({ sessions: undefined });
+    this.ranSince.clear();
+    this.restarted = false;
+    Notification.info('Started a new conversation. Cells and kernel variables are unchanged.', { autoClose: 4000 });
+  }
+
+  // ---- server ------------------------------------------------------------------
 
   private attachToServer(): void {
     this.conn.send({
@@ -340,10 +594,13 @@ export class NotebookAgent {
     switch (m.type) {
       case 'hello':
         this.showChoice();
-        this.attachToServer();
+        if (this.contextReady) {
+          this.attachToServer();
+        }
         return;
       case 'agents':
         this.showChoice();
+        this.decorateAll();
         return;
       case 'disconnected':
         if (t) {
@@ -357,7 +614,7 @@ export class NotebookAgent {
         } else {
           delete sessions[m.agent];
         }
-        this.setNbMeta({ sessions });
+        this.setNbMeta({ sessions: Object.keys(sessions).length ? sessions : undefined });
         return;
       }
       case 'notice':
@@ -376,6 +633,10 @@ export class NotebookAgent {
     switch (m.type) {
       case 'text':
         this.addText(t, m.text);
+        break;
+      case 'thought':
+        t.thought += String(m.text || '');
+        this.renderLive();
         break;
       case 'break':
         this.closeNote(t);
@@ -397,20 +658,85 @@ export class NotebookAgent {
     }
   }
 
-  // ---- asking --------------------------------------------------------------------
+  // ---- asking & prompt queue ---------------------------------------------------
+
+  private async submitFromAskLine(text: string, images: IImageAttachment[], opts: IAskOpts = {}): Promise<void> {
+    if (this.turn) {
+      this.enqueue(text, images, opts);
+      this.askLine.setText('');
+      this.askLine.setImages([]);
+      return;
+    }
+    const ok = await this.ask(text, { ...opts, images });
+    if (ok) {
+      this.askLine.setText('');
+      this.askLine.setImages([]);
+    }
+  }
+
+  private enqueue(text: string, images: IImageAttachment[], opts: IAskOpts = {}): void {
+    if (!this.history.length || this.history[this.history.length - 1] !== text) {
+      this.history.push(text);
+    }
+    this.queue.push({ text, images, opts });
+    this.syncQueueUI();
+  }
+
+  private syncQueueUI(): void {
+    this.askLine.renderQueue(
+      this.queue.map(q => ({ text: q.text, images: q.images.length })),
+      this.queuePaused,
+      {
+        runNow: i => {
+          if (this.turn) {
+            return;
+          }
+          const [item] = this.queue.splice(i, 1);
+          this.queuePaused = false;
+          this.syncQueueUI();
+          if (item) {
+            void this.ask(item.text, { ...item.opts, images: item.images });
+          }
+        },
+        edit: i => {
+          const [item] = this.queue.splice(i, 1);
+          if (!this.queue.length) {
+            this.queuePaused = false;
+          }
+          this.syncQueueUI();
+          if (item) {
+            this.askLine.setText(item.text);
+            this.askLine.setImages(item.images);
+            this.askLine.focusInput();
+          }
+        },
+        remove: i => {
+          this.queue.splice(i, 1);
+          if (!this.queue.length) {
+            this.queuePaused = false;
+          }
+          this.syncQueueUI();
+        }
+      }
+    );
+  }
 
   /**
    * Start a turn. With `target`, the request is about that cell; with `fromCell`,
    * that (request) cell is the request.
    */
-  async ask(text: string, opts: { target?: string; fromCell?: Cell } = {}): Promise<boolean> {
+  async ask(text: string, opts: IAskOpts = {}): Promise<boolean> {
     if (this.turn) {
+      if (!opts.fromCell) {
+        this.enqueue(text, opts.images || [], opts);
+        return true;
+      }
       Notification.info('The agent is still working on the last request. Stop it first.', { autoClose: 4000 });
       return false;
     }
     if (!this.conn.connected) {
       Notification.error(
-        "Not connected to the notebook server. If it stopped, run `cm` in a terminal again.",
+        'Not connected to the notebook server. If it stopped, run `cm` in a terminal again.',
         { autoClose: 8000 }
       );
       return false;
@@ -418,11 +744,18 @@ export class NotebookAgent {
     if (!this.nb.model) {
       return false;
     }
-    const c = this.choice();
+    const c = this.choice(opts.agentOverride);
     const tid = UUID.uuid4().slice(0, 8);
     let target = opts.target ?? null;
+    const images =
+      opts.images && opts.images.length
+        ? opts.images
+        : opts.fromCell
+          ? this.extractCellAttachments(opts.fromCell)
+          : [];
     const request = (extra: ICCMeta = {}): ICCMeta => ({
       role: 'prompt',
+      kind: opts.verify ? 'verify' : undefined,
       agent: c.agent,
       turn: tid,
       sent: text,
@@ -431,7 +764,11 @@ export class NotebookAgent {
       elapsed: undefined,
       cells: [],
       edits: {},
+      deleted: undefined,
+      moved: undefined,
+      folded: undefined,
       warnings: [],
+      thought: undefined,
       error: undefined,
       ...extra
     });
@@ -440,31 +777,49 @@ export class NotebookAgent {
       prompt = opts.fromCell;
       setMeta(prompt, request({ target: target ?? undefined }));
       (prompt as MarkdownCell).rendered = true;
-    } else if (target) {
+    } else if (target && !opts.verify) {
       const tc = this.cellById(target);
       if (tc && this.isBlank(tc)) {
-        // asked from an empty cell: the request takes its place
         const i = this.indexOf(tc.model.id);
-        prompt = this.insertCell(i, 'markdown', text, request());
+        const payload = this.buildAttachmentsPayload(text, images);
+        prompt = this.insertCell(i, 'markdown', payload.source, request(), payload.attachments);
         this.nb.model.sharedModel.deleteCell(i + 1);
         target = null;
       }
     } else {
-      prompt = this.insertCell(this.nb.widgets.length, 'markdown', text, request());
-      this.removeEmptyCellsBefore(prompt);
+      const payload = this.buildAttachmentsPayload(text, images);
+      let insertIdx = this.nb.widgets.length;
+      if (opts.afterCellId) {
+        const afterIdx = this.indexOf(opts.afterCellId);
+        if (afterIdx >= 0) {
+          insertIdx = afterIdx + 1;
+        }
+      }
+      prompt = this.insertCell(insertIdx, 'markdown', payload.source, request(), payload.attachments);
+      if (!opts.afterCellId) {
+        this.removeEmptyCellsBefore(prompt);
+      }
     }
-    const t = new Turn(tid, c.agent, text, target, prompt ? prompt.model.id : null);
+    if (!this.history.length || this.history[this.history.length - 1] !== text) {
+      this.history.push(text);
+    }
+    const t = new Turn(tid, c.agent, text, target, prompt ? prompt.model.id : null, images, !!opts.verify);
     this.turn = t;
     this.closeInline(false);
+    this.setTabBadge('working');
     this.timer = window.setInterval(() => this.renderLive(), 1000);
     this.decorateAll();
     this.renderLive();
+    this.onChanged();
     if (prompt) {
       this.scrollTo(prompt);
     }
+    const explicitAttached = opts.attached?.length ? opts.attached : target ? [target] : [];
+    const mentionedCells = this.resolveMentionedCells(text);
+    const attachedIds = [...new Set([...explicitAttached, ...mentionedCells])];
     let context: any = {};
     try {
-      context = await this.gatherContext(target ? [target] : []);
+      context = await this.gatherContext(attachedIds);
     } catch (e) {
       console.warn('cellmate: context', e);
     }
@@ -480,8 +835,10 @@ export class NotebookAgent {
       model: c.model,
       effort,
       text,
+      images,
       context,
-      target: target ?? undefined
+      target: target ?? undefined,
+      verify: opts.verify || undefined
     });
     if (!ok) {
       this.finish({ type: 'done', turn: tid, status: 'error', error: 'not connected to the notebook server' });
@@ -504,9 +861,15 @@ export class NotebookAgent {
     const k = sc.session?.kernel ?? null;
     const ctx: any = { kernel: sc.kernelDisplayName, restarted: this.restarted };
     if (k && k.status === 'idle') {
-      const v = await this.variables(k);
-      if (v !== null) {
-        ctx.variables = v;
+      const raw = await this.variables(k);
+      if (raw !== null) {
+        const parsed = parseVarsOutput(raw);
+        this.cachedVars = parsed.vars;
+        this.varsCachedAt = Date.now();
+        ctx.variables = parsed.summary;
+        if (parsed.gpu) {
+          ctx.gpu = parsed.gpu;
+        }
       }
     } else if (k && k.status === 'busy') {
       ctx.busy = true;
@@ -548,15 +911,14 @@ export class NotebookAgent {
     });
   }
 
-  /** Ctrl/Cmd+K: ask about the active cell, on a line opened in that cell. */
+  /** Ctrl/Cmd+K: ask about the active (or selected) cell(s), on a line opened in the cell. */
   openInline(cell?: Cell | null): void {
-    const c = cell ?? this.nb.activeCell;
+    const selected = cell
+      ? [cell]
+      : this.nb.widgets.filter(w => this.nb.isSelectedOrActive(w) && meta(w).role !== 'prompt');
+    const c = selected.length ? selected[selected.length - 1] : (cell ?? this.nb.activeCell);
     if (!c) {
       return this.focusEnd();
-    }
-    if (this.turn) {
-      Notification.info('The agent is still working on the last request. Stop it first.', { autoClose: 4000 });
-      return;
     }
     if (meta(c).role === 'prompt') {
       return this.focusEnd();
@@ -568,15 +930,26 @@ export class NotebookAgent {
     }
     this.closeInline(false);
     const id = c.model.id;
+    const attached = selected.length > 1 ? selected.map(w => w.model.id) : [id];
     const line = new AskLine(
       {
-        submit: text => void this.ask(text, { target: id }),
+        submit: (text, images) => {
+          this.closeInline(false);
+          if (this.turn) {
+            this.enqueue(text, images, { target: id, attached });
+          } else {
+            void this.ask(text, { target: id, attached, images });
+          }
+        },
         stop: () => this.stop(),
         openMenu: anchor => this.openMenu(anchor),
-        leave: () => this.closeInline(true)
+        leave: () => this.closeInline(true),
+        mentions: () => this.mentionCandidates()
       },
-      'cell'
+      'cell',
+      this.history
     );
+    line.setSelectedCount(attached.length);
     Widget.attach(line, host, host.firstChild as HTMLElement | null);
     this.inline = { line, cellId: id };
     c.addClass('mate-asking');
@@ -627,13 +1000,8 @@ export class NotebookAgent {
     this.nb.mode = 'edit';
   }
 
-  // ---- runs of request cells (Shift+Enter) ---------------------------------------
+  // ---- runs of request cells (Shift+Enter) -------------------------------------
 
-  /**
-   * Cells run in one go (Run All, a multi-cell selection) are scheduled or, for
-   * markdown, executed synchronously in one tick. Count them, so a request cell
-   * is sent only when it was run on its own (Shift+Enter on it), never by Run All.
-   */
   private batchFor(): { count: number; prompts: { cell: Cell; active: boolean }[] } {
     if (!this.batch) {
       const b = { count: 0, prompts: [] as { cell: Cell; active: boolean }[] };
@@ -672,6 +1040,7 @@ export class NotebookAgent {
     this.changed.delete(cell.model.id);
     this.slot(cell, 'footer')?.querySelector(':scope > .mate-changed')?.remove();
     this.ranSince.add(cell.model.id);
+    this.varsCachedAt = 0;
   }
 
   private flushBatch(b: { count: number; prompts: { cell: Cell; active: boolean }[] }): void {
@@ -691,13 +1060,18 @@ export class NotebookAgent {
       Notification.info('The agent is still working on the last request. Stop it first.', { autoClose: 4000 });
       return;
     }
-    if ((m.cells || []).length || Object.keys(m.edits || {}).length) {
+    if (this.hasUndoableChanges(m)) {
       this.undo(cell, true);
     }
-    void this.ask(cell.model.sharedModel.getSource().trim(), { fromCell: cell, target: m.target });
+    void this.ask(cell.model.sharedModel.getSource().trim(), {
+      fromCell: cell,
+      target: m.target,
+      verify: m.kind === 'verify',
+      agentOverride: m.agent
+    });
   }
 
-  // ---- the agent's words ---------------------------------------------------------
+  // ---- the agent's words -------------------------------------------------------
 
   /** A cell's request gets a request cell once the agent adds something below it. */
   private ensureRequest(t: Turn): void {
@@ -706,15 +1080,23 @@ export class NotebookAgent {
     }
     const tc = t.target ? this.cellById(t.target) : null;
     const i = tc ? this.indexOf(tc.model.id) + 1 : this.nb.widgets.length;
-    const p = this.insertCell(i, 'markdown', t.text, {
-      role: 'prompt',
-      agent: t.agent,
-      turn: t.id,
-      sent: t.text,
-      target: t.target ?? undefined,
-      cells: [],
-      edits: {}
-    });
+    const payload = this.buildAttachmentsPayload(t.text, t.images);
+    const p = this.insertCell(
+      i,
+      'markdown',
+      payload.source,
+      {
+        role: 'prompt',
+        kind: t.verify ? 'verify' : undefined,
+        agent: t.agent,
+        turn: t.id,
+        sent: t.text,
+        target: t.target ?? undefined,
+        cells: [],
+        edits: {}
+      },
+      payload.attachments
+    );
     t.promptId = p.model.id;
     t.cursorId = p.model.id;
     const words = t.pending;
@@ -724,6 +1106,7 @@ export class NotebookAgent {
       this.closeNote(t);
     }
     this.decorateAll();
+    this.onChanged();
   }
 
   private addText(t: Turn, text: string): void {
@@ -755,7 +1138,13 @@ export class NotebookAgent {
     }
     const c = this.cellById(t.noteId);
     if (c) {
-      c.model.sharedModel.setSource(t.noteText.trim());
+      const sm = c.model.sharedModel as any;
+      const next = t.noteText.trim();
+      if (typeof sm.transact === 'function') {
+        sm.transact(() => sm.setSource(next), false);
+      } else {
+        sm.setSource(next);
+      }
       (c as MarkdownCell).rendered = true;
     }
   }
@@ -781,7 +1170,7 @@ export class NotebookAgent {
     t.noteText = '';
   }
 
-  // ---- tools ---------------------------------------------------------------------
+  // ---- tools -------------------------------------------------------------------
 
   private async runTool(t: Turn, m: Msg): Promise<void> {
     let res: IToolResult;
@@ -795,6 +1184,16 @@ export class NotebookAgent {
         res = await this.toolPeek(t, m.args.code);
       } else if (m.name === 'edit_cell') {
         res = await this.toolEditCell(t, m.args.cell_id, m.args.code, m.args.run !== false, m.risk || []);
+      } else if (m.name === 'insert_markdown') {
+        this.ensureRequest(t);
+        res = this.toolInsertMarkdown(t, m.args.markdown, m.args.after_cell_id);
+      } else if (m.name === 'delete_cell') {
+        res = await this.toolDeleteCell(t, m.args.cell_id);
+      } else if (m.name === 'move_cell') {
+        this.ensureRequest(t);
+        res = this.toolMoveCell(t, m.args.cell_id, m.args.after_cell_id);
+      } else if (m.name === 'ask_researcher') {
+        res = await this.toolAskResearcher(t, m.args.question, m.args.options || [], !!m.args.allow_multiple);
       } else if (m.name === 'read_notebook') {
         res = this.toolRead(m.args.cell_ids, m.args.include_outputs !== false);
       } else {
@@ -850,6 +1249,7 @@ export class NotebookAgent {
       return { status: 'failed', note: `The run was cut off: ${e}`, outputs: cell.model.outputs.toJSON() };
     } finally {
       t.executing = false;
+      this.varsCachedAt = 0;
     }
     const outputs = cell.model.outputs.toJSON() as any[];
     const interrupted = outputs.some(o => o.output_type === 'error' && o.ename === 'KeyboardInterrupt');
@@ -904,6 +1304,9 @@ export class NotebookAgent {
     if (meta(cell).role === 'prompt') {
       return { status: 'failed', note: "That cell is the researcher's request; it can't be edited." };
     }
+    if (!t.promptId && cid !== t.target) {
+      this.ensureRequest(t);
+    }
     if (cid === t.target && t.pending.trim()) {
       t.explanation = (t.explanation + ' ' + t.pending.trim()).trim();
       t.pending = '';
@@ -922,11 +1325,15 @@ export class NotebookAgent {
     }
     cell.model.sharedModel.setSource(code);
     if (review) {
-      await cell.ready;
       if (cell.model.type === 'markdown') {
         (cell as MarkdownCell).rendered = false;
+        await new Promise(r => requestAnimationFrame(() => r(undefined)));
       }
+      await cell.ready;
       const inEditor = showDiff(cell, before);
+      if (!inEditor && cell.model.type === 'markdown') {
+        (cell as MarkdownCell).rendered = true;
+      }
       const d = await this.approveEdit(t, cell, before, code, needs, inEditor, run);
       hideDiff(cell);
       if (!d.ok) {
@@ -956,6 +1363,218 @@ export class NotebookAgent {
     return { ...r, cell_id: cid, edited: now !== code ? now : undefined };
   }
 
+  private toolInsertMarkdown(t: Turn, markdown: string, afterCellId?: string): IToolResult {
+    if (afterCellId === undefined) {
+      const cell = this.insertForTurn(t, 'markdown', markdown);
+      this.scrollTo(cell);
+      return { status: 'ok', cell_id: cell.model.id };
+    }
+    let idx = this.nb.widgets.length;
+    if (afterCellId === '') {
+      idx = 0;
+    } else {
+      const target = this.cellById(String(afterCellId));
+      if (!target) {
+        return { status: 'missing' };
+      }
+      idx = this.indexOf(target.model.id) + 1;
+    }
+    const cell = this.insertCell(idx, 'markdown', markdown, { role: 'agent', agent: t.agent, turn: t.id });
+    t.created.push(cell.model.id);
+    t.cursorId = cell.model.id;
+    this.scheduleDecorate();
+    this.scrollTo(cell);
+    return { status: 'ok', cell_id: cell.model.id };
+  }
+
+  private async toolDeleteCell(t: Turn, id: string): Promise<IToolResult> {
+    const cell = this.cellById(String(id));
+    if (!cell) {
+      return { status: 'missing' };
+    }
+    const cid = cell.model.id;
+    if (meta(cell).role === 'prompt') {
+      return { status: 'failed', note: "That cell is the researcher's request; it can't be deleted." };
+    }
+    const mine = t.created.includes(cid);
+    if (!mine) {
+      this.ensureRequest(t);
+      if (this.settings().askBefore.editMyCells !== false) {
+        const who = agentLabel(this.conn.agents, t.agent);
+        const bar = el('div', 'mate-bar mate-bar-review');
+        bar.append(el('span', 'mate-bar-text', `${who} wants to delete this cell.`));
+        const d = await this.decide(t, cell, 'header', bar, 'Delete cell', 'Keep');
+        if (!d.ok) {
+          return { status: 'declined', note: d.reason || 'they kept the cell' };
+        }
+      }
+      const idx = this.indexOf(cid);
+      const snap: IDeletedCell = {
+        id: cid,
+        index: idx,
+        type: cell.model.type === 'markdown' ? 'markdown' : 'code',
+        source: cell.model.sharedModel.getSource()
+      };
+      if (cell.model.type === 'code') {
+        const cm = (cell as CodeCell).model;
+        snap.outputs = cm.outputs.toJSON();
+        snap.count = cm.executionCount;
+      }
+      t.deleted.push(snap);
+    }
+    const idx = this.indexOf(cid);
+    if (idx >= 0) {
+      this.nb.model!.sharedModel.deleteCell(idx);
+    }
+    t.created = t.created.filter(x => x !== cid);
+    if (t.cursorId === cid) {
+      t.cursorId = t.created.length ? t.created[t.created.length - 1] : t.promptId ?? t.target ?? '';
+    }
+    this.scheduleDecorate();
+    return { status: 'ok', cell_id: cid };
+  }
+
+  private toolMoveCell(t: Turn, id: string, afterCellId: string): IToolResult {
+    const cell = this.cellById(String(id));
+    if (!cell) {
+      return { status: 'missing' };
+    }
+    const cid = cell.model.id;
+    const fromIndex = this.indexOf(cid);
+    let afterIdx = -1;
+    if (afterCellId !== '') {
+      const after = this.cellById(String(afterCellId));
+      if (!after) {
+        return { status: 'failed', note: `No cell with id ${afterCellId}; call read_notebook for ids.` };
+      }
+      afterIdx = this.indexOf(after.model.id);
+    }
+    if (fromIndex === afterIdx || (fromIndex === afterIdx + 1)) {
+      return { status: 'ok', cell_id: cid };
+    }
+    if (!t.created.includes(cid) && !t.moved.some(m => m.id === cid)) {
+      t.moved.push({ id: cid, fromIndex });
+    }
+    const toIndex = afterIdx < 0 ? 0 : fromIndex > afterIdx ? afterIdx + 1 : afterIdx;
+    this.nb.model!.sharedModel.moveCell(fromIndex, toIndex);
+    this.scheduleDecorate();
+    return { status: 'ok', cell_id: cid };
+  }
+
+  private async toolAskResearcher(
+    t: Turn,
+    question: string,
+    options: string[],
+    allowMultiple: boolean
+  ): Promise<IToolResult> {
+    if (!t.promptId && !t.target) {
+      this.ensureRequest(t);
+    }
+    const hostCell = (t.promptId && this.cellById(t.promptId)) || (t.target && this.cellById(t.target)) || null;
+    if (!hostCell) {
+      return { status: 'failed', note: 'No cell available to display the question.' };
+    }
+    await hostCell.ready;
+    return new Promise(resolve => {
+      const who = agentLabel(this.conn.agents, t.agent);
+      const bar = el('div', 'mate-bar mate-bar-question');
+      bar.setAttribute('data-lm-suppress-shortcuts', '');
+      for (const ev of ['keydown', 'focusin', 'mousedown']) {
+        bar.addEventListener(ev, e => e.stopPropagation());
+      }
+      bar.append(el('div', 'mate-question-title', `${who} asks: ${question}`));
+
+      const chips = el('div', 'mate-chips');
+      const selected = new Set<string>();
+      const done = (res: IToolResult) => {
+        bar.remove();
+        hostCell.removeClass('mate-waiting');
+        t.approvals.delete(cancel);
+        t.waiting = t.approvals.size > 0;
+        this.setTabBadge(this.turn ? (t.waiting ? 'waiting' : 'working') : null);
+        this.renderLive();
+        resolve(res);
+      };
+      const cancel = () => done({ status: 'failed', note: 'Not answered: the researcher stopped the turn.' });
+      t.approvals.add(cancel);
+      t.waiting = true;
+      hostCell.addClass('mate-waiting');
+      this.setTabBadge('waiting');
+
+      for (const rawOpt of options.slice(0, 6)) {
+        const label = String(rawOpt);
+        const chip = el('button', 'mate-choice-chip', label);
+        chip.type = 'button';
+        chip.addEventListener('click', () => {
+          if (!allowMultiple) {
+            done({ status: 'ok', answer: label });
+            return;
+          }
+          if (selected.has(label)) {
+            selected.delete(label);
+            chip.classList.remove('mate-selected');
+          } else {
+            selected.add(label);
+            chip.classList.add('mate-selected');
+          }
+        });
+        chips.append(chip);
+      }
+      bar.append(chips);
+
+      const customRow = el('div', 'mate-bar-actions');
+      const custom = el('input', 'mate-reason mate-question-input');
+      custom.placeholder = allowMultiple ? 'Optional extra instructions…' : 'Or type a custom answer and press Enter…';
+      customRow.append(custom);
+      if (allowMultiple) {
+        const sendBtn = el('button', 'mate-btn mate-btn-primary', 'Answer');
+        sendBtn.type = 'button';
+        sendBtn.addEventListener('click', () => {
+          const parts = [...selected];
+          if (custom.value.trim()) {
+            parts.push(custom.value.trim());
+          }
+          if (parts.length) {
+            done({ status: 'ok', answer: parts.join('; ') });
+          }
+        });
+        customRow.append(sendBtn);
+      } else {
+        const sendCustom = el('button', 'mate-btn', 'Send');
+        sendCustom.type = 'button';
+        sendCustom.addEventListener('click', () => {
+          if (custom.value.trim()) {
+            done({ status: 'ok', answer: custom.value.trim() });
+          }
+        });
+        customRow.append(sendCustom);
+      }
+      custom.addEventListener('keydown', e => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          const parts = [...selected];
+          if (custom.value.trim()) {
+            parts.push(custom.value.trim());
+          }
+          if (parts.length) {
+            done({ status: 'ok', answer: parts.join('; ') });
+          }
+        }
+      });
+      bar.append(customRow);
+
+      const where = t.promptId ? 'footer' : 'header';
+      const host = this.slot(hostCell, where) ?? hostCell.node;
+      if (where === 'header') {
+        host.prepend(bar);
+      } else {
+        host.append(bar);
+      }
+      this.renderLive();
+      this.scrollTo(hostCell);
+    });
+  }
+
   private toolRead(ids: string[] | undefined, outputs: boolean): IToolResult {
     let widgets = this.nb.widgets;
     if (Array.isArray(ids) && ids.length) {
@@ -971,9 +1590,8 @@ export class NotebookAgent {
     return { status: 'ok', cells };
   }
 
-  // ---- asking the researcher -----------------------------------------------------
+  // ---- asking the researcher (approvals) ---------------------------------------
 
-  /** A one-line bar in the cell's header with a question and buttons. */
   private async decide(
     t: Turn,
     cell: Cell,
@@ -1000,6 +1618,7 @@ export class NotebookAgent {
         cell.removeClass('mate-waiting');
         t.approvals.delete(cancel);
         t.waiting = t.approvals.size > 0;
+        this.setTabBadge(this.turn ? (t.waiting ? 'waiting' : 'working') : null);
         this.renderLive();
         resolve(d);
       };
@@ -1007,6 +1626,7 @@ export class NotebookAgent {
       t.approvals.add(cancel);
       t.waiting = true;
       cell.addClass('mate-waiting');
+      this.setTabBadge('waiting');
       ok.addEventListener('click', () => done({ ok: true, reason: '' }));
       skip.addEventListener('click', () => done({ ok: false, reason: reason.value.trim() }));
       reason.addEventListener('keydown', e => {
@@ -1048,6 +1668,9 @@ export class NotebookAgent {
     if (risks.length) {
       text += ` It ${risks.map(r => `${RISK[r.kind] || r.kind} (${r.detail})`).join('; ')}.`;
     }
+    if (inEditor) {
+      text += ' You can edit the code first.';
+    }
     bar.append(el('span', 'mate-bar-text', text));
     if (!inEditor) {
       const pre = el('pre', 'mate-diff');
@@ -1061,7 +1684,7 @@ export class NotebookAgent {
     return this.decide(t, cell, 'header', bar, runs ? 'Accept and run' : 'Accept', 'Reject');
   }
 
-  // ---- stop, finish, undo ------------------------------------------------------------
+  // ---- stop, finish, undo, verify ----------------------------------------------
 
   stop(): void {
     const t = this.turn;
@@ -1120,6 +1743,9 @@ export class NotebookAgent {
         model: m.model_label || m.model || undefined,
         cells: t.created.filter(id => this.indexOf(id) >= 0),
         edits: t.edits,
+        deleted: t.deleted.length ? t.deleted : undefined,
+        moved: t.moved.length ? t.moved : undefined,
+        thought: t.thought.trim() ? t.thought.trim().slice(0, 6000) : undefined,
         warnings: t.activity.filter(a => a.warn).map(a => a.title),
         error: m.status === 'error' ? String(m.error || 'unknown error') : undefined
       });
@@ -1133,7 +1759,12 @@ export class NotebookAgent {
         this.showChanged(t, tc);
       }
     }
-    const refocus = !document.activeElement || document.activeElement === document.body;
+    const backgrounded = document.visibilityState !== 'visible' || !document.hasFocus();
+    if (backgrounded) {
+      this.setTabBadge(m.status === 'error' ? 'error' : 'done');
+    } else {
+      this.setTabBadge(null);
+    }
     this.askLine.setRunning(false);
     const who = agentLabel(this.conn.agents, t.agent);
     if (m.status === 'error') {
@@ -1144,12 +1775,31 @@ export class NotebookAgent {
       Notification.info(`${who} finished without changing anything.`, { autoClose: 4000 });
     }
     this.decorateAll();
-    if (refocus && !t.target) {
-      this.askLine.focusInput();
-    }
+    this.onChanged();
     if (prompt && m.status === 'ok') {
       this.offerRename(meta(prompt).sent || '');
     }
+
+    // Drain prompt queue if finished cleanly; pause queue on error/stop so issues don't cascade
+    if (this.queue.length > 0) {
+      if (m.status === 'ok' && !this.queuePaused) {
+        const next = this.queue.shift()!;
+        this.syncQueueUI();
+        void this.ask(next.text, { ...next.opts, images: next.images });
+      } else {
+        this.queuePaused = true;
+        this.syncQueueUI();
+      }
+    }
+  }
+
+  private hasUndoableChanges(m: ICCMeta): boolean {
+    return (
+      (m.cells || []).length > 0 ||
+      Object.keys(m.edits || {}).length > 0 ||
+      (m.deleted || []).length > 0 ||
+      (m.moved || []).length > 0
+    );
   }
 
   /** After an accepted change to the cell the researcher asked about. */
@@ -1213,6 +1863,22 @@ export class NotebookAgent {
         }
       }
     });
+    for (const del of [...(m.deleted || [])].sort((a, b) => a.index - b.index)) {
+      const idx = Math.min(Math.max(0, del.index), this.nb.widgets.length);
+      const restored = this.insertCell(idx, del.type, del.source, {});
+      if (del.type === 'code' && del.outputs) {
+        const cm = (restored as CodeCell).model;
+        cm.outputs.fromJSON(del.outputs);
+        cm.executionCount = del.count ?? null;
+      }
+    }
+    for (const mv of [...(m.moved || [])].reverse()) {
+      const curIdx = this.indexOf(mv.id);
+      if (curIdx >= 0 && curIdx !== mv.fromIndex) {
+        const to = Math.min(Math.max(0, mv.fromIndex), this.nb.widgets.length - 1);
+        sm.moveCell(curIdx, to);
+      }
+    }
     for (const [id, before] of Object.entries(m.edits || {})) {
       const c = this.cellById(id);
       if (!c) {
@@ -1220,8 +1886,6 @@ export class NotebookAgent {
       }
       c.model.sharedModel.setSource(before);
       if (c.model.type === 'code') {
-        // Its outputs came from the agent's version; put back the researcher's,
-        // or clear them if this page no longer remembers what they were.
         const cm = (c as CodeCell).model;
         const snap = this.beforeEdit.get(`${m.turn}:${id}`);
         cm.outputs.clear();
@@ -1233,8 +1897,16 @@ export class NotebookAgent {
         }
       }
     }
-    setMeta(prompt, { cells: [], edits: {}, status: quiet ? m.status : 'undone' });
+    setMeta(prompt, {
+      cells: [],
+      edits: {},
+      deleted: undefined,
+      moved: undefined,
+      folded: undefined,
+      status: quiet ? m.status : 'undone'
+    });
     this.decorateAll();
+    this.onChanged();
   }
 
   retry(prompt: Cell): void {
@@ -1244,10 +1916,207 @@ export class NotebookAgent {
     const m = meta(prompt);
     const text = m.sent || prompt.model.sharedModel.getSource().trim();
     this.undo(prompt, true);
-    void this.ask(text, { fromCell: prompt, target: m.target });
+    void this.ask(text, {
+      fromCell: prompt,
+      target: m.target,
+      verify: m.kind === 'verify',
+      agentOverride: m.agent
+    });
   }
 
-  // ---- how it looks --------------------------------------------------------------
+  private reviewerFor(turnAgent: string): { id: string; label: string; cross: boolean } {
+    const other = turnAgent === 'claude' ? 'agy' : 'claude';
+    const otherInfo = agentOf(this.conn.agents, other);
+    if (otherInfo?.available) {
+      return { id: other, label: agentLabel(this.conn.agents, other), cross: true };
+    }
+    return { id: turnAgent, label: agentLabel(this.conn.agents, turnAgent), cross: false };
+  }
+
+  private verifyTurn(promptCell: Cell): void {
+    if (this.turn) {
+      return;
+    }
+    const m = meta(promptCell);
+    const rev = this.reviewerFor(m.agent || 'claude');
+    const createdIds = (m.cells || []).filter(id => this.indexOf(id) >= 0);
+    const editedIds = Object.keys(m.edits || {}).filter(id => this.indexOf(id) >= 0);
+    const attached = [...new Set([promptCell.model.id, ...createdIds, ...editedIds])];
+    const lastId = createdIds.length ? createdIds[createdIds.length - 1] : promptCell.model.id;
+    const origWho = agentLabel(this.conn.agents, m.agent || 'claude');
+    const summary = (m.sent || promptCell.model.sharedModel.getSource()).trim().split('\n')[0].slice(0, 90);
+    const reqText = `Verify ${origWho}'s turn (“${summary}”): check shapes, leakage, NaNs, eval/seed invariants, and assumptions.`;
+    void this.ask(reqText, {
+      agentOverride: rev.id,
+      afterCellId: lastId,
+      attached,
+      verify: true
+    });
+  }
+
+  // ---- folding & drawer integration --------------------------------------------
+
+  private foldableCellsOf(promptCell: Cell): string[] {
+    const m = meta(promptCell);
+    const valid = (m.cells || []).filter(id => this.indexOf(id) >= 0);
+    if (valid.length <= 1) {
+      return valid.filter(id => this.cellById(id)?.model.type === 'code');
+    }
+    const last = this.cellById(valid[valid.length - 1]);
+    // Keep the turn's concluding markdown note visible when folded so findings still read cleanly
+    if (last && last.model.type === 'markdown' && meta(last).note) {
+      return valid.slice(0, -1);
+    }
+    return valid;
+  }
+
+  toggleFold(promptCell: Cell): void {
+    const m = meta(promptCell);
+    setMeta(promptCell, { folded: !m.folded });
+    this.decorateAll();
+    this.onChanged();
+  }
+
+  hasFoldableTurns(): { any: boolean; allFolded: boolean } {
+    const prompts = this.nb.widgets.filter(w => meta(w).role === 'prompt' && this.foldableCellsOf(w).length > 0);
+    return {
+      any: prompts.length > 0,
+      allFolded: prompts.length > 0 && prompts.every(w => !!meta(w).folded)
+    };
+  }
+
+  toggleFoldAll(): void {
+    const info = this.hasFoldableTurns();
+    const targetFold = !info.allFolded;
+    for (const w of this.nb.widgets) {
+      if (meta(w).role === 'prompt' && this.foldableCellsOf(w).length > 0) {
+        setMeta(w, { folded: targetFold });
+      }
+    }
+    this.decorateAll();
+    this.onChanged();
+  }
+
+  outline(): IOutlineEntry[] {
+    const entries: IOutlineEntry[] = [];
+    for (const w of this.nb.widgets) {
+      const m = meta(w);
+      if (m.role === 'prompt') {
+        const src = (m.sent || w.model.sharedModel.getSource()).trim().split('\n')[0] || 'Request';
+        const who = agentLabel(this.conn.agents, m.agent || 'claude');
+        const state = this.requestState(w);
+        const sub =
+          state === 'working' || state === 'waiting'
+            ? `${who} · ${state}`
+            : `${m.model || who}${m.elapsed !== undefined ? ` · ${secs(m.elapsed * 1000)}` : ''}`;
+        entries.push({
+          cellId: w.model.id,
+          kind: 'turn',
+          title: src.slice(0, 72),
+          subtitle: sub,
+          state,
+          folded: !!m.folded
+        });
+      } else if (w.model.type === 'markdown' && !m.role) {
+        const line = w.model.sharedModel.getSource().trim().split('\n')[0] || '';
+        const hm = /^(#{1,4})\s+(.+)$/.exec(line);
+        if (hm) {
+          entries.push({
+            cellId: w.model.id,
+            kind: 'heading',
+            level: hm[1].length,
+            title: hm[2].trim().slice(0, 72)
+          });
+        }
+      }
+    }
+    return entries;
+  }
+
+  pins(): IPinnedItem[] {
+    const list = this.nbMeta().pins;
+    return Array.isArray(list) ? list : [];
+  }
+
+  private extractPinnable(cell: CodeCell): Omit<IPinnedItem, 'id' | 'created'> | null {
+    const outputs = cell.model.outputs.toJSON() as any[];
+    const idx = this.nb.widgets.indexOf(cell);
+    const num = cell.model.executionCount ?? idx + 1;
+    const firstLine = cell.model.sharedModel.getSource().trim().split('\n')[0] || 'output';
+    const label = `[${num}] ${firstLine.slice(0, 36)}`;
+    for (const o of outputs) {
+      const data = o.data || {};
+      for (const mime of ['image/png', 'image/jpeg', 'image/webp']) {
+        if (data[mime]) {
+          const raw = Array.isArray(data[mime]) ? data[mime].join('') : String(data[mime]);
+          return { cellId: cell.model.id, label, kind: 'image', mime, content: raw.replace(/\s+/g, '') };
+        }
+      }
+      if (data['image/svg+xml']) {
+        const svg = Array.isArray(data['image/svg+xml']) ? data['image/svg+xml'].join('') : String(data['image/svg+xml']);
+        return { cellId: cell.model.id, label, kind: 'svg', mime: 'image/svg+xml', content: svg };
+      }
+    }
+    const text = outputsText(outputs);
+    if (text && !outputs.some(o => o.output_type === 'error')) {
+      return { cellId: cell.model.id, label, kind: 'text', mime: 'text/plain', content: text.slice(0, 1200) };
+    }
+    return null;
+  }
+
+  togglePin(cell: CodeCell): void {
+    const cur = this.pins();
+    const existing = cur.findIndex(p => p.cellId === cell.model.id);
+    if (existing >= 0) {
+      const next = cur.filter((_, i) => i !== existing);
+      this.setNbMeta({ pins: next.length ? next : undefined });
+      this.updateOutputActions(cell);
+      this.onChanged();
+      return;
+    }
+    const item = this.extractPinnable(cell);
+    if (!item) {
+      return;
+    }
+    const pin: IPinnedItem = { ...item, id: UUID.uuid4().slice(0, 8), created: Date.now() };
+    this.setNbMeta({ pins: [...cur, pin] });
+    this.updateOutputActions(cell);
+    this.onChanged();
+    Notification.info('Pinned to Research Drawer (Ctrl/Cmd+Shift+L).', { autoClose: 2500 });
+  }
+
+  unpin(pinId: string): void {
+    const next = this.pins().filter(p => p.id !== pinId);
+    this.setNbMeta({ pins: next.length ? next : undefined });
+    this.decorateAll();
+    this.onChanged();
+  }
+
+  comparePin(pin: IPinnedItem): void {
+    const cell = this.cellById(pin.cellId);
+    let ref = '';
+    if (cell) {
+      const idx = this.nb.widgets.indexOf(cell);
+      const num = cell.model.type === 'code' && (cell as CodeCell).model.executionCount
+        ? (cell as CodeCell).model.executionCount
+        : idx + 1;
+      ref = `@[${num}] `;
+    }
+    if (pin.kind === 'image' && (pin.mime === 'image/png' || pin.mime === 'image/jpeg' || pin.mime === 'image/webp')) {
+      this.askLine.addImageAttachment({
+        name: `${pin.label.replace(/[^a-zA-Z0-9._-]+/g, '_')}.png`,
+        media_type: pin.mime,
+        data: pin.content
+      });
+    }
+    const cur = this.askLine.text;
+    if (ref && !cur.includes(ref.trim())) {
+      this.askLine.setText((cur ? `${cur} ` : '') + ref);
+    }
+    this.focusEnd();
+  }
+
+  // ---- how it looks ------------------------------------------------------------
 
   private scheduleDecorate(): void {
     if (this.decoratePending) {
@@ -1257,33 +2126,54 @@ export class NotebookAgent {
     requestAnimationFrame(() => {
       this.decoratePending = false;
       this.decorateAll();
+      this.onChanged();
     });
   }
 
-  /**
-   * The thread: a request and the cells its turn produced share a line in the
-   * margin, which starts at the request's bead and ends at its last cell.
-   */
   private decorateAll(): void {
     const ws = this.nb.widgets;
-    ws.forEach((c, i) => this.decorate(c, i));
+    const foldedIds = new Set<string>();
+    for (const w of ws) {
+      const m = meta(w);
+      if (m.role === 'prompt' && m.folded) {
+        for (const id of this.foldableCellsOf(w)) {
+          foldedIds.add(id);
+        }
+      }
+    }
+    ws.forEach((c, i) => this.decorate(c, i, foldedIds));
   }
 
-  private decorate(cell: Cell, i: number): void {
+  private decorate(cell: Cell, i: number, foldedIds?: Set<string>): void {
     if (i < 0) {
       return;
     }
     const ws = this.nb.widgets;
     const m = meta(cell);
     const turn = m.role ? m.turn : undefined;
-    const next = ws[i + 1] ? meta(ws[i + 1]) : null;
-    const continues = !!turn && next?.role === 'agent' && next.turn === turn;
+    // Look ahead past any folded sibling cells to see if the visible thread continues
+    let continues = false;
+    if (turn) {
+      for (let k = i + 1; k < ws.length; k++) {
+        const km = meta(ws[k]);
+        if (km.role === 'agent' && km.turn === turn) {
+          if (!foldedIds?.has(ws[k].model.id)) {
+            continues = true;
+            break;
+          }
+        } else {
+          break;
+        }
+      }
+    }
     const live = !!turn && this.turn?.id === turn;
     cell.toggleClass('mate-request', m.role === 'prompt');
+    cell.toggleClass('mate-verify-request', m.role === 'prompt' && m.kind === 'verify');
     cell.toggleClass('mate-agent', m.role === 'agent');
     cell.toggleClass('mate-thread', !!m.role);
     cell.toggleClass('mate-thread-end', !!m.role && !continues);
     cell.toggleClass('mate-thread-live', live);
+    cell.toggleClass('mate-folded-cell', !!foldedIds?.has(cell.model.id));
     cell.toggleClass('mate-target-live', !!this.turn && this.turn.target === cell.model.id && !this.turn.promptId);
     if (m.role === 'prompt') {
       this.renderRequest(cell);
@@ -1295,20 +2185,27 @@ export class NotebookAgent {
       }
     }
     if (cell.model.type === 'code') {
-      this.watchErrors(cell as CodeCell);
+      this.watchOutputs(cell as CodeCell);
       this.updateFixBar(cell as CodeCell);
+      this.updateOutputActions(cell as CodeCell);
     }
   }
 
   /** Status text for the running turn: [what, elapsed]. */
   private liveStatus(t: Turn): [string, string] {
-    const what = t.stopping
-      ? 'Stopping'
-      : t.waiting
-        ? 'Waiting for your OK'
-        : t.executing
-          ? t.live.startsWith('Looking at') ? t.live : 'Running a cell'
-          : t.live || 'Thinking';
+    let what: string;
+    if (t.stopping) {
+      what = 'Stopping';
+    } else if (t.waiting) {
+      what = 'Waiting for your answer';
+    } else if (t.executing) {
+      what = t.live.startsWith('Looking at') ? t.live : 'Running a cell';
+    } else if (t.live) {
+      what = t.live;
+    } else {
+      const snippet = latestThoughtLine(t.thought);
+      what = snippet ? `Thinking — “${snippet}”` : 'Thinking';
+    }
     return [what, t.waiting ? '' : secs(Date.now() - t.started)];
   }
 
@@ -1320,11 +2217,7 @@ export class NotebookAgent {
     }
     const [what, time] = this.liveStatus(t);
     const who = agentLabel(this.conn.agents, t.agent);
-    // The details show where the work is (the request, or the cell asked about).
-    this.askLine.setRunning(
-      true,
-      t.promptId || !t.target ? `${who} is working on your request` : `${who} is working on the cell you asked about`
-    );
+    this.askLine.setRunning(true, `${who}: ${what}${time ? `  ${time}` : ''}`);
     if (t.promptId) {
       const p = this.cellById(t.promptId);
       if (p) {
@@ -1337,7 +2230,7 @@ export class NotebookAgent {
         tc.addClass('mate-target-live');
         let bar = host.querySelector(':scope > .mate-bar-live') as HTMLElement | null;
         if (t.waiting) {
-          bar?.remove(); // the question it's waiting on says enough
+          bar?.remove();
           return;
         }
         if (!bar) {
@@ -1385,6 +2278,7 @@ export class NotebookAgent {
     const who = agentLabel(this.conn.agents, m.agent || 'claude');
     const button = (text: string, title: string, fn: () => void, cls = 'mate-link') => {
       const b = el('button', cls, text);
+      b.type = 'button';
       b.title = title;
       b.addEventListener('click', e => {
         e.stopPropagation();
@@ -1406,6 +2300,7 @@ export class NotebookAgent {
       });
     } else {
       const n = (m.cells || []).length;
+      const foldable = this.foldableCellsOf(cell);
       const desc =
         state === 'error'
           ? `${who} stopped: ${m.error || 'an error'}`
@@ -1415,28 +2310,52 @@ export class NotebookAgent {
               ? 'Undone.'
               : `${m.model || who}, ${m.elapsed !== undefined ? secs(m.elapsed * 1000) : ''}${n ? `, ${n} cell${n > 1 ? 's' : ''}` : ''}`;
       line.append(el('span', 'mate-meta-text', desc));
-      const activity = this.lastActivity.get(cell.model.id) ?? (m.warnings || []).map(w => ({ title: w, warn: true }));
-      if (activity.length) {
-        const warns = activity.filter(a => a.warn).length;
+
+      if (foldable.length > 0) {
         button(
-          `${activity.length} step${activity.length > 1 ? 's' : ''}${warns ? `, ${warns} to check` : ''}`,
-          'What it looked at along the way',
-          () => this.toggleSteps(cell, activity),
+          m.folded ? `Expand (${foldable.length} hidden)` : 'Collapse',
+          m.folded ? 'Show the intermediate cells of this turn' : 'Fold intermediate cells into this request',
+          () => this.toggleFold(cell),
+          m.folded ? 'mate-link mate-link-strong' : 'mate-link'
+        );
+      }
+
+      const activity = this.lastActivity.get(cell.model.id) ?? (m.warnings || []).map(w => ({ title: w, warn: true }));
+      const thought = m.thought || '';
+      if (activity.length || thought) {
+        const warns = activity.filter(a => a.warn).length;
+        const label = activity.length
+          ? `${activity.length} step${activity.length > 1 ? 's' : ''}${warns ? `, ${warns} to check` : ''}`
+          : 'Reasoning';
+        button(
+          label,
+          'Reasoning and what the agent checked along the way',
+          () => this.toggleSteps(cell, activity, thought),
           warns ? 'mate-link mate-warn' : 'mate-link'
         );
       }
       if (!this.turn) {
+        if (state === 'ok' && m.kind !== 'verify' && (n > 0 || Object.keys(m.edits || {}).length > 0)) {
+          const rev = this.reviewerFor(m.agent || 'claude');
+          button(
+            rev.cross ? `Verify with ${rev.label}` : 'Verify',
+            `${rev.label} independently audits shapes, leakage, NaNs, and assumptions via peek()`,
+            () => this.verifyTurn(cell)
+          );
+        }
         button('Retry', 'Undo this answer and ask again', () => this.retry(cell));
-        if (n || Object.keys(m.edits || {}).length) {
-          button('Undo', 'Remove the cells it added and restore cells it changed (variables it set stay in the kernel)', () =>
-            this.undo(cell)
+        if (this.hasUndoableChanges(m)) {
+          button(
+            'Undo',
+            'Remove cells it added and restore cells it edited, moved, or deleted (kernel variables stay)',
+            () => this.undo(cell)
           );
         }
       }
     }
   }
 
-  private toggleSteps(cell: Cell, activity: IActivity[]): void {
+  private toggleSteps(cell: Cell, activity: IActivity[], thought = ''): void {
     const host = this.slot(cell, 'footer');
     if (!host) {
       return;
@@ -1447,6 +2366,12 @@ export class NotebookAgent {
       return;
     }
     const list = el('div', 'mate-steps');
+    if (thought) {
+      const d = el('details', 'mate-step');
+      d.append(el('summary', '', 'Model reasoning'));
+      d.append(el('pre', 'mate-step-out', thought));
+      list.append(d);
+    }
     for (const a of activity) {
       if (a.code !== undefined) {
         const d = el('details', 'mate-step');
@@ -1463,12 +2388,15 @@ export class NotebookAgent {
     host.append(list);
   }
 
-  private watchErrors(cell: CodeCell): void {
+  private watchOutputs(cell: CodeCell): void {
     if (this.watched.has(cell)) {
       return;
     }
     this.watched.add(cell);
-    cell.model.outputs.changed.connect(() => this.updateFixBar(cell));
+    cell.model.outputs.changed.connect(() => {
+      this.updateFixBar(cell);
+      this.updateOutputActions(cell);
+    });
   }
 
   private updateFixBar(cell: CodeCell): void {
@@ -1493,16 +2421,53 @@ export class NotebookAgent {
     bar = el('div', 'mate-fix');
     const who = agentLabel(this.conn.agents, this.choice().agent);
     const fix = el('button', 'mate-link mate-link-strong', `Fix with ${who}`);
+    fix.type = 'button';
     fix.title = `${who} proposes a fix as a change to this cell, for you to accept`;
     fix.addEventListener('click', () => void this.ask('Fix the error in this cell.', { target: cell.model.id }));
     const ask = el('button', 'mate-link', 'Ask about it');
+    ask.type = 'button';
     ask.title = 'Ctrl/Cmd+K';
     ask.addEventListener('click', () => this.openInline(cell));
     bar.append(fix, ask);
     host.append(bar);
   }
 
-  // ---- naming --------------------------------------------------------------------
+  private updateOutputActions(cell: CodeCell): void {
+    if (cell.isDisposed) {
+      return;
+    }
+    const host = this.slot(cell, 'footer');
+    if (!host) {
+      return;
+    }
+    const outputs = cell.model.outputs.toJSON() as any[];
+    const hasErr = outputs.some(o => o.output_type === 'error');
+    const pinnable = !hasErr && this.extractPinnable(cell) !== null;
+    let bar = host.querySelector(':scope > .mate-out-actions') as HTMLElement | null;
+    if (!pinnable) {
+      bar?.remove();
+      return;
+    }
+    const isPinned = this.pins().some(p => p.cellId === cell.model.id);
+    if (!bar) {
+      bar = el('div', 'mate-out-actions');
+      host.append(bar);
+    }
+    bar.textContent = '';
+    const pinBtn = el('button', isPinned ? 'mate-link mate-link-strong' : 'mate-link', isPinned ? 'Pinned ✓' : 'Pin');
+    pinBtn.type = 'button';
+    pinBtn.title = isPinned
+      ? 'Unpin from the Research Drawer'
+      : 'Pin this plot or output into the Research Drawer (Ctrl/Cmd+Shift+L) to compare while scrolling';
+    pinBtn.addEventListener('click', () => this.togglePin(cell));
+    const askBtn = el('button', 'mate-link', 'Ask about output');
+    askBtn.type = 'button';
+    askBtn.title = 'Open an inline prompt on this cell (Ctrl/Cmd+K)';
+    askBtn.addEventListener('click', () => this.openInline(cell));
+    bar.append(pinBtn, askBtn);
+  }
+
+  // ---- naming ------------------------------------------------------------------
 
   private offerRename(text: string): void {
     if (!this.settings().suggestRename || this.renameOffered) {
@@ -1551,6 +2516,9 @@ export class NotebookAgent {
     if (this.turn) {
       this.stop();
     }
+    this.setTabBadge(null);
+    window.removeEventListener('focus', this.onWindowFocus);
+    document.removeEventListener('visibilitychange', this.onWindowFocus);
     this.closeInline(false);
     this.conn.send({ type: 'detach', nb: this.nbid });
     this.unsubscribe();
@@ -1562,8 +2530,15 @@ export class NotebookAgent {
   }
 
   private turn: Turn | null = null;
+  private queue: IQueuedPrompt[] = [];
+  private queuePaused = false;
   private inline: { line: AskLine; cellId: string } | null = null;
   private timer: number | null = null;
+  private contextReady = false;
+  private completedBadge = false;
+  private history: string[] = [];
+  private cachedVars: IVarEntry[] = [];
+  private varsCachedAt = 0;
   private ranSince = new Set<string>();
   private restarted = false;
   private decoratePending = false;
@@ -1574,5 +2549,6 @@ export class NotebookAgent {
   private beforeEdit = new Map<string, { outputs: any[]; count: number | null }>();
   private changed = new Map<string, { before: string; snap?: { outputs: any[]; count: number | null } }>();
   private lastActivity = new Map<string, IActivity[]>();
+  private onWindowFocus: () => void;
   private unsubscribe: () => void;
 }

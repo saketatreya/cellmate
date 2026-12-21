@@ -15,6 +15,10 @@ export interface IMenuOptions {
   pick(c: IChoice): void;
   /** Called for agents whose models aren't known yet (so they can be started). */
   needModels(agent: string): void;
+  /** True when this notebook has an active conversation that can be reset. */
+  hasSession?: boolean;
+  /** Start a fresh conversation in this notebook. */
+  reset?(): void;
 }
 
 export function openModelMenu(anchor: HTMLElement, o: IMenuOptions): void {
@@ -71,6 +75,12 @@ export function openModelMenu(anchor: HTMLElement, o: IMenuOptions): void {
       o.pick({ agent: c.agent, model: c.model, effort: String(args.effort) });
     }
   });
+  commands.addCommand('reset', {
+    label: 'New conversation',
+    caption: 'Start fresh in this notebook (keeps cells and kernel state)',
+    isEnabled: () => !!o.hasSession,
+    execute: () => o.reset?.()
+  });
 
   const root = menu();
   o.agents.forEach((a, i) => {
@@ -117,6 +127,11 @@ export function openModelMenu(anchor: HTMLElement, o: IMenuOptions): void {
       root.addItem({ type: 'submenu', submenu: sub });
     }
   });
+
+  if (o.reset) {
+    root.addItem({ type: 'separator' });
+    root.addItem({ command: 'reset' });
+  }
 
   root.aboutToClose.connect(() => {
     window.setTimeout(() => menus.forEach(m => m.dispose()), 0);

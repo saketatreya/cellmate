@@ -32,6 +32,9 @@ class Antigravity:
         self.session_id = session_id
         self.proc = None
         self.config: dict = {}       # the session's current model family and thinking level
+        self.defaults: dict = {}     # the session's initial default model and thinking level
+        self.model_efforts: dict = {}
+        self._custom_effort = False
         self.on_catalog = on_catalog  # called with what this agy offers, once a session is up
         self._next = 0
         self._pending: dict = {}
@@ -52,7 +55,7 @@ class Antigravity:
     async def _call(self, method, params):
         self._next += 1
         mid = self._next
-        fut = asyncio.get_event_loop().create_future()
+        fut = asyncio.get_running_loop().create_future()
         self._pending[mid] = fut
         await self._write({"jsonrpc": "2.0", "id": mid, "method": method, "params": params})
         return await fut
@@ -121,6 +124,10 @@ class Antigravity:
             text = (u.get("content") or {}).get("text")
             if text:
                 self._emit_ev({"type": "text", "text": text})
+        elif k == "agent_thought_chunk":
+            thought = (u.get("content") or {}).get("text")
+            if thought:
+                self._emit_ev({"type": "thought", "text": thought})
         elif k == "tool_call":
             self._emit_ev({"type": "break"})
             kind, title = u.get("kind"), u.get("title") or ""
@@ -174,8 +181,12 @@ class Antigravity:
                 self.session_id = r["sessionId"]
                 emit({"type": "session", "id": self.session_id})
             self._read_config(r)
+            for k in ("model", "thought_level"):
+                if k in self.config and k not in self.defaults:
+                    self.defaults[k] = self.config[k]
             cat = catalog.agy_from_session(r)
             if cat:
+                self.model_efforts = {m["id"]: list(m.get("efforts") or []) for m in cat.get("models") or []}
                 self.on_catalog(cat)
 
     def _read_config(self, r: dict):
@@ -202,17 +213,36 @@ class Antigravity:
     @property
     def model(self) -> str | None:
         m, t = self.config.get("model"), self.config.get("thought_level")
+        if m and self.model_efforts.get(m) == []:
+            return m
         return f"{m} ({t})" if m and t else m
 
-    async def turn(self, text: str, model=None, effort=None, emit=lambda ev: None) -> dict:
+    async def turn(self, text: str, model=None, effort=None, images: list | None = None,
+                   emit=lambda ev: None) -> dict:
         try:
             # Also when a warm-up start is still under way: wait for its session.
             await self.start(emit)
-            await self._configure("model", model)
-            await self._configure("thought_level", effort)
+            await self._configure("model", model or self.defaults.get("model"))
+            supported = self.model_efforts.get(self.config.get("model"))
+            if supported != []:
+                if effort:
+                    if not supported or effort in supported:
+                        await self._configure("thought_level", effort)
+                        self._custom_effort = True
+                elif self._custom_effort:
+                    reset_to = self.defaults.get("thought_level") or "high"
+                    if supported and reset_to not in supported:
+                        reset_to = "high" if "high" in supported else supported[-1]
+                    await self._configure("thought_level", reset_to)
+                    self._custom_effort = False
             self._emit, self._stopping = emit, False
+            prompt_blocks = [
+                {"type": "image", "data": img["data"], "mimeType": img["media_type"]}
+                for img in (images or [])
+            ]
+            prompt_blocks.append({"type": "text", "text": text})
             r = await self._call("session/prompt", {
-                "sessionId": self.session_id, "prompt": [{"type": "text", "text": text}]})
+                "sessionId": self.session_id, "prompt": prompt_blocks})
         except AgentError as e:
             if not self.alive():
                 self.proc = None
@@ -243,7 +273,7 @@ class Antigravity:
         def kill_if_stuck():
             if self._stopping and self._emit is not None and proc is self.proc and proc.returncode is None:
                 proc.kill()
-        asyncio.get_event_loop().call_later(15, kill_if_stuck)
+        asyncio.get_running_loop().call_later(15, kill_if_stuck)
 
     async def close(self):
         proc, self.proc = self.proc, None

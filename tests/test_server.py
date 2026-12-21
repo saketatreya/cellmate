@@ -81,7 +81,7 @@ def test_turn_round_trip(server):
     seen = asyncio.run(run_turn(info))
     assert seen["done"]["status"] == "ok", seen["done"]
     assert seen["session"] == "fake-session-1"
-    assert "TOOLS=edit_cell,peek,read_notebook,run_cell" in seen["text"]
+    assert "TOOLS=ask_researcher,delete_cell,edit_cell,insert_markdown,log_finding,move_cell,peek,read_notebook,run_cell" in seen["text"]
     assert "RESULT='[cell c0ffee00]\\n2'" in seen["text"]
     assert "researcher declined this: not now" in seen["text"]
     assert "PEEK_REFUSED=True" in seen["text"]
@@ -143,7 +143,7 @@ def test_models_come_from_the_clis(server):
 
     seen = asyncio.run(run_turn(info, hello_check=check, model="tiny", effort="low"))
     assert seen["done"]["status"] == "ok"
-    assert seen["done"]["model_label"] == "Fake 5"  # what the fake reports it ran on
+    assert seen["done"]["model_label"] == "Tiny 5"
 
 
 def test_antigravity_model_picked_while_it_is_still_starting(server):
@@ -156,5 +156,264 @@ def test_antigravity_model_picked_while_it_is_still_starting(server):
     assert seen["done"]["model_label"] == "Claude via agy, low thinking"
     agy_info = next(a for a in seen["agents"] if a["id"] == "agy")
     assert [(m["id"], m["efforts"]) for m in agy_info["models"]] == [
-        ("gemini-fake", ["low", "high"]), ("claude-via-agy", ["low"])]
+        ("gemini-fake", ["low", "high"]), ("claude-via-agy", ["low"]), ("orchestrator-fake", [])]
     assert agy_info["default"] == {"model": "gemini-fake", "effort": "high"}
+
+
+def test_antigravity_orchestrator_and_default_thinking_reset(server):
+    """Switching from a low-thinking turn to an un-suffixed Orchestrator model must
+    not send thought_level (which agy rejects), and switching back with effort=''
+    must restore the default thinking level."""
+    info, _ = server
+
+    async def flow():
+        ws = await websocket_connect(f"ws://127.0.0.1:{info['port']}/cellmate/ws?token={info['token']}")
+        await ws.read_message()  # hello
+        ws.write_message(json.dumps({"type": "attach", "nb": "orch", "path": "orch.ipynb", "sessions": {}}))
+
+        async def turn(tid, model, effort):
+            ws.write_message(json.dumps({"type": "prompt", "nb": "orch", "turn": tid, "agent": "agy",
+                                         "model": model, "effort": effort, "text": "check", "context": {}}))
+            buf = ""
+            while True:
+                m = json.loads(await asyncio.wait_for(ws.read_message(), 30))
+                if m["type"] == "text":
+                    buf += m["text"]
+                elif m["type"] == "tool":
+                    ws.write_message(json.dumps({"type": "tool_result", "nb": "orch", "call": m["call"],
+                                                 "status": "ok", "cell_id": "12345678aa", "outputs": []}))
+                elif m["type"] == "done":
+                    return m, buf
+
+        d1, t1 = await turn("t1", "gemini-fake", "low")
+        assert d1["status"] == "ok" and "CONFIG=gemini-fake/low" in t1
+        d2, t2 = await turn("t2", "orchestrator-fake", "low")
+        assert d2["status"] == "ok", d2
+        assert d2["model_label"] == "Orchestrator Fake"
+        d3, t3 = await turn("t3", "gemini-fake", "")
+        assert d3["status"] == "ok" and "CONFIG=gemini-fake/high" in t3
+        ws.close()
+
+    asyncio.run(flow())
+
+
+def test_stop_mid_turn_edit_cell_read_notebook_and_mid_session_set_model(server):
+    info, _ = server
+
+    async def flow():
+        ws = await websocket_connect(f"ws://127.0.0.1:{info['port']}/cellmate/ws?token={info['token']}")
+        await ws.read_message()  # hello
+        ws.write_message(json.dumps({"type": "attach", "nb": "editnb", "path": "e.ipynb", "sessions": {}}))
+
+        # 1) Stop a slow running tool mid-turn
+        ws.write_message(json.dumps({"type": "prompt", "nb": "editnb", "turn": "tslow", "agent": "claude",
+                                     "model": "fake", "text": "SLOW", "context": {}}))
+        while True:
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 30))
+            if m["type"] == "tool":
+                ws.write_message(json.dumps({"type": "stop", "nb": "editnb", "turn": "tslow"}))
+                ws.write_message(json.dumps({"type": "tool_result", "nb": "editnb", "call": m["call"],
+                                             "status": "interrupted", "outputs": []}))
+            elif m["type"] == "done":
+                assert m["status"] == "stopped", m
+                break
+
+        # 2) Mid-session set_model + edit_cell with researcher modification + JPEG output
+        ws.write_message(json.dumps({
+            "type": "prompt", "nb": "editnb", "turn": "tfix", "agent": "claude",
+            "model": "tiny", "target": "deadbeef99",
+            "text": "Fix the error in this cell.",
+            "context": {"attached": [{"id": "deadbeef99", "cell_type": "code", "source": "x = 1 / 0", "outputs": []}]},
+        }))
+        fix_text = ""
+        while True:
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 30))
+            if m["type"] == "text":
+                fix_text += m["text"]
+            elif m["type"] == "tool" and m["name"] == "edit_cell":
+                ws.write_message(json.dumps({
+                    "type": "tool_result", "nb": "editnb", "call": m["call"], "status": "ok",
+                    "cell_id": "deadbeef99", "edited": "x = 2 / 1\nprint('user tweaked', x)",
+                    "outputs": [{"output_type": "display_data", "data": {"image/jpeg": "/9j/4AAQ=="}},
+                                {"output_type": "stream", "name": "stdout", "text": "user tweaked 2.0\n"}],
+                }))
+            elif m["type"] == "done":
+                assert m["status"] == "ok"
+                assert m["model_label"] == "Tiny 5"
+                assert "edited your code before running it" in fix_text
+                break
+
+        # 3) read_notebook tool
+        ws.write_message(json.dumps({"type": "prompt", "nb": "editnb", "turn": "tread", "agent": "claude",
+                                     "text": "READ_NB", "context": {}}))
+        read_text = ""
+        while True:
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 30))
+            if m["type"] == "text":
+                read_text += m["text"]
+            elif m["type"] == "tool" and m["name"] == "read_notebook":
+                ws.write_message(json.dumps({
+                    "type": "tool_result", "nb": "editnb", "call": m["call"], "status": "ok",
+                    "cells": [{"id": "deadbeef99", "cell_type": "code", "source": "x = 2", "outputs": []}],
+                }))
+            elif m["type"] == "done":
+                assert m["status"] == "ok" and "[cell deadbeef]" in read_text
+                break
+        ws.close()
+
+    asyncio.run(flow())
+
+
+def test_reset_duplicate_notebook_isolation_and_scoped_agy_usage(server):
+    info, _ = server
+
+    async def flow():
+        ws = await websocket_connect(f"ws://127.0.0.1:{info['port']}/cellmate/ws?token={info['token']}")
+        await ws.read_message()  # hello
+
+        # Late sessions on second attach (defends against hello beating context.ready)
+        ws.write_message(json.dumps({"type": "attach", "nb": "nbA", "path": "orig.ipynb", "sessions": {}}))
+        ws.write_message(json.dumps({"type": "attach", "nb": "nbA", "path": "orig.ipynb",
+                                     "sessions": {"agy": "agy-fake-1"}}))
+        ws.write_message(json.dumps({"type": "prompt", "nb": "nbA", "turn": "t1", "agent": "agy",
+                                     "text": "hi", "context": {}}))
+        agy_usage_nb = None
+        while True:
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 30))
+            if m["type"] == "usage" and m.get("agent") == "agy":
+                agy_usage_nb = m.get("nb")
+            elif m["type"] == "tool":
+                ws.write_message(json.dumps({"type": "tool_result", "nb": "nbA", "call": m["call"],
+                                             "status": "ok", "cell_id": "aaaa1111", "outputs": []}))
+            elif m["type"] == "done":
+                assert m["status"] == "ok"
+                break
+        # Antigravity context usage is scoped to nbA, NOT broadcast into global hello
+        assert agy_usage_nb == "nbA"
+
+        ws2 = await websocket_connect(f"ws://127.0.0.1:{info['port']}/cellmate/ws?token={info['token']}")
+        hello2 = json.loads(await ws2.read_message())
+        assert all(u.get("agent") != "agy" for u in hello2.get("usage", []))
+        ws2.close()
+
+        # Duplicated notebook copy.ipynb opening with orig.ipynb's session ID gets isolated
+        ws.write_message(json.dumps({"type": "attach", "nb": "nbCopy", "path": "copy.ipynb",
+                                     "sessions": {"agy": "agy-fake-1"}}))
+        cleared = False
+        noticed = False
+        while not (cleared and noticed):
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 10))
+            if m.get("nb") == "nbCopy" and m["type"] == "session" and m["agent"] == "agy" and m["id"] is None:
+                cleared = True
+            if m.get("nb") == "nbCopy" and m["type"] == "notice" and "copy" in m["text"]:
+                noticed = True
+
+        # Resetting nbA clears its session and zeroes its agy context usage
+        ws.write_message(json.dumps({"type": "reset", "nb": "nbA"}))
+        got_reset_session = False
+        got_zero_usage = False
+        while not (got_reset_session and got_zero_usage):
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 10))
+            if m.get("nb") == "nbA" and m["type"] == "session" and m["agent"] == "agy" and m["id"] is None:
+                got_reset_session = True
+            if m.get("nb") == "nbA" and m["type"] == "usage" and m["agent"] == "agy" and m["context_used"] == 0:
+                got_zero_usage = True
+        ws.close()
+
+    asyncio.run(flow())
+
+
+def test_workbench_multimodal_thoughts_tools_notes_and_verify(server):
+    info, proj = server
+    (proj / "src").mkdir(exist_ok=True)
+    (proj / "src" / "model.py").write_text("class Net: pass\n")
+
+    async def flow():
+        ws = await websocket_connect(f"ws://127.0.0.1:{info['port']}/cellmate/ws?token={info['token']}")
+        hello = json.loads(await ws.read_message())
+        assert "notes" in hello and "notebooks" in hello
+
+        # Request project files list for @-mentions
+        ws.write_message(json.dumps({"type": "files"}))
+        files_msg = None
+        while files_msg is None:
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 10))
+            if m["type"] == "files":
+                files_msg = m
+        assert "src/model.py" in files_msg["files"]
+
+        ws.write_message(json.dumps({"type": "attach", "nb": "wb1", "path": "exp.ipynb", "sessions": {}}))
+        ws.write_message(json.dumps({
+            "type": "prompt",
+            "nb": "wb1",
+            "turn": "tw1",
+            "agent": "claude",
+            "text": "WORKBENCH experiment",
+            "verify": True,
+            "images": [{"media_type": "image/png", "data": "iVBORw0KGgo="}],
+            "context": {"gpu": "NVIDIA H100 — 4.0 / 80.0 GB"},
+        }))
+
+        thoughts = ""
+        text = ""
+        notes_broadcast = None
+        while True:
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 30))
+            if m["type"] == "thought":
+                thoughts += m["text"]
+            elif m["type"] == "text":
+                text += m["text"]
+            elif m["type"] == "notes":
+                notes_broadcast = m
+            elif m["type"] == "tool":
+                if m["name"] == "ask_researcher":
+                    ws.write_message(json.dumps({"type": "tool_result", "nb": "wb1", "call": m["call"],
+                                                 "status": "ok", "answer": "cosine"}))
+                else:
+                    ws.write_message(json.dumps({"type": "tool_result", "nb": "wb1", "call": m["call"],
+                                                 "status": "ok", "cell_id": "abcd1234"}))
+            elif m["type"] == "done":
+                assert m["status"] == "ok", m
+                break
+
+        assert "Inspecting kernel context" in thoughts
+        assert "IMAGES=1" in text
+        assert "Researcher answered: cosine" in text
+        assert "Markdown cell inserted" in text
+        assert "Cell moved" in text
+        assert "Cell deleted" in text
+        assert "Recorded finding in .cellmate/notes.md" in text
+        assert "VERIFY=True" in text
+        assert notes_broadcast is not None and "Cosine schedule converged 2x faster" in notes_broadcast["text"]
+        assert (proj / ".cellmate" / "notes.md").is_file()
+
+        # Also check multimodal + thinking on Antigravity
+        ws.write_message(json.dumps({
+            "type": "prompt",
+            "nb": "wb1",
+            "turn": "tw2",
+            "agent": "agy",
+            "text": "check plot",
+            "images": [{"media_type": "image/png", "data": "iVBORw0KGgo="},
+                       {"media_type": "image/jpeg", "data": "/9j/4AAQ=="}],
+            "context": {},
+        }))
+        agy_thoughts = ""
+        agy_text = ""
+        while True:
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 30))
+            if m["type"] == "thought":
+                agy_thoughts += m["text"]
+            elif m["type"] == "text":
+                agy_text += m["text"]
+            elif m["type"] == "tool":
+                ws.write_message(json.dumps({"type": "tool_result", "nb": "wb1", "call": m["call"],
+                                             "status": "ok", "cell_id": "ef001122", "outputs": []}))
+            elif m["type"] == "done":
+                assert m["status"] == "ok", m
+                break
+        assert "Checking data schema" in agy_thoughts
+        assert "IMAGES=2" in agy_text
+        ws.close()
+
+    asyncio.run(flow())

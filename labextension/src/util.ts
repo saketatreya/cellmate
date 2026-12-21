@@ -3,9 +3,41 @@ import { Cell, ICellModel } from '@jupyterlab/cells';
 
 export const KEY = 'cellmate';
 
+export interface IImageAttachment {
+  name: string;
+  media_type: 'image/png' | 'image/jpeg' | 'image/webp';
+  /** Raw base64 payload (without data:... prefix). */
+  data: string;
+}
+
+export interface IPinnedItem {
+  id: string;
+  cellId: string;
+  label: string;
+  kind: 'image' | 'svg' | 'html' | 'text';
+  mime: string;
+  content: string;
+  created: number;
+}
+
+export interface IDeletedCell {
+  id: string;
+  index: number;
+  type: 'code' | 'markdown';
+  source: string;
+  outputs?: any[];
+  count?: number | null;
+}
+
+export interface IMovedCell {
+  id: string;
+  fromIndex: number;
+}
+
 /** What cellmate keeps in a cell's metadata. */
 export interface ICCMeta {
   role?: 'prompt' | 'agent';
+  kind?: 'verify';
   agent?: string;
   model?: string;
   turn?: string;
@@ -17,16 +49,46 @@ export interface ICCMeta {
   elapsed?: number;
   cells?: string[];
   edits?: Record<string, string>;
+  deleted?: IDeletedCell[];
+  moved?: IMovedCell[];
+  folded?: boolean;
   note?: boolean;
   warnings?: string[];
+  thought?: string;
   error?: string;
 }
 
-/** Python run silently (no history, no cell) to list the kernel's variables. */
+export interface IVarEntry {
+  name: string;
+  detail: string;
+}
+
+export interface IVarsSnapshot {
+  summary: string;
+  gpu?: string;
+  vars: IVarEntry[];
+}
+
+/**
+ * Python run silently (no history, no cell) to list the kernel's variables and
+ * active GPU state without importing heavy libraries if not already loaded.
+ */
 export const VARS_CODE = `
 def __cc_vars():
-    import types
+    import sys, types
     ns = get_ipython().user_ns
+    torch = sys.modules.get("torch")
+    if torch is not None:
+        try:
+            if torch.cuda.is_available():
+                idx = torch.cuda.current_device()
+                props = torch.cuda.get_device_properties(idx)
+                alloc = torch.cuda.memory_allocated(idx) / (1024 ** 3)
+                total = props.total_memory / (1024 ** 3)
+                print(f"__GPU__: {props.name} — {alloc:.1f} / {total:.1f} GB allocated (cuda:{idx})")
+        except Exception:
+            pass
+    nn_mod = getattr(getattr(torch, "nn", None), "Module", ()) if torch is not None else ()
     hidden = {"In", "Out", "exit", "quit", "get_ipython", "open"}
     out = []
     for name, val in list(ns.items()):
@@ -36,15 +98,38 @@ def __cc_vars():
             continue
         try:
             d = type(val).__name__
-            shape = getattr(val, "shape", None)
-            if shape is not None and not callable(shape):
-                d += f" shape={tuple(shape)}"
-            elif isinstance(val, (list, tuple, dict, set, str)):
-                d += f" len={len(val)}"
-            cols = getattr(val, "columns", None)
-            if cols is not None and not callable(cols):
-                names = [str(c) for c in list(cols)[:15]]
-                d += f" columns={names}" + ("..." if len(cols) > 15 else "")
+            if nn_mod and isinstance(val, nn_mod):
+                n_params = sum(p.numel() for p in val.parameters())
+                p_str = f"{n_params / 1e6:.2f}M" if n_params >= 1e5 else f"{n_params:,}"
+                dev = next((str(p.device) for p in val.parameters()), "cpu")
+                mode = "train" if getattr(val, "training", True) else "eval"
+                d += f" ({p_str} params, {dev}, {mode})"
+            else:
+                shape = getattr(val, "shape", None)
+                if shape is not None and not callable(shape):
+                    d += f" shape={tuple(shape)}"
+                    dt = getattr(val, "dtype", None)
+                    if dt is not None and not hasattr(val, "columns"):
+                        d += f" dtype={dt}"
+                    dev = getattr(val, "device", None)
+                    if dev is not None and str(dev) not in ("cpu", ""):
+                        d += f" device={dev}"
+                    if getattr(val, "requires_grad", False) is True:
+                        d += " grad"
+                    numel = getattr(val, "numel", None)
+                    cnt = numel() if callable(numel) else getattr(val, "size", None)
+                    if isinstance(cnt, int) and 0 < cnt <= 1_000_000 and dt is not None and "float" in str(dt):
+                        if torch is not None and hasattr(torch, "is_tensor") and torch.is_tensor(val):
+                            if bool(torch.isnan(val).any()):
+                                d += " [HAS NaN!]"
+                            elif bool(torch.isinf(val).any()):
+                                d += " [HAS Inf!]"
+                elif isinstance(val, (list, tuple, dict, set, str)):
+                    d += f" len={len(val)}"
+                cols = getattr(val, "columns", None)
+                if cols is not None and not callable(cols):
+                    names = [str(c) for c in list(cols)[:15]]
+                    d += f" columns={names}" + ("..." if len(cols) > 15 else "")
         except Exception:
             d = type(val).__name__
         out.append(f"- {name}: {d}")
@@ -52,9 +137,33 @@ def __cc_vars():
             out.append("- ... (more not shown)")
             break
     print("\\n".join(out))
-__cc_vars()
-del __cc_vars
+try:
+    __cc_vars()
+finally:
+    globals().pop("__cc_vars", None)
 `;
+
+export function parseVarsOutput(raw: string): IVarsSnapshot {
+  let gpu: string | undefined;
+  const lines: string[] = [];
+  const vars: IVarEntry[] = [];
+  for (const line of (raw || '').split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      continue;
+    }
+    if (trimmed.startsWith('__GPU__:')) {
+      gpu = trimmed.slice('__GPU__:'.length).trim();
+      continue;
+    }
+    lines.push(trimmed);
+    const m = /^- ([A-Za-z_]\w*): (.+)$/.exec(trimmed);
+    if (m) {
+      vars.push({ name: m[1], detail: m[2] });
+    }
+  }
+  return { summary: lines.join('\n'), gpu, vars };
+}
 
 const STOPWORDS = new Set(
   ('a an the of in on for to and or with me my show load please can you i this that is it ' +
@@ -103,7 +212,7 @@ export function outputsText(outputs: any[]): string {
       parts.push(Array.isArray(o.text) ? o.text.join('') : o.text);
     } else if (o.output_type === 'error') {
       parts.push(`${o.ename}: ${o.evalue}`);
-    } else if (o.data?.['image/png']) {
+    } else if (o.data?.['image/png'] || o.data?.['image/jpeg'] || o.data?.['image/webp']) {
       parts.push('[figure]');
     } else if (o.data?.['text/plain']) {
       const t = o.data['text/plain'];
@@ -119,11 +228,10 @@ export function slugify(text: string): string {
   const plain = text
     .toLowerCase()
     .replace(/[\w./~-]*\/([\w-]+)\.\w+/g, ' $1 ')
-    .replace(/([\w-]+)\.(csv|tsv|json|parquet|xlsx?|txt|pkl|npy|npz|h5|nc|zarr)\b/g, ' $1 ')
+    .replace(/([\w-]+)\.(csv|tsv|json|parquet|xlsx?|txt|pkl|npy|npz|h5|nc|zarr|pt|pth|safetensors)\b/g, ' $1 ')
     .replace(/_/g, ' ');
   const words = (plain.match(/[a-z0-9]+/g) || []).filter(
     w => !STOPWORDS.has(w) && w.length > 1
   );
   return words.slice(0, 4).join('-');
 }
-

@@ -8,8 +8,11 @@ the live notebook and answers with {"type": "tool_result"}."""
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
+import json
 import logging
 import os
+from pathlib import Path
 import secrets
 import time
 
@@ -18,10 +21,13 @@ from . import outputs as out
 from . import risk
 from .agents import agy, claude_code
 from .prompts import (AGY_EXTRA, CANCELLED, CLAUDE_EXTRA, CLOSED, INTERRUPTED, SYSTEM, TARGET_NOTE,
-                      TOOL_NAMES)
+                      TOOL_NAMES, VERIFY_NOTE)
 
 log = logging.getLogger("cellmate")
 DETACHED_GRACE = 600  # keep a notebook's agents this long after its window goes away
+_SKIP_DIRS = {".git", ".venv", "venv", "env", "node_modules", "__pycache__", ".ipynb_checkpoints",
+              ".pytest_cache", ".mypy_cache", ".ruff_cache", "dist", "build", "target"}
+_ALLOWED_IMAGE_MIMES = {"image/png", "image/jpeg", "image/webp"}
 
 
 def _text(text: str, error: bool = False) -> dict:
@@ -35,6 +41,7 @@ class NotebookSession:
         hub.by_token[self.token] = self
         self.session_ids = {k: v for k, v in (sessions or {}).items() if v}
         self.agents: dict = {}
+        self.usage: dict = {}
         self.turn = None            # {"id", "agent", "stopping"}
         self.calls: dict = {}       # call id -> Future of the window's tool_result
         self.created_files: set = set()
@@ -63,11 +70,16 @@ class NotebookSession:
                 raise ValueError(f"unknown agent {name!r}")
         return self.agents[name]
 
-    def attach(self, window):
+    def attach(self, window, sessions: dict | None = None):
         self.window = window
         if self._reaper is not None:
             self._reaper.cancel()
             self._reaper = None
+        for k, v in (sessions or {}).items():
+            if v and k not in self.session_ids and k not in self.agents:
+                self.session_ids[k] = v
+        for u in self.usage.values():
+            self.send({**u, "type": "usage"})
 
     def detach(self):
         """The window went away (reload, closed tab): stop work, keep the agents
@@ -76,7 +88,7 @@ class NotebookSession:
         self._cancel_calls(CLOSED)
         if self.turn:
             asyncio.ensure_future(self.stop(self.turn["id"]))
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         self._reaper = loop.call_later(DETACHED_GRACE, lambda: asyncio.ensure_future(self.close()))
 
     async def close(self):
@@ -111,16 +123,27 @@ class NotebookSession:
         try:
             agent = self.agent(name)
             first = not agent.session_id
+            raw_text = msg.get("text", "")
             ctx = out.context_block(msg.get("context") or {}, path=self.path,
-                                    kernel_cwd=self.kernel_cwd, root=self.hub.root, first_turn=first)
-            text = f"{ctx}\n\n{msg.get('text', '')}"
+                                    kernel_cwd=self.kernel_cwd, root=self.hub.root,
+                                    first_turn=first, prompt_text=raw_text)
+            text = f"{ctx}\n\n{raw_text}"
             target = msg.get("target")
-            if target:
+            if msg.get("verify"):
+                text += VERIFY_NOTE
+            elif target:
                 text += TARGET_NOTE.format(id=str(target)[:8])
+            images = []
+            for img in (msg.get("images") or [])[:6]:
+                if isinstance(img, dict) and isinstance(img.get("data"), str) and img["data"]:
+                    mime = img.get("media_type") or out.image_mime(img["data"])
+                    if mime in _ALLOWED_IMAGE_MIMES:
+                        data = img["data"].split(",", 1)[-1] if img["data"].startswith("data:") else img["data"]
+                        images.append({"media_type": mime, "data": data.strip()})
             model = msg.get("model")
             if name == "claude" and model == "default":
                 model = None
-            res = await agent.turn(text, model=model, effort=msg.get("effort"),
+            res = await agent.turn(text, model=model, effort=msg.get("effort"), images=images,
                                    emit=lambda ev: self._on_event(tid, name, ev))
         except Exception as e:  # noqa: BLE001 - report anything to the notebook
             log.exception("turn failed")
@@ -140,8 +163,11 @@ class NotebookSession:
                 self.session_ids.pop(name, None)
             return self.send({"type": "session", "agent": name, "id": ev.get("id")})
         if ev.get("type") == "usage":
-            self.hub.usage[name] = ev
-            return self.hub.broadcast({**ev, "type": "usage"})
+            if name == "claude":
+                self.hub.usage[name] = ev
+                return self.hub.broadcast({**ev, "type": "usage"})
+            self.usage[name] = ev
+            return self.send({**ev, "type": "usage"})
         self.send({**ev, "turn": tid, "agent": name})
 
     async def stop(self, tid):
@@ -151,6 +177,26 @@ class NotebookSession:
         agent = self.agents.get(self.turn["agent"])
         if agent is not None:
             await agent.stop()
+
+    async def reset(self, agent_name: str | None = None):
+        """Forget this notebook's conversation(s) while keeping cells and kernel state."""
+        targets = (agent_name,) if agent_name in ("claude", "agy") else ("claude", "agy")
+        if self.turn and self.turn["agent"] in targets:
+            await self.stop(self.turn["id"])
+        for a in targets:
+            inst = self.agents.pop(a, None)
+            if inst is not None:
+                try:
+                    await inst.close()
+                except Exception:
+                    log.exception("closing agent on reset")
+            self.session_ids.pop(a, None)
+            self.usage.pop(a, None)
+            self.send({"type": "session", "agent": a, "id": None})
+            if a == "agy":
+                self.send({"type": "usage", "agent": "agy", "context_used": 0, "context_size": 0})
+        if len(targets) > 1:
+            self.created_files.clear()
 
     async def warm(self, name: str):
         """Start an agent ahead of the first request (agy takes a few seconds, and
@@ -172,20 +218,39 @@ class NotebookSession:
             return _text(CLOSED, True)
         if self.turn is None or self.turn["stopping"]:
             return _text(CANCELLED, True)
+        if name == "log_finding":
+            note = args.get("note")
+            if not isinstance(note, str) or not note.strip():
+                return _text("`note` must be a non-empty string", True)
+            saved = self.hub.append_finding(note.strip(), self.path)
+            self.send({"type": "activity", "turn": self.turn["id"], "agent": self.turn["agent"],
+                       "title": f"logged finding in {saved['path']}"})
+            return _text(f"Recorded finding in {saved['path']}.")
         risks, new_files = [], []
         if name in ("run_cell", "peek", "edit_cell"):
             code = args.get("code")
             if not isinstance(code, str) or not code.strip():
                 return _text("`code` must be a non-empty string", True)
-            risks, new_files = risk.check(code, self.kernel_cwd, self.created_files)
+            risks, new_files = risk.check(code, self.kernel_cwd, self.created_files,
+                                          allow_append=(name != "peek"))
             if name == "peek" and (risks or new_files):
                 why = "; ".join(r["detail"] for r in risks) or "it writes files"
                 return _text(f"peek is for read-only looks and this code changes things ({why}). "
                              "Use run_cell, which asks the researcher where needed.", True)
-        if name == "edit_cell" and not isinstance(args.get("cell_id"), str):
+        if name in ("edit_cell", "delete_cell", "move_cell") and not isinstance(args.get("cell_id"), str):
             return _text("`cell_id` must be a string", True)
+        if name == "move_cell" and not isinstance(args.get("after_cell_id"), str):
+            return _text("`after_cell_id` must be a string ('' for top of notebook)", True)
+        if name == "insert_markdown":
+            md = args.get("markdown")
+            if not isinstance(md, str) or not md.strip():
+                return _text("`markdown` must be a non-empty string", True)
+        if name == "ask_researcher":
+            q, opts = args.get("question"), args.get("options")
+            if not isinstance(q, str) or not q.strip() or not isinstance(opts, list) or not opts:
+                return _text("`question` (str) and non-empty `options` (list) are required", True)
         cid = secrets.token_hex(6)
-        fut = asyncio.get_event_loop().create_future()
+        fut = asyncio.get_running_loop().create_future()
         self.calls[cid] = fut
         self.send({"type": "tool", "turn": self.turn["id"], "call": cid, "name": name,
                    "args": args, "risk": risks})
@@ -195,7 +260,8 @@ class NotebookSession:
             self.calls.pop(cid, None)
         if res.get("status") in ("ok", "error"):
             self.created_files.update(p for p in new_files if os.path.exists(p))
-        return self._to_mcp(name, args, res)
+        res = self._to_mcp(name, args, res)
+        return res
 
     def tool_result(self, msg: dict):
         fut = self.calls.get(msg.get("call"))
@@ -218,6 +284,17 @@ class NotebookSession:
             per = 4000 if len(cells) <= 25 else 800
             text = "\n\n".join(out.cell_to_text(c, outputs=include, limit=per) for c in cells)
             return _text(out.clean_text(text or "(the notebook is empty)", 80_000))
+        if name == "ask_researcher":
+            return _text(f"Researcher answered: {res.get('answer', '')}")
+        if name == "insert_markdown":
+            cid = str(res.get("cell_id") or "")[:8]
+            return _text(f"[cell {cid}] Markdown cell inserted.")
+        if name == "delete_cell":
+            cid = str(res.get("cell_id") or args.get("cell_id") or "")[:8]
+            return _text(f"[cell {cid}] Cell deleted.")
+        if name == "move_cell":
+            cid = str(res.get("cell_id") or args.get("cell_id") or "")[:8]
+            return _text(f"[cell {cid}] Cell moved.")
         head = []
         if res.get("cell_id"):
             head.append(f"[cell {res['cell_id'][:8]}]")
@@ -235,7 +312,7 @@ class NotebookSession:
             head.append("[the code raised an error]")
         body = "\n".join(head + [text or "(no output)"])
         content = [{"type": "text", "text": body}]
-        content += [{"type": "image", "data": p, "mimeType": "image/png"} for p in pngs]
+        content += [{"type": "image", "data": p, "mimeType": out.image_mime(p)} for p in pngs]
         return {"content": content, "isError": status == "interrupted" or bool(out.error_of(outputs))}
 
 
@@ -313,7 +390,104 @@ class Hub:
     def window_opened(self, w):
         self.windows.append(w)
         w.send({"type": "hello", "root": self.root, "agents": self.agents_info(),
-                "usage": list(self.usage.values())})
+                "usage": list(self.usage.values()), "notes": self.get_notes(),
+                "notebooks": self.list_project_notebooks()})
+
+    # ---- project index & research notes -----------------------------------------
+
+    async def list_project_files(self, limit: int = 1500) -> list[str]:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "git", "-C", self.root, "ls-files", "--cached", "--others", "--exclude-standard",
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            raw, _ = await asyncio.wait_for(proc.communicate(), 3)
+            if proc.returncode == 0 and raw:
+                files = [ln for ln in raw.decode(errors="replace").splitlines()
+                         if ln and not any(part in _SKIP_DIRS for part in ln.split("/"))]
+                return sorted(files)[:limit]
+        except (OSError, asyncio.TimeoutError):
+            pass
+        found = []
+        for dirpath, dirnames, filenames in os.walk(self.root):
+            dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".venv")]
+            for fn in filenames:
+                if fn.startswith("."):
+                    continue
+                rel = os.path.relpath(os.path.join(dirpath, fn), self.root).replace(os.sep, "/")
+                found.append(rel)
+                if len(found) >= limit * 2:
+                    break
+            if len(found) >= limit * 2:
+                break
+        return sorted(found)[:limit]
+
+    def list_project_notebooks(self, limit: int = 25) -> list[dict]:
+        open_paths = {s.path for s in self.sessions.values() if s.window is not None and s.path}
+        nbs = []
+        for dirpath, dirnames, filenames in os.walk(self.root):
+            dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+            for fn in filenames:
+                if not fn.endswith(".ipynb"):
+                    continue
+                full = os.path.join(dirpath, fn)
+                try:
+                    mtime = os.path.getmtime(full)
+                except OSError:
+                    continue
+                rel = os.path.relpath(full, self.root).replace(os.sep, "/")
+                nbs.append((mtime, rel, full))
+        nbs.sort(reverse=True)
+        out_list = []
+        for mtime, rel, full in nbs[:limit]:
+            summary, count = "", 0
+            try:
+                with open(full, encoding="utf-8") as f:
+                    data = json.load(f)
+                cells = data.get("cells") or []
+                count = len(cells)
+                for c in cells:
+                    src = out._join(c.get("source")).strip()
+                    if not src:
+                        continue
+                    role = ((c.get("metadata") or {}).get("cellmate") or {}).get("role")
+                    if c.get("cell_type") == "markdown" or role == "prompt":
+                        summary = src.splitlines()[0].lstrip("# ").strip()[:90]
+                        break
+                if not summary and cells:
+                    first_src = out._join(cells[0].get("source")).strip()
+                    summary = first_src.splitlines()[0][:80] if first_src else ""
+            except (OSError, ValueError):
+                pass
+            out_list.append({"path": rel, "mtime": round(mtime, 1), "cells": count,
+                             "summary": summary, "open": rel in open_paths})
+        return out_list
+
+    def get_notes(self) -> dict:
+        rel, text = out.read_notes(self.root)
+        return {"path": rel, "text": text}
+
+    def save_notes(self, text: str) -> dict:
+        full = Path(out.notes_path(self.root))
+        rel = os.path.relpath(full, self.root).replace(os.sep, "/")
+        full.parent.mkdir(parents=True, exist_ok=True)
+        tmp = full.with_name(f".{full.name}.tmp")
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(full)
+        payload = {"path": rel, "text": text}
+        self.broadcast({"type": "notes", **payload})
+        return payload
+
+    def append_finding(self, note: str, nb_path: str = "") -> dict:
+        _, cur = out.read_notes(self.root)
+        stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+        where = f" ({nb_path})" if nb_path else ""
+        bullet = note if note.lstrip().startswith(("-", "*")) else f"- {note}"
+        entry = f"{bullet}  *[{stamp}{where}]*"
+        if not cur.strip():
+            next_text = f"# Project Research Notes\n\n{entry}\n"
+        else:
+            next_text = cur.rstrip() + f"\n{entry}\n"
+        return self.save_notes(next_text)
 
     def window_closed(self, w):
         if w in self.windows:
@@ -330,12 +504,33 @@ class Hub:
         nbid = msg.get("nb")
         s = self.sessions.get(nbid) if nbid else None
         if t == "attach":
+            path = msg.get("path", "")
+            raw_sessions = dict(msg.get("sessions") or {})
             if s is None:
-                s = self.sessions[nbid] = NotebookSession(self, nbid, msg.get("path", ""), w,
-                                                          msg.get("sessions") or {})
+                if path:
+                    for old in [x for x in self.sessions.values() if x.window is None and x.path == path]:
+                        await old.close()
+                collided = []
+                if path and raw_sessions:
+                    in_use = {
+                        (k, v)
+                        for other in self.sessions.values()
+                        if other.window is not None and other.path and other.path != path
+                        for k, v in other.session_ids.items()
+                        if v
+                    }
+                    for k, v in list(raw_sessions.items()):
+                        if v and (k, v) in in_use:
+                            raw_sessions.pop(k, None)
+                            collided.append(k)
+                s = self.sessions[nbid] = NotebookSession(self, nbid, path, w, raw_sessions)
+                for k in collided:
+                    s.send({"type": "session", "agent": k, "id": None})
+                if collided:
+                    s.send({"type": "notice", "text": "Started a fresh conversation for this copy of the notebook."})
             else:
-                s.attach(w)
-                s.path = msg.get("path", s.path)
+                s.path = path or s.path
+                s.attach(w, raw_sessions)
         elif t == "detach" and s is not None:
             await s.close()
         elif t == "path" and s is not None:
@@ -344,10 +539,21 @@ class Hub:
             await s.run_turn(msg)
         elif t == "stop" and s is not None:
             await s.stop(msg.get("turn"))
+        elif t == "reset" and s is not None:
+            await s.reset(msg.get("agent"))
         elif t == "tool_result" and s is not None:
             s.tool_result(msg)
         elif t == "warm" and s is not None:
             await s.warm(msg.get("agent") or "claude")
+        elif t == "files":
+            w.send({"type": "files", "files": await self.list_project_files()})
+        elif t == "notebooks":
+            w.send({"type": "notebooks", "notebooks": self.list_project_notebooks()})
+        elif t == "notes_get":
+            w.send({"type": "notes", **self.get_notes()})
+        elif t == "notes_save":
+            if isinstance(msg.get("text"), str):
+                self.save_notes(msg["text"])
         elif t == "focus":
             if w in self.windows:
                 self.windows.remove(w)
@@ -365,7 +571,7 @@ class Hub:
             return False
         w = self.windows[-1]
         req = secrets.token_hex(6)
-        fut = asyncio.get_event_loop().create_future()
+        fut = asyncio.get_running_loop().create_future()
         fut.window = w
         self._open_waits[req] = fut
         w.send({"type": "open", "path": path, "req": req})

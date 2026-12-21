@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""A stand-in for `claude -p --input-format stream-json ...`: for each user
-message it calls the notebook MCP tools like the real CLI would."""
-import json, sys, urllib.request
+"""A stand-in for `claude -p ...` (supports both stream-json input for server/
+and single-prompt stdin for the legacy %%claude magic)."""
+import json, re, sys, urllib.request
 
 args = sys.argv[1:]
 url = None
+is_kernel = False
 if "--mcp-config" in args:
     cfg = json.load(open(args[args.index("--mcp-config") + 1]))
-    url = cfg["mcpServers"]["notebook"]["url"]
+    servers = cfg["mcpServers"]
+    is_kernel = "kernel" in servers
+    url = (servers.get("notebook") or servers.get("kernel"))["url"]
+
 MODELS = [
     {"value": "default", "resolvedModel": "claude-fake-5", "displayName": "Default (recommended)",
      "description": "Fake 5", "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]},
@@ -18,11 +22,15 @@ MODELS = [
     {"value": "claude-old-4", "resolvedModel": "claude-old-4", "displayName": "Old 4",
      "description": "Older", "overflow": True},
 ]
+RESOLVED = {m["value"]: m["resolvedModel"] for m in MODELS}
+
 resume = args[args.index("--resume") + 1] if "--resume" in args else None
 if resume == "gone":
     print("No conversation found with session ID: gone", file=sys.stderr)
     sys.exit(1)
 session = resume or "fake-session-1"
+model_arg = args[args.index("--model") + 1] if "--model" in args else "default"
+current_model = RESOLVED.get(model_arg, model_arg)
 
 
 def out(obj):
@@ -43,22 +51,36 @@ def text(t):
     out({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": t}}})
 
 
-for line in sys.stdin:
-    m = json.loads(line)
-    if m.get("type") == "control_request":
-        resp = {"models": MODELS} if m["request"].get("subtype") == "initialize" else {}
-        out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"],
-                                                     "response": resp}})
-        continue
-    prompt = m["message"]["content"][0]["text"]
+def thought(t):
+    out({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": t}}})
+
+
+def handle_prompt(prompt: str, n_images: int = 0):
     request = prompt.split("</notebook_context>")[-1]
-    out({"type": "system", "subtype": "init", "session_id": session, "model": "claude-fake-5"})
+    out({"type": "system", "subtype": "init", "session_id": session, "model": current_model})
+    out({"type": "assistant", "message": {"model": current_model, "content": []}})
+    thought("Inspecting kernel context and invariants.\n")
     mcp("initialize", {"protocolVersion": "2025-06-18"})
-    if "SLOW" in request:
+    if is_kernel:
+        r = mcp("tools/call", {"name": "run_python", "arguments": {"code": "magic_val = 21 * 2\nprint(magic_val)"}})
+        text(f"MAGIC_RESULT={r['content'][0]['text']!r}\n")
+    elif "SLOW" in request:
         r = mcp("tools/call", {"name": "run_cell", "arguments": {"code": "import time\nfor i in range(60):\n    time.sleep(0.5)"}})
         text(f"SLOW_RESULT={r['content'][0]['text'][:200]!r}\n")
+    elif "READ_NB" in request:
+        r = mcp("tools/call", {"name": "read_notebook", "arguments": {"include_outputs": True}})
+        text(f"NB_READ={r['content'][0]['text'][:300]!r}\n")
+    elif "WORKBENCH" in request:
+        q = mcp("tools/call", {"name": "ask_researcher", "arguments": {
+            "question": "Which lr schedule?", "options": ["cosine", "constant"]}})
+        md = mcp("tools/call", {"name": "insert_markdown", "arguments": {"markdown": "## Ablation 1"}})
+        mv = mcp("tools/call", {"name": "move_cell", "arguments": {"cell_id": "c1", "after_cell_id": ""}})
+        dl = mcp("tools/call", {"name": "delete_cell", "arguments": {"cell_id": "c2"}})
+        lg = mcp("tools/call", {"name": "log_finding", "arguments": {"note": "Cosine schedule converged 2x faster"}})
+        text(f"IMAGES={n_images}\nASK={q['content'][0]['text']!r}\nMD={md['content'][0]['text']!r}\n"
+             f"MV={mv['content'][0]['text']!r}\nDL={dl['content'][0]['text']!r}\n"
+             f"LOG={lg['content'][0]['text']!r}\nVERIFY={'Peer-review request' in prompt}\n")
     elif "Fix the error" in request:
-        import re
         about = prompt.split("The researcher is asking about this cell:")[-1]
         cid = re.search(r"\[cell ([0-9a-f]{8})", about).group(1)
         text("It divides by zero; dividing by 1 instead.")
@@ -76,3 +98,24 @@ for line in sys.stdin:
              f"CONTEXT_OK={'<notebook_context>' in prompt}\n")
     out({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "unifiedWindows": {"five_hour": {"utilization": 0.42}, "seven_day": {"utilization": 0.1}}}})
     out({"type": "result", "subtype": "success", "is_error": False, "result": "ok", "session_id": session})
+
+
+if "--input-format" not in args:
+    handle_prompt(sys.stdin.read())
+    sys.exit(0)
+
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("type") == "control_request":
+        sub = m["request"].get("subtype")
+        if sub == "set_model":
+            req_m = m["request"].get("model") or "default"
+            current_model = RESOLVED.get(req_m, req_m)
+        resp = {"models": MODELS} if sub == "initialize" else {}
+        out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"],
+                                                     "response": resp}})
+        continue
+    content_blocks = m["message"]["content"]
+    text_blocks = [b["text"] for b in content_blocks if b.get("type") == "text"]
+    img_blocks = [b for b in content_blocks if b.get("type") == "image"]
+    handle_prompt("\n".join(text_blocks), len(img_blocks))

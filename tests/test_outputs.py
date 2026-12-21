@@ -49,3 +49,105 @@ def test_context_block_mentions_what_matters():
     later = out.context_block({**ctx, "restarted": False}, path="nb/a.ipynb", kernel_cwd="/p/nb",
                               root="/p", first_turn=False)
     assert "Notebook outline" not in later and "restarted" not in later
+
+
+def test_rich_html_styler_markdown_svg_plotly_and_image_mimes():
+    outputs = [
+        {
+            "output_type": "execute_result",
+            "data": {
+                "text/plain": "<pandas.io.formats.style.Styler at 0x7f00deadbeef>",
+                "text/html": "<style>#T_1 td { color: red; }</style>"
+                             "<table><tr><th>region</th><th>units</th></tr>"
+                             "<tr><td>north</td><td>3688</td></tr></table>",
+            },
+        },
+        {
+            "output_type": "display_data",
+            "data": {
+                "text/plain": "<IPython.core.display.Markdown object>",
+                "text/markdown": "**Key finding**: $p < 0.01$",
+            },
+        },
+        {
+            "output_type": "display_data",
+            "data": {
+                "text/plain": "<Figure size 600x400 with 1 Axes>",
+                "image/svg+xml": "<svg><g><text>Units Sold 2025</text></g></svg>",
+            },
+        },
+        {
+            "output_type": "display_data",
+            "data": {
+                "application/vnd.plotly.v1+json": {
+                    "layout": {"title": {"text": "Latency"}, "xaxis": {"title": "Region"}},
+                    "data": [{"type": "bar", "name": "p99", "x": ["us", "eu"]}],
+                }
+            },
+        },
+        {
+            "output_type": "display_data",
+            "data": {"image/jpeg": "/9j/4AAQSkZJRg==\n"},
+        },
+    ]
+    text, imgs = out.outputs_to_text(outputs)
+    assert "#T_1" not in text
+    assert "region\tunits\nnorth\t3688" in text
+    assert "**Key finding**: $p < 0.01$" in text
+    assert "[svg figure: Units Sold 2025]" in text
+    assert "[plotly figure: title='Latency'; x='Region'; traces=bar('p99', n=2)]" in text
+    assert imgs == ["/9j/4AAQSkZJRg=="]
+    assert out.image_mime(imgs[0]) == "image/jpeg"
+    assert out.image_mime("iVBORw0K") == "image/png"
+    assert out.image_mime("UklGRg==") == "image/webp"
+
+
+def test_multi_cell_attached_context():
+    ctx = {
+        "attached": [
+            {"id": "11111111aaaa", "cell_type": "code", "source": "a = 1", "outputs": []},
+            {"id": "22222222bbbb", "cell_type": "code", "source": "b = 2", "outputs": []},
+        ]
+    }
+    block = out.context_block(ctx, path="a.ipynb", kernel_cwd="/p", root="/p", first_turn=False)
+    assert "selected these 2 cells to ask about" in block
+    assert "[cell 11111111]" in block and "[cell 22222222]" in block
+
+
+def test_gpu_project_notes_and_referenced_notebook_digest(tmp_path):
+    import json
+
+    (tmp_path / ".cellmate").mkdir()
+    (tmp_path / ".cellmate" / "notes.md").write_text("# Notes\n- Cosine lr=3e-4 beat step decay by 1.8%\n")
+    prior = {
+        "cells": [
+            {"cell_type": "markdown", "metadata": {"cellmate": {"role": "prompt", "agent": "claude"}},
+             "source": ["Run baseline ResNet-18 on CIFAR-10"]},
+            {"cell_type": "code", "metadata": {}, "source": ["val_acc = 0.934\nprint('val_acc=', val_acc)"],
+             "outputs": [{"output_type": "stream", "name": "stdout", "text": "val_acc= 0.934\n"}]},
+        ]
+    }
+    (tmp_path / "2026-12-20-baseline.ipynb").write_text(json.dumps(prior))
+
+    ctx = {"gpu": "NVIDIA A100 — 8.2 / 80.0 GB allocated (cuda:0)", "variables": "- x: Tensor shape=(4, 4)"}
+    prompt = "Compare this run with @2026-12-20-baseline.ipynb and ignore @../outside.ipynb"
+    block = out.context_block(
+        ctx,
+        path="2026-12-21-ablation.ipynb",
+        kernel_cwd=str(tmp_path),
+        root=str(tmp_path),
+        first_turn=True,
+        prompt_text=prompt,
+    )
+    assert "GPU: NVIDIA A100" in block
+    assert "<project_research_notes path='.cellmate/notes.md'>" in block
+    assert "Cosine lr=3e-4" in block
+    assert "<referenced_notebook path='2026-12-20-baseline.ipynb'>" in block
+    assert "val_acc= 0.934" in block
+    assert "outside.ipynb" not in block
+
+    # If RESEARCH.md exists at root, it takes precedence over .cellmate/notes.md
+    (tmp_path / "RESEARCH.md").write_text("# Root Research\n- FlashAttention-2 enabled\n")
+    block2 = out.context_block(ctx, path="a.ipynb", kernel_cwd=str(tmp_path), root=str(tmp_path), first_turn=True)
+    assert "<project_research_notes path='RESEARCH.md'>" in block2
+    assert "FlashAttention-2" in block2

@@ -84,10 +84,16 @@ class ClaudeCode:
 
     # ---- turns ---------------------------------------------------------------
 
-    async def turn(self, text: str, model=None, effort=None, emit=lambda ev: None) -> dict:
+    async def turn(self, text: str, model=None, effort=None, images: list | None = None,
+                   emit=lambda ev: None) -> dict:
         model, effort = model or None, effort or None
         if self.alive() and effort != self.effort:
             await self.close(keep_config=True)  # effort is fixed per process
+        content = [
+            {"type": "image", "source": {"type": "base64", "media_type": img["media_type"], "data": img["data"]}}
+            for img in (images or [])
+        ]
+        content.append({"type": "text", "text": text})
         for attempt in range(2):
             if not self.alive():
                 await self._spawn(model, effort, self.session_id)
@@ -97,8 +103,7 @@ class ClaudeCode:
                 self.model = model
             self._stopping, self._in_turn = False, True
             try:
-                await self._send({"type": "user", "message": {
-                    "role": "user", "content": [{"type": "text", "text": text}]}})
+                await self._send({"type": "user", "message": {"role": "user", "content": content}})
                 res = await self._read_turn(emit)
             except (BrokenPipeError, ConnectionResetError):
                 res = {"status": "error", "error": "claude exited", "died": True, "started": False}
@@ -124,6 +129,7 @@ class ClaudeCode:
 
     async def _read_turn(self, emit) -> dict:
         started = False
+        streamed_thought = False
         while True:
             line = await self.proc.stdout.readline()
             if not line:
@@ -143,15 +149,26 @@ class ClaudeCode:
                 started = True
                 e = m.get("event") or {}
                 et = e.get("type")
-                if et == "content_block_delta" and (e.get("delta") or {}).get("type") == "text_delta":
-                    emit({"type": "text", "text": e["delta"]["text"]})
+                delta = e.get("delta") or {}
+                if et == "content_block_delta":
+                    dtype = delta.get("type")
+                    if dtype == "text_delta":
+                        emit({"type": "text", "text": delta["text"]})
+                    elif dtype == "thinking_delta" and delta.get("thinking"):
+                        streamed_thought = True
+                        emit({"type": "thought", "text": delta["thinking"]})
                 elif et == "content_block_start" and (e.get("content_block") or {}).get("type") == "tool_use":
                     emit({"type": "break"})
                 elif et == "message_stop":
                     emit({"type": "text", "text": "\n\n"})
             elif t == "assistant":
-                for b in (m.get("message") or {}).get("content") or []:
-                    if b.get("type") == "tool_use" and not b.get("name", "").startswith("mcp__notebook__"):
+                msg = m.get("message") or {}
+                if msg.get("model"):
+                    self.current_model = msg["model"]
+                for b in msg.get("content") or []:
+                    if b.get("type") == "thinking" and not streamed_thought and b.get("thinking"):
+                        emit({"type": "thought", "text": b["thinking"]})
+                    elif b.get("type") == "tool_use" and not b.get("name", "").startswith("mcp__notebook__"):
                         emit({"type": "activity", "title": self._describe(b.get("name"), b.get("input") or {})})
             elif t == "rate_limit_event":
                 info = m.get("rate_limit_info") or {}
@@ -206,7 +223,7 @@ class ClaudeCode:
         def kill_if_stuck():
             if self._in_turn and self._stopping and proc is self.proc and proc.returncode is None:
                 proc.kill()  # the turn didn't end: the next one resumes in a new process
-        asyncio.get_event_loop().call_later(10, kill_if_stuck)
+        asyncio.get_running_loop().call_later(10, kill_if_stuck)
 
     async def close(self, keep_config: bool = False):
         proc, self.proc = self.proc, None

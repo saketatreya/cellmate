@@ -1,0 +1,121 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { agentLabel, agentOf, effortsOf, modelName, modelOf } from '../lib/catalog.js';
+import { lineDiff } from '../lib/diff.js';
+import { activeMentionQuery, extractCellReferences, filterMentions } from '../lib/mentions.js';
+import { KEY, meta, outputsText, parseVarsOutput, setMeta, slugify } from '../lib/util.js';
+
+const AGENTS = [
+  {
+    id: 'claude',
+    label: 'Claude',
+    available: true,
+    models: [
+      { id: 'default', label: 'Default (Opus 5.5)', description: '', efforts: ['low', 'medium', 'high'], more: false, resolved: 'claude-opus-5-5' },
+      { id: 'sonnet', label: 'Sonnet 5.5', description: 'Fast', efforts: ['low', 'medium'], more: false, resolved: 'claude-sonnet-5-5' }
+    ],
+    default: { model: 'default', effort: '' },
+    effort_label: 'Effort'
+  },
+  {
+    id: 'agy',
+    label: 'Antigravity',
+    available: true,
+    models: [
+      { id: 'gemini-4-neon', label: 'Gemini Neon', description: '', efforts: ['low', 'high'], more: false },
+      { id: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)', description: '', efforts: [], more: false }
+    ],
+    default: { model: 'gemini-4-neon', effort: 'high' },
+    effort_label: 'Thinking'
+  }
+];
+
+test('catalog helpers resolve defaults, short names, and no-effort models', () => {
+  assert.equal(agentOf(AGENTS, 'claude')?.label, 'Claude');
+  assert.equal(agentLabel([], 'agy'), 'Antigravity');
+  assert.equal(modelName(AGENTS, { agent: 'claude', model: '', effort: '' }), 'Opus 5.5');
+  assert.equal(modelName(AGENTS, { agent: 'claude', model: 'sonnet', effort: 'low' }), 'Sonnet 5.5');
+  assert.equal(modelName(AGENTS, { agent: 'claude', model: 'custom-id', effort: '' }), 'custom-id');
+  assert.deepEqual(effortsOf(AGENTS, { agent: 'agy', model: 'gemini-pro-orchestrator-neon', effort: '' }), []);
+  assert.equal(modelOf(AGENTS, { agent: 'agy', model: '', effort: '' })?.id, 'gemini-4-neon');
+});
+
+test('lineDiff computes minimal unified operations and handles large inputs', () => {
+  const d = lineDiff('a = 1\nb = 2\nc = 3', 'a = 1\nb = 20\nc = 3\nd = 4');
+  assert.deepEqual(d, [
+    { op: ' ', text: 'a = 1' },
+    { op: '-', text: 'b = 2' },
+    { op: '+', text: 'b = 20' },
+    { op: ' ', text: 'c = 3' },
+    { op: '+', text: 'd = 4' }
+  ]);
+  const big = Array.from({ length: 600 }, (_, i) => `line ${i}`).join('\n');
+  const fallback = lineDiff(big, big + '\nextra');
+  assert.equal(fallback[0].op, '-');
+  assert.equal(fallback[fallback.length - 1].op, '+');
+});
+
+test('slugify, outputsText, and cell metadata helpers', () => {
+  assert.equal(slugify('Load data/sales_2025.csv and plot revenue by region'), 'sales-2025-revenue-region');
+  assert.equal(slugify('please fix the error in this cell'), '');
+
+  const out = outputsText([
+    { output_type: 'stream', name: 'stdout', text: ['hello ', 'world'] },
+    { output_type: 'display_data', data: { 'image/png': 'abc' } },
+    { output_type: 'execute_result', data: { 'text/plain': '42' } },
+    { output_type: 'error', ename: 'KeyError', evalue: "'x'" }
+  ]);
+  assert.equal(out, "hello world\n[figure]\n42\nKeyError: 'x'");
+  assert.ok(outputsText([{ output_type: 'stream', text: 'a'.repeat(4000) }]).endsWith('…'));
+
+  const store = new Map();
+  const fakeCell = {
+    model: {
+      getMetadata: k => store.get(k),
+      setMetadata: (k, v) => store.set(k, v)
+    }
+  };
+  setMeta(fakeCell, { role: 'prompt', agent: 'claude', error: 'bad' });
+  assert.deepEqual(meta(fakeCell), { role: 'prompt', agent: 'claude', error: 'bad' });
+  setMeta(fakeCell, { error: undefined, status: 'ok' });
+  assert.deepEqual(store.get(KEY), { role: 'prompt', agent: 'claude', status: 'ok' });
+});
+
+test('parseVarsOutput extracts GPU memory and structured ML variables', () => {
+  const raw = [
+    '__GPU__: NVIDIA H100 — 14.2 / 80.0 GB allocated (cuda:0)',
+    '- model: Transformer (124.40M params, cuda:0, train)',
+    '- logits: Tensor shape=(32, 50257) dtype=torch.float16 device=cuda:0 [HAS NaN!]',
+    '- train_df: DataFrame shape=(50000, 8) columns=[\'id\', \'text\']'
+  ].join('\n');
+  const parsed = parseVarsOutput(raw);
+  assert.equal(parsed.gpu, 'NVIDIA H100 — 14.2 / 80.0 GB allocated (cuda:0)');
+  assert.equal(parsed.vars.length, 3);
+  assert.equal(parsed.vars[0].name, 'model');
+  assert.ok(parsed.vars[1].detail.includes('[HAS NaN!]'));
+  assert.ok(!parsed.summary.includes('__GPU__:'));
+});
+
+test('@-mention query detection, candidate ranking, and cell reference extraction', () => {
+  assert.deepEqual(activeMentionQuery('Compare @tra with baseline', 12), {
+    start: 8,
+    end: 12,
+    query: 'tra'
+  });
+  assert.equal(activeMentionQuery('email user@example.com', 22), null);
+
+  const cands = [
+    { kind: 'var', token: 'train_loss', label: 'train_loss', detail: 'Tensor shape=(100,)' },
+    { kind: 'file', token: 'src/trainer.py', label: 'src/trainer.py', detail: 'project file' },
+    { kind: 'notebook', token: '2026-12-20-baseline.ipynb', label: '2026-12-20-baseline.ipynb', detail: 'prior notebook' },
+    { kind: 'cell', token: '[4]', label: 'cell [4]', detail: 'fig, ax = plt.subplots()' }
+  ];
+  const ranked = filterMentions(cands, 'tra');
+  assert.equal(ranked[0].token, 'train_loss');
+  assert.equal(ranked[1].token, 'src/trainer.py');
+
+  const refs = extractCellReferences('Check @[4] against @[12] and @cell[deadbeef]');
+  assert.deepEqual(refs.numbers, [4, 12]);
+  assert.deepEqual(refs.ids, ['deadbeef']);
+});

@@ -2,33 +2,29 @@
  * Where the researcher asks: the line at the end of the notebook ("the next
  * step"), or the same line opened on a cell with Ctrl/Cmd+K ("this cell").
  *
- * It lives inside the notebook's DOM, so it keeps its keys and focus to itself:
- * otherwise command-mode shortcuts (A, B, D D…) would fire while typing, and the
- * notebook would hand focus back to the active cell.
+ * Supports pasting/dropping images (equations, reference plots), @-mention
+ * autocomplete (@variable, @[cell], @file, @notebook), and non-blocking prompt
+ * queueing while a long experiment cell is running.
  */
 import { Widget } from '@lumino/widgets';
 
+import { IMentionCandidate, IMentionQuery, MentionPopup, activeMentionQuery, filterMentions } from './mentions';
+import { IImageAttachment, el } from './util';
+
 export interface IAskHandlers {
-  submit(text: string): void;
+  submit(text: string, images: IImageAttachment[]): void;
   stop(): void;
   openMenu(anchor: HTMLElement): void;
   /** Escape, or ArrowUp in an empty line: back to the notebook. */
   leave(how: 'escape' | 'up'): void;
+  /** Candidates for `@` autocomplete (kernel variables, cells, project files). */
+  mentions?(): Promise<IMentionCandidate[]> | IMentionCandidate[];
 }
 
-function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls = '', text = ''): HTMLElementTagNameMap[K] {
-  const e = document.createElement(tag);
-  if (cls) {
-    e.className = cls;
-  }
-  if (text) {
-    e.textContent = text;
-  }
-  return e;
-}
+const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 
 export class AskLine extends Widget {
-  constructor(private h: IAskHandlers, readonly where: 'end' | 'cell') {
+  constructor(private h: IAskHandlers, readonly where: 'end' | 'cell', private history: string[] = []) {
     super();
     this.addClass('mate-ask');
     this.addClass(where === 'end' ? 'mate-ask-end' : 'mate-ask-cell');
@@ -38,8 +34,24 @@ export class AskLine extends Widget {
       n.addEventListener(ev, e => e.stopPropagation());
     }
 
+    this.liveRow = el('div', 'mate-ask-live');
+    this.liveRow.hidden = true;
+    this.liveDot = el('span', 'mate-live-dot');
+    this.working = el('span', 'mate-ask-working');
+    this.stopBtn = el('button', 'mate-stop', 'Stop');
+    this.stopBtn.type = 'button';
+    this.stopBtn.title = 'Stop the agent and interrupt its running cell';
+    this.liveRow.append(this.liveDot, this.working, this.stopBtn);
+
+    this.queueBox = el('div', 'mate-queue');
+    this.queueBox.hidden = true;
+
+    this.attachmentsRow = el('div', 'mate-ask-attachments');
+    this.attachmentsRow.hidden = true;
+
     this.bead = el('span', 'mate-bead');
     this.bead.setAttribute('aria-hidden', 'true');
+    this.box = el('div', 'mate-ask-box');
     this.input = el('textarea', 'mate-ask-input');
     this.input.rows = 1;
     this.input.spellcheck = true;
@@ -49,16 +61,43 @@ export class AskLine extends Widget {
     this.chipText = el('span', 'mate-chip-model');
     this.chipEffort = el('span', 'mate-chip-effort');
     this.chip.append(this.chipText, this.chipEffort, caret());
-    this.stopBtn = el('button', 'mate-stop', 'Stop');
-    this.stopBtn.type = 'button';
-    this.stopBtn.title = 'Stop the agent and interrupt its running cell';
-    this.working = el('span', 'mate-ask-working');
-    n.append(this.bead, this.input, this.working, this.chip, this.stopBtn);
+
+    this.popup = new MentionPopup(item => this.applyMention(item));
+    this.box.append(this.attachmentsRow, this.input, this.chip, this.popup.node);
+    n.append(this.liveRow, this.queueBox, this.bead, this.box);
 
     this.input.addEventListener('keydown', e => this.onKey(e));
-    this.input.addEventListener('input', () => this.autosize());
+    this.input.addEventListener('input', () => {
+      this.autosize();
+      void this.refreshMentions();
+    });
+    this.input.addEventListener('click', () => void this.refreshMentions());
     this.input.addEventListener('focus', () => n.classList.add('mate-focus'));
-    this.input.addEventListener('blur', () => n.classList.remove('mate-focus'));
+    this.input.addEventListener('blur', () => {
+      n.classList.remove('mate-focus');
+      window.setTimeout(() => this.popup.hide(), 120);
+    });
+    this.input.addEventListener('paste', e => this.onPaste(e));
+    n.addEventListener('dragover', e => {
+      if (e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files')) {
+        e.preventDefault();
+        n.classList.add('mate-dragover');
+      }
+    });
+    n.addEventListener('dragleave', () => n.classList.remove('mate-dragover'));
+    n.addEventListener('drop', e => {
+      n.classList.remove('mate-dragover');
+      const files = e.dataTransfer?.files;
+      if (files && files.length) {
+        const imgs = Array.from(files).filter(f => ALLOWED_IMAGE_TYPES.has(f.type));
+        if (imgs.length) {
+          e.preventDefault();
+          e.stopPropagation();
+          imgs.forEach(f => this.addImageFile(f));
+        }
+      }
+    });
+
     this.chip.addEventListener('click', () => this.h.openMenu(this.chip));
     this.stopBtn.addEventListener('click', () => this.h.stop());
     this.setRunning(false);
@@ -72,15 +111,51 @@ export class AskLine extends Widget {
     this.updatePlaceholder();
   }
 
-  /** While a turn runs, the line shows what's happening and offers Stop. */
+  /**
+   * While a turn runs, a slim live bar above the input shows status + Stop,
+   * while the input stays editable so the researcher can queue follow-up steps.
+   */
   setRunning(running: boolean, status = ''): void {
     this.running = running;
     this.node.classList.toggle('mate-running', running);
-    this.input.disabled = running;
-    this.stopBtn.hidden = !running;
-    this.chip.hidden = running;
+    this.liveRow.hidden = !running;
     this.working.textContent = running ? status : '';
     this.updatePlaceholder();
+  }
+
+  setSelectedCount(count: number): void {
+    this.selectedCount = count;
+    this.updatePlaceholder();
+  }
+
+  /** Render queued follow-up prompts waiting on the running turn. */
+  renderQueue(
+    items: { text: string; images: number }[],
+    paused: boolean,
+    actions: { runNow: (i: number) => void; edit: (i: number) => void; remove: (i: number) => void }
+  ): void {
+    this.queueBox.textContent = '';
+    this.queueBox.hidden = items.length === 0;
+    items.forEach((q, idx) => {
+      const row = el('div', 'mate-queue-item');
+      const tag = el('span', 'mate-queue-tag', paused && idx === 0 ? 'Paused' : `Queued #${idx + 1}`);
+      const body = el('span', 'mate-queue-text', q.text + (q.images ? ` (${q.images} image${q.images > 1 ? 's' : ''})` : ''));
+      row.append(tag, body);
+      if (paused && idx === 0) {
+        const run = el('button', 'mate-link mate-link-strong', 'Send now');
+        run.type = 'button';
+        run.addEventListener('click', () => actions.runNow(idx));
+        row.append(run);
+      }
+      const edit = el('button', 'mate-link', 'Edit');
+      edit.type = 'button';
+      edit.addEventListener('click', () => actions.edit(idx));
+      const rm = el('button', 'mate-link', 'Remove');
+      rm.type = 'button';
+      rm.addEventListener('click', () => actions.remove(idx));
+      row.append(edit, rm);
+      this.queueBox.append(row);
+    });
   }
 
   focusInput(): void {
@@ -96,26 +171,170 @@ export class AskLine extends Widget {
     this.autosize();
   }
 
+  get images(): IImageAttachment[] {
+    return [...this.attachedImages];
+  }
+
+  setImages(imgs: IImageAttachment[]): void {
+    this.attachedImages = [...imgs];
+    this.renderAttachments();
+  }
+
+  addImageAttachment(img: IImageAttachment): void {
+    if (this.attachedImages.length >= 6) {
+      return;
+    }
+    this.attachedImages.push(img);
+    this.renderAttachments();
+  }
+
+  private addImageFile(file: File): void {
+    if (!ALLOWED_IMAGE_TYPES.has(file.type) || this.attachedImages.length >= 6) {
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const comma = result.indexOf(',');
+      if (comma < 0) {
+        return;
+      }
+      const ext = file.type === 'image/jpeg' ? 'jpg' : file.type === 'image/webp' ? 'webp' : 'png';
+      const name = file.name && file.name !== 'image.png' ? file.name : `paste-${this.attachedImages.length + 1}.${ext}`;
+      this.addImageAttachment({
+        name,
+        media_type: file.type as IImageAttachment['media_type'],
+        data: result.slice(comma + 1)
+      });
+    };
+    reader.readAsDataURL(file);
+  }
+
+  private onPaste(e: ClipboardEvent): void {
+    const items = e.clipboardData?.items;
+    if (!items) {
+      return;
+    }
+    let handledImage = false;
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it.kind === 'file' && ALLOWED_IMAGE_TYPES.has(it.type)) {
+        const f = it.getAsFile();
+        if (f) {
+          this.addImageFile(f);
+          handledImage = true;
+        }
+      }
+    }
+    if (handledImage && !e.clipboardData?.getData('text/plain')) {
+      e.preventDefault();
+    }
+  }
+
+  private renderAttachments(): void {
+    this.attachmentsRow.textContent = '';
+    this.attachmentsRow.hidden = this.attachedImages.length === 0;
+    this.attachedImages.forEach((img, idx) => {
+      const pill = el('span', 'mate-attachment-pill');
+      const thumb = document.createElement('img');
+      thumb.className = 'mate-attachment-thumb';
+      thumb.src = `data:${img.media_type};base64,${img.data}`;
+      thumb.alt = img.name;
+      const lbl = el('span', 'mate-attachment-name', img.name);
+      const rm = el('button', 'mate-attachment-rm', '×');
+      rm.type = 'button';
+      rm.title = 'Remove image';
+      rm.addEventListener('click', () => {
+        this.attachedImages.splice(idx, 1);
+        this.renderAttachments();
+      });
+      pill.append(thumb, lbl, rm);
+      this.attachmentsRow.append(pill);
+    });
+  }
+
+  private async refreshMentions(): Promise<void> {
+    if (!this.h.mentions) {
+      return;
+    }
+    const cursor = this.input.selectionStart ?? this.input.value.length;
+    const mq = activeMentionQuery(this.input.value, cursor);
+    if (!mq) {
+      this.mentionQuery = null;
+      this.popup.hide();
+      return;
+    }
+    this.mentionQuery = mq;
+    const reqId = ++this.mentionSeq;
+    const all = await this.h.mentions();
+    if (reqId !== this.mentionSeq || !this.mentionQuery) {
+      return;
+    }
+    this.popup.show(filterMentions(all, mq.query, 8));
+  }
+
+  private applyMention(item: IMentionCandidate): void {
+    const mq = this.mentionQuery;
+    if (!mq) {
+      return;
+    }
+    const val = this.input.value;
+    const insert = `@${item.token} `;
+    this.input.value = val.slice(0, mq.start) + insert + val.slice(mq.end);
+    const pos = mq.start + insert.length;
+    this.input.setSelectionRange(pos, pos);
+    this.mentionQuery = null;
+    this.autosize();
+    this.input.focus();
+  }
+
   private updatePlaceholder(): void {
     if (this.running) {
-      this.input.placeholder = '';
+      this.input.placeholder = `Queue the next step while ${this.agentLabel} works (Enter to queue, @ to mention)`;
     } else if (this.where === 'end') {
-      this.input.placeholder = `Ask ${this.agentLabel} for the next step`;
+      this.input.placeholder = `Ask ${this.agentLabel} for the next step (@ to mention files/vars, paste images)`;
+    } else if (this.selectedCount > 1) {
+      this.input.placeholder = `Ask ${this.agentLabel} about these ${this.selectedCount} selected cells`;
     } else {
       this.input.placeholder = `Ask ${this.agentLabel} to change this cell, explain it, or build on it`;
     }
   }
 
   private onKey(e: KeyboardEvent): void {
+    if (this.popup.handleKey(e)) {
+      return;
+    }
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       const text = this.input.value.trim();
-      if (text && !this.running) {
-        this.h.submit(text);
+      if (text || this.attachedImages.length) {
+        this.historyIndex = -1;
+        this.draft = '';
+        const imgs = this.images;
+        this.h.submit(text || 'Analyze the attached image.', imgs);
       }
     } else if (e.key === 'Escape') {
       e.preventDefault();
       this.h.leave('escape');
+    } else if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown') && this.history.length) {
+      e.preventDefault();
+      if (e.key === 'ArrowUp') {
+        if (this.historyIndex === -1) {
+          this.draft = this.input.value;
+          this.historyIndex = this.history.length - 1;
+        } else if (this.historyIndex > 0) {
+          this.historyIndex--;
+        }
+        this.setText(this.history[this.historyIndex]);
+      } else if (this.historyIndex !== -1) {
+        if (this.historyIndex < this.history.length - 1) {
+          this.historyIndex++;
+          this.setText(this.history[this.historyIndex]);
+        } else {
+          this.historyIndex = -1;
+          this.setText(this.draft);
+        }
+      }
     } else if (e.key === 'ArrowUp' && !this.input.value) {
       e.preventDefault();
       this.h.leave('up');
@@ -129,7 +348,19 @@ export class AskLine extends Widget {
 
   private agentLabel = 'Claude';
   private running = false;
+  private selectedCount = 1;
+  private historyIndex = -1;
+  private draft = '';
+  private attachedImages: IImageAttachment[] = [];
+  private mentionQuery: IMentionQuery | null = null;
+  private mentionSeq = 0;
+  private popup: MentionPopup;
+  private liveRow: HTMLDivElement;
+  private liveDot: HTMLSpanElement;
+  private queueBox: HTMLDivElement;
+  private attachmentsRow: HTMLDivElement;
   private bead: HTMLSpanElement;
+  private box: HTMLDivElement;
   private input: HTMLTextAreaElement;
   private chip: HTMLButtonElement;
   private chipText: HTMLSpanElement;

@@ -2,6 +2,7 @@
 event stream into a common set of events, passed to emit():
 
     {"type": "text", "text": ...}            assistant text (becomes a note cell)
+    {"type": "thought", "text": ...}         model reasoning / thinking chunk
     {"type": "break"}                         a tool call starts: end the current note
     {"type": "activity", "title": ..., "warn": bool}   a built-in tool (read a file ...)
     {"type": "session", "id": ...}            conversation id, saved in the notebook

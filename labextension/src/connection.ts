@@ -5,16 +5,26 @@
 import { URLExt } from '@jupyterlab/coreutils';
 import { ServerConnection } from '@jupyterlab/services';
 
+import { IAgentInfo } from './catalog';
 
 export type Msg = { type: string; [key: string]: any };
 type Handler = (m: Msg) => void;
 
-import { IAgentInfo } from './catalog';
+export interface IProjectNotebook {
+  path: string;
+  mtime: number;
+  cells: number;
+  summary: string;
+  open: boolean;
+}
 
 export class Connection {
   agents: IAgentInfo[] = [];
   usage: Record<string, Msg> = {};
   root = '';
+  files: string[] = [];
+  notebooks: IProjectNotebook[] = [];
+  notes: { path: string; text: string } = { path: '.cellmate/notes.md', text: '' };
 
   constructor() {
     this.connect();
@@ -33,13 +43,41 @@ export class Connection {
     return true;
   }
 
+  /** Ask the server for project files (cached briefly for fast @-mentions). */
+  requestFiles(force = false): Promise<string[]> {
+    const now = Date.now();
+    if (!force && this.files.length && now - this.filesAt < 15000) {
+      return Promise.resolve(this.files);
+    }
+    if (!this.connected) {
+      return Promise.resolve(this.files);
+    }
+    return new Promise(resolve => {
+      const timer = window.setTimeout(() => resolve(this.files), 1500);
+      this.fileWaiters.push(list => {
+        window.clearTimeout(timer);
+        resolve(list);
+      });
+      this.send({ type: 'files' });
+    });
+  }
+
   /** Messages for one notebook; returns an unsubscribe function. */
   onNotebook(nb: string, h: Handler): () => void {
     this.nbHandlers.set(nb, h);
-    return () => this.nbHandlers.delete(nb);
+    return () => {
+      this.nbHandlers.delete(nb);
+      this.nbUsage.delete(nb);
+    };
   }
 
-  /** Window-wide messages (hello, agents, usage, open) and connection changes. */
+  /** Combined global usage (Claude rate limits) + a specific notebook's usage (Antigravity context). */
+  usageFor(nb?: string): Record<string, Msg> {
+    const local = nb ? this.nbUsage.get(nb) : undefined;
+    return local ? { ...this.usage, ...local } : { ...this.usage };
+  }
+
+  /** Window-wide messages (hello, agents, usage, notes, notebooks, open) and connection changes. */
   onGlobal(h: Handler): void {
     this.globalHandlers.push(h);
   }
@@ -68,10 +106,39 @@ export class Connection {
         for (const u of m.usage || []) {
           this.usage[u.agent] = u;
         }
+        if (m.notes) {
+          this.notes = { path: m.notes.path || '.cellmate/notes.md', text: m.notes.text ?? '' };
+        }
+        if (Array.isArray(m.notebooks)) {
+          this.notebooks = m.notebooks;
+        }
       } else if (m.type === 'agents') {
         this.agents = m.agents || [];
+      } else if (m.type === 'files') {
+        this.files = m.files || [];
+        this.filesAt = Date.now();
+        while (this.fileWaiters.length) {
+          this.fileWaiters.shift()!(this.files);
+        }
+      } else if (m.type === 'notebooks') {
+        this.notebooks = m.notebooks || [];
+      } else if (m.type === 'notes') {
+        this.notes = { path: m.path || this.notes.path, text: m.text ?? '' };
       } else if (m.type === 'usage') {
-        this.usage[m.agent] = m;
+        if (m.nb) {
+          const cur = { ...(this.nbUsage.get(m.nb) || {}) };
+          if (m.agent === 'agy' && !m.context_used) {
+            delete cur[m.agent];
+          } else {
+            cur[m.agent] = m;
+          }
+          this.nbUsage.set(m.nb, cur);
+          for (const h of this.globalHandlers) {
+            h(m);
+          }
+        } else {
+          this.usage[m.agent] = m;
+        }
       }
       if (m.nb) {
         this.nbHandlers.get(m.nb)?.(m);
@@ -102,6 +169,9 @@ export class Connection {
 
   private ws: WebSocket | null = null;
   private retry = 0;
+  private filesAt = 0;
+  private fileWaiters: ((files: string[]) => void)[] = [];
   private nbHandlers = new Map<string, Handler>();
+  private nbUsage = new Map<string, Record<string, Msg>>();
   private globalHandlers: Handler[] = [];
 }

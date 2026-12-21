@@ -13,8 +13,10 @@
     "schema/*.json"
   ],
   "scripts": {
-    "build": "tsc --sourceMap && jupyter labextension build --development True .",
-    "build:prod": "tsc && jupyter labextension build .",
+    "clean": "rm -rf lib tsconfig.tsbuildinfo",
+    "build": "rm -rf lib tsconfig.tsbuildinfo && tsc --sourceMap && jupyter labextension build --development True .",
+    "build:prod": "rm -rf lib tsconfig.tsbuildinfo && tsc && jupyter labextension build .",
+    "test": "node --test test/unit.test.mjs",
     "watch": "tsc -w --sourceMap"
   },
   "dependencies": {

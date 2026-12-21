@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """A stand-in for `agy acp` (ACP JSON-RPC over stdio)."""
-import json, sys, urllib.request
+import json, sys, time, urllib.request
 
 assert sys.argv[1:] == ["acp"], sys.argv
 mcp_url = None
+mcp_name = "notebook"
 session = None
 
 
@@ -32,18 +33,37 @@ def mcp(method, params, mid=[0]):
         return json.loads(r.read())["result"]
 
 
-MODELS = {"availableModels": [{"modelId": f"gemini-fake-{l}", "name": f"Gemini Fake ({l})"} for l in ("low", "high")]
-           + [{"modelId": "claude-via-agy-low", "name": "Claude via agy (Low)"}],
-           "currentModelId": "gemini-fake-high"}
+MODELS = {
+    "availableModels": (
+        [{"modelId": f"gemini-fake-{l}", "name": f"Gemini Fake ({l})"} for l in ("low", "high")]
+        + [{"modelId": "claude-via-agy-low", "name": "Claude via agy (Low)"}]
+        + [{"modelId": "orchestrator-fake", "name": "Orchestrator Fake"}]
+    ),
+    "currentModelId": "gemini-fake-high",
+}
 config = {"model": "gemini-fake", "thought_level": "high"}
-started = False
 
 
 def config_options():
-    return [{"id": "model", "type": "select", "currentValue": config["model"],
-             "options": [{"value": "gemini-fake", "name": "Gemini Fake"}, {"value": "claude-via-agy", "name": "Claude via agy"}]},
-            {"id": "thought_level", "type": "select", "currentValue": config["thought_level"],
-             "options": [{"value": v} for v in ("low", "high")]}]
+    return [
+        {
+            "id": "model",
+            "type": "select",
+            "currentValue": config["model"],
+            "options": [
+                {"value": "gemini-fake", "name": "Gemini Fake"},
+                {"value": "claude-via-agy", "name": "Claude via agy"},
+                {"value": "orchestrator-fake", "name": "Orchestrator Fake"},
+            ],
+        },
+        {
+            "id": "thought_level",
+            "type": "select",
+            "currentValue": config["thought_level"],
+            "options": [{"value": v} for v in ("low", "high")],
+        },
+    ]
+
 
 while True:
     m = read()
@@ -55,20 +75,28 @@ while True:
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32002, "message": "session not found"}})
             continue
         mcp_url = p["mcpServers"][0]["url"]
-        assert "notebook" in json.dumps(p["_meta"]) or p["_meta"]["antigravity"]["systemPrompt"]["append"]
-        import time
-        time.sleep(1.5)  # like the real one, a session takes a moment to start
+        mcp_name = p["mcpServers"][0]["name"]
+        assert p["_meta"]["antigravity"]["systemPrompt"]["append"]
+        time.sleep(0.4)  # like the real one, a session takes a moment to start
         session = "agy-fake-1"
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": session, "models": MODELS,
                                                       "configOptions": config_options()}})
     elif method in ("session/set_config_option", "session/prompt") and p.get("sessionId") != session:
         send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "Missing sessionId"}})
     elif method == "session/set_config_option":
+        if p["configId"] == "thought_level" and config["model"] == "orchestrator-fake":
+            send({"jsonrpc": "2.0", "id": mid, "error": {
+                "code": -32602,
+                "message": f'Thinking level "{p["value"]}" is not offered for model "Orchestrator Fake"'}})
+            continue
         config[p["configId"]] = p["value"]
         send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": config_options()}})
     elif method == "session/prompt":
+        prompt_items = p.get("prompt") or []
+        n_imgs = sum(1 for b in prompt_items if b.get("type") == "image")
+        update({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Checking data schema first."}})
         update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Looking.\n"}})
-        # it tries to edit a file itself: the client must refuse
+        # it tries to run a shell command itself: the client must refuse
         send({"jsonrpc": "2.0", "id": 9001, "method": "session/request_permission", "params": {
             "sessionId": session,
             "toolCall": {"toolCallId": "t1", "kind": "execute", "title": "rm -rf out", "rawInput": {}},
@@ -79,13 +107,28 @@ while True:
             if r.get("id") == 9001 and "method" not in r:
                 break
         perm = r["result"]["outcome"].get("optionId")
-        update({"sessionUpdate": "tool_call", "toolCallId": "t2", "kind": "edit", "title": "edit analysis.py"})
-        update({"sessionUpdate": "tool_call", "toolCallId": "t3", "kind": "other", "title": "notebook/run_cell",
-                "rawInput": {"ServerName": "notebook"}})
+        if mcp_name == "kernel":
+            # magics.py asks permission for run_python too
+            send({"jsonrpc": "2.0", "id": 9002, "method": "session/request_permission", "params": {
+                "sessionId": session,
+                "toolCall": {"toolCallId": "t3", "kind": "other", "title": "kernel/run_python",
+                             "rawInput": {"ServerName": "kernel", "ToolName": "run_python"}},
+                "options": [{"optionId": "yes", "kind": "allow_once", "name": "Allow"},
+                            {"optionId": "no", "kind": "reject_once", "name": "Reject"}]}})
+            while True:
+                r2 = read()
+                if r2.get("id") == 9002 and "method" not in r2:
+                    break
+            tool_name = "run_python"
+        else:
+            update({"sessionUpdate": "tool_call", "toolCallId": "t2", "kind": "edit", "title": "edit analysis.py"})
+            update({"sessionUpdate": "tool_call", "toolCallId": "t3", "kind": "other", "title": "notebook/run_cell",
+                    "rawInput": {"ServerName": "notebook"}})
+            tool_name = "run_cell"
         mcp("initialize", {"protocolVersion": "2025-06-18"})
-        res = mcp("tools/call", {"name": "run_cell", "arguments": {"code": "print(1 + 1)"}})
+        res = mcp("tools/call", {"name": tool_name, "arguments": {"code": "print(1 + 1)"}})
         update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text",
-                "text": f"PERM={perm}\nRESULT={res['content'][0]['text']!r}\nCONFIG={config['model']}/{config['thought_level']}\n"}})
+                "text": f"PERM={perm}\nRESULT={res['content'][0]['text']!r}\nCONFIG={config['model']}/{config['thought_level']}\nIMAGES={n_imgs}\n"}})
         update({"sessionUpdate": "usage_update", "used": 5000, "size": 1000000})
         send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
     elif method == "session/cancel":
