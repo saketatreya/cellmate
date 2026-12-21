@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""A stand-in for `claude -p --input-format stream-json ...`: for each user
+message it calls the notebook MCP tools like the real CLI would."""
+import json, sys, urllib.request
+
+args = sys.argv[1:]
+cfg = json.load(open(args[args.index("--mcp-config") + 1]))
+url = cfg["mcpServers"]["notebook"]["url"]
+resume = args[args.index("--resume") + 1] if "--resume" in args else None
+if resume == "gone":
+    print("No conversation found with session ID: gone", file=sys.stderr)
+    sys.exit(1)
+session = resume or "fake-session-1"
+
+
+def out(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def mcp(method, params, mid=[0]):
+    mid[0] += 1
+    req = urllib.request.Request(url, data=json.dumps({"jsonrpc": "2.0", "id": mid[0], "method": method,
+                                                        "params": params}).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.loads(r.read())["result"]
+
+
+def text(t):
+    out({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": t}}})
+
+
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("type") == "control_request":
+        out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"]}})
+        continue
+    prompt = m["message"]["content"][0]["text"]
+    out({"type": "system", "subtype": "init", "session_id": session, "model": "fake-model"})
+    mcp("initialize", {"protocolVersion": "2025-06-18"})
+    names = [t["name"] for t in mcp("tools/list", {})["tools"]]
+    text("Checking the notebook.\n")
+    out({"type": "stream_event", "event": {"type": "content_block_start", "content_block": {"type": "tool_use", "name": "mcp__notebook__run_cell"}}})
+    r = mcp("tools/call", {"name": "run_cell", "arguments": {"code": "print(1 + 1)"}})
+    risky = mcp("tools/call", {"name": "run_cell", "arguments": {"code": "!rm -rf build/"}})
+    peek = mcp("tools/call", {"name": "peek", "arguments": {"code": "import shutil; shutil.rmtree('x')"}})
+    text(f"TOOLS={','.join(sorted(names))}\nRESULT={r['content'][0]['text']!r}\n"
+         f"RISKY={risky['content'][0]['text']!r}\nPEEK_REFUSED={peek['isError']}\n"
+         f"CONTEXT_OK={'<notebook_context>' in prompt}\n")
+    out({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "unifiedWindows": {"five_hour": {"utilization": 0.42}, "seven_day": {"utilization": 0.1}}}})
+    out({"type": "result", "subtype": "success", "is_error": False, "result": "ok", "session_id": session})

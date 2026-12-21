@@ -1,0 +1,229 @@
+"""Antigravity (your Antigravity / Google subscription) through `agy acp`: the
+Agent Client Protocol, JSON-RPC over stdio. One process per notebook conversation.
+
+Its built-in tools ask the client for permission, which we grant for reading,
+searching and fetching, and refuse for running commands. Its file-edit tool does
+not ask (checked with agy 1.6.1), so edits are reported, not prevented; the system
+prompt tells it to work only through the notebook tools."""
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+
+from . import AgentError, child_env
+
+LIMIT = 64 * 1024 * 1024
+ALLOW_KINDS = {"read", "search", "fetch", "think"}
+CHANGE_KINDS = {"edit", "delete", "move"}
+
+
+def available() -> bool:
+    return shutil.which("agy") is not None
+
+
+class Antigravity:
+    name, label = "agy", "Antigravity"
+
+    def __init__(self, cwd: str, mcp_url: str, system: str, session_id: str | None = None):
+        self.cwd, self.mcp_url, self.system = cwd, mcp_url, system
+        self.session_id = session_id
+        self.proc = None
+        self.models: list = []
+        self.model = None
+        self._next = 0
+        self._pending: dict = {}
+        self._emit = None
+        self._stopping = False
+        self._stderr: list = []
+        self._lock = asyncio.Lock()
+
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.returncode is None
+
+    # ---- JSON-RPC --------------------------------------------------------------
+
+    async def _write(self, obj):
+        self.proc.stdin.write((json.dumps(obj) + "\n").encode())
+        await self.proc.stdin.drain()
+
+    async def _call(self, method, params):
+        self._next += 1
+        mid = self._next
+        fut = asyncio.get_event_loop().create_future()
+        self._pending[mid] = fut
+        await self._write({"jsonrpc": "2.0", "id": mid, "method": method, "params": params})
+        return await fut
+
+    async def _reply(self, mid, result=None, error=None):
+        msg = {"jsonrpc": "2.0", "id": mid}
+        msg.update({"error": error} if error else {"result": result})
+        try:
+            await self._write(msg)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    async def _read(self, proc):
+        async for line in proc.stdout:
+            try:
+                m = json.loads(line)
+            except ValueError:
+                continue
+            if "method" not in m and "id" in m:
+                fut = self._pending.pop(m["id"], None)
+                if fut and not fut.done():
+                    if "error" in m:
+                        fut.set_exception(AgentError((m["error"] or {}).get("message", "agy error")))
+                    else:
+                        fut.set_result(m.get("result") or {})
+            elif "method" in m and "id" in m:
+                asyncio.ensure_future(self._request(m))
+            elif m.get("method") == "session/update":
+                self._update((m.get("params") or {}).get("update") or {})
+        err = AgentError("agy exited: " + " ".join(self._stderr[-5:]).strip())
+        for fut in self._pending.values():
+            if not fut.done():
+                fut.set_exception(err)
+        self._pending.clear()
+
+    async def _drain_stderr(self, proc):
+        async for line in proc.stderr:
+            self._stderr = (self._stderr + [line.decode(errors="replace").strip()])[-30:]
+
+    def _emit_ev(self, ev):
+        if self._emit is not None:
+            self._emit(ev)
+
+    async def _request(self, m):
+        if m["method"] != "session/request_permission":
+            return await self._reply(m["id"], error={"code": -32601, "message": "not supported"})
+        p = m.get("params") or {}
+        tc = p.get("toolCall") or {}
+        raw = tc.get("rawInput") or {}
+        ours = raw.get("ServerName") == "notebook"
+        if self._stopping:
+            return await self._reply(m["id"], {"outcome": {"outcome": "cancelled"}})
+        allow = ours or tc.get("kind") in ALLOW_KINDS
+        kind = "allow_once" if allow else "reject_once"
+        opt = next((o for o in p.get("options") or [] if o.get("kind") == kind), None)
+        if not allow:
+            self._emit_ev({"type": "activity", "warn": True,
+                           "title": f"blocked {tc.get('title') or tc.get('kind') or 'a tool'} "
+                                    "(only notebook cells may run code)"})
+        outcome = {"outcome": "selected", "optionId": opt["optionId"]} if opt else {"outcome": "cancelled"}
+        await self._reply(m["id"], {"outcome": outcome})
+
+    def _update(self, u: dict):
+        k = u.get("sessionUpdate")
+        if k == "agent_message_chunk":
+            text = (u.get("content") or {}).get("text")
+            if text:
+                self._emit_ev({"type": "text", "text": text})
+        elif k == "tool_call":
+            self._emit_ev({"type": "break"})
+            kind, title = u.get("kind"), u.get("title") or ""
+            raw = u.get("rawInput") or {}
+            if raw.get("ServerName") == "notebook" or title.startswith("notebook"):
+                return
+            if kind in CHANGE_KINDS:
+                self._emit_ev({"type": "activity", "warn": True,
+                               "title": f"changed a file directly: {title}"})
+            elif kind in ALLOW_KINDS - {"think"}:
+                self._emit_ev({"type": "activity", "title": f"{kind}: {title}"})
+        elif k == "usage_update":
+            self._emit_ev({"type": "usage", "agent": "agy", "context_used": u.get("used"),
+                           "context_size": u.get("size")})
+
+    # ---- lifecycle -------------------------------------------------------------
+
+    async def start(self, emit=lambda ev: None):
+        async with self._lock:
+            if self.alive() and self.session_id:
+                return
+            if self.alive():  # a start that failed halfway
+                await self.close()
+            exe = shutil.which("agy")
+            if not exe:
+                raise AgentError("`agy` (Antigravity CLI) isn't on PATH")
+            self.proc = await asyncio.create_subprocess_exec(
+                exe, "acp", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE, cwd=self.cwd, env=child_env(), limit=LIMIT,
+                start_new_session=True)
+            asyncio.ensure_future(self._read(self.proc))
+            asyncio.ensure_future(self._drain_stderr(self.proc))
+            await self._call("initialize", {
+                "protocolVersion": 1,
+                "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False},
+                                       "terminal": False}})
+            params = {"cwd": self.cwd,
+                      "mcpServers": [{"type": "http", "name": "notebook", "url": self.mcp_url,
+                                      "headers": []}],
+                      "_meta": {"antigravity": {"systemPrompt": {"append": self.system}}}}
+            r = None
+            if self.session_id:
+                try:  # replays history as session/update, which we ignore (no emit yet)
+                    r = await self._call("session/load", {"sessionId": self.session_id, **params})
+                except AgentError:
+                    emit({"type": "notice", "text": "Couldn't resume the earlier Antigravity "
+                                                    "conversation; started a new one."})
+                    r = None
+            if r is None:
+                r = await self._call("session/new", params)
+                self.session_id = r["sessionId"]
+                emit({"type": "session", "id": self.session_id})
+            models = r.get("models") or {}
+            self.models = [(m["modelId"], m.get("name") or m["modelId"])
+                           for m in models.get("availableModels") or []]
+            self.model = models.get("currentModelId")
+
+    async def turn(self, text: str, model=None, effort=None, emit=lambda ev: None) -> dict:
+        try:
+            if not self.alive():
+                await self.start(emit)
+            if model and model != self.model:
+                await self._call("session/set_model", {"sessionId": self.session_id, "modelId": model})
+                self.model = model
+            self._emit, self._stopping = emit, False
+            r = await self._call("session/prompt", {
+                "sessionId": self.session_id, "prompt": [{"type": "text", "text": text}]})
+        except AgentError as e:
+            if not self.alive():
+                self.proc = None
+            if self._stopping:
+                return {"status": "stopped", "error": None, "model": self.model}
+            return {"status": "error", "error": str(e), "model": self.model}
+        finally:
+            self._emit = None
+        stop = r.get("stopReason")
+        if stop == "cancelled" or self._stopping:
+            return {"status": "stopped", "error": None, "model": self.model}
+        res = {"status": "ok", "error": None, "model": self.model}
+        if stop not in (None, "end_turn"):
+            res["note"] = f"stopped early: {stop}"
+        return res
+
+    async def stop(self):
+        if not self.alive() or self._emit is None:
+            return
+        self._stopping = True
+        try:
+            await self._write({"jsonrpc": "2.0", "method": "session/cancel",
+                               "params": {"sessionId": self.session_id}})
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        proc = self.proc
+
+        def kill_if_stuck():
+            if self._stopping and self._emit is not None and proc is self.proc and proc.returncode is None:
+                proc.kill()
+        asyncio.get_event_loop().call_later(15, kill_if_stuck)
+
+    async def close(self):
+        proc, self.proc = self.proc, None
+        if proc is not None and proc.returncode is None:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), 3)
+            except asyncio.TimeoutError:
+                proc.kill()
+

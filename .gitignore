@@ -6,7 +6,6 @@ node_modules/
 .yarn/
 lib/
 tsconfig.tsbuildinfo
-src/claude_cell/labextension/
 dist/
 build/
 .pytest_cache/

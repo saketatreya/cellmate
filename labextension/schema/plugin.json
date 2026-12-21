@@ -1,0 +1,55 @@
+{
+  "title": "Claude Cell",
+  "description": "Agents that work in your notebooks.",
+  "jupyter.lab.shortcuts": [
+    {"command": "claude-cell:ask", "keys": ["Accel K"], "selector": ".jp-NotebookPanel"},
+    {"command": "claude-cell:to-prompt", "keys": ["P"], "selector": ".jp-Notebook.jp-mod-commandMode:not(.jp-mod-readWrite) :focus"},
+    {"command": "claude-cell:focus", "keys": ["Accel Shift K"], "selector": ".jp-NotebookPanel"}
+  ],
+  "type": "object",
+  "properties": {
+    "agent": {
+      "title": "Default agent",
+      "type": "string",
+      "enum": ["claude", "agy"],
+      "default": "claude"
+    },
+    "claudeModel": {
+      "title": "Default Claude model",
+      "description": "opus, sonnet, haiku, or a full model id. Empty: your Claude Code default.",
+      "type": "string",
+      "default": ""
+    },
+    "claudeEffort": {
+      "title": "Claude effort",
+      "description": "Empty: your Claude Code default.",
+      "type": "string",
+      "enum": ["", "low", "medium", "high", "xhigh", "max"],
+      "default": ""
+    },
+    "agyModel": {
+      "title": "Default Antigravity model",
+      "description": "A model id from `agy models`. Empty: Antigravity's default.",
+      "type": "string",
+      "default": ""
+    },
+    "askBefore": {
+      "title": "Ask me before the agent…",
+      "type": "object",
+      "properties": {
+        "shell": {"title": "runs shell commands (read-only ones like ls, head, nvidia-smi are fine)", "type": "boolean", "default": true},
+        "delete": {"title": "deletes or moves files", "type": "boolean", "default": true},
+        "install": {"title": "installs packages", "type": "boolean", "default": true},
+        "overwrite": {"title": "overwrites existing files", "type": "boolean", "default": true},
+        "editMyCells": {"title": "edits my cells (shown as a diff)", "type": "boolean", "default": true}
+      },
+      "default": {"shell": true, "delete": true, "install": true, "overwrite": true, "editMyCells": true}
+    },
+    "suggestRename": {
+      "title": "Offer a name for dated notebooks after the first answer",
+      "type": "boolean",
+      "default": true
+    }
+  },
+  "additionalProperties": false
+}

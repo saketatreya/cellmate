@@ -1,0 +1,4 @@
+{
+  "@jupyterlab/apputils-extension:themes": {"adaptive-theme": true},
+  "@jupyterlab/apputils-extension:notification": {"fetchNews": "false", "checkForUpdates": false}
+}

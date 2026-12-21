@@ -1,23 +1,43 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
 [project]
 name = "claude-cell"
-version = "0.2.0"
-description = "%%claude / %%agy cell magics: pair-programming agents that run code in your Jupyter kernel"
-requires-python = ">=3.8"
-# The kernel side needs only IPython; kernels made by `cnb` get it via PYTHONPATH,
-# so nothing is installed into project environments.
-dependencies = ["ipython>=7.3"]
+version = "0.3.0"
+description = "A research notebook with Claude Code and Antigravity agents built into JupyterLab"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = [
+    "jupyterlab>=4.2,<5",
+    "jupyter_server>=2.4",
+    "ipython>=8",
+    # the kernel used when a project has no environment of its own
+    "ipykernel",
+    "numpy",
+    "pandas",
+    "matplotlib",
+]
 
 [project.optional-dependencies]
-# claude-cell's own env: JupyterLab for `cnb`, the API backend, and a general
-# scientific stack for projects without an environment of their own.
-home = ["jupyterlab>=4", "anthropic>=2.23", "numpy", "pandas", "matplotlib"]
+api = ["anthropic>=2.23"]  # only for the legacy %%claude -b api magic
+test = ["pytest"]
 
 [project.scripts]
 cnb = "claude_cell.cli:main"
 
-[build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+[tool.hatch.build.targets.wheel]
+packages = ["src/claude_cell"]
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.hatch.build.targets.wheel.shared-data]
+# prebuilt from labextension/ (cd labextension && jlpm build:prod); no node needed to install
+"src/claude_cell/labextension" = "share/jupyter/labextensions/claude-cell"
+"jupyter-config/server-config" = "etc/jupyter/jupyter_server_config.d"
+"jupyter-config/lab-overrides" = "share/jupyter/lab/settings/overrides.d"
+
+[tool.hatch.build.targets.sdist]
+exclude = ["labextension/node_modules", "labextension/lib", ".venv"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
