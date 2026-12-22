@@ -2,6 +2,8 @@
 
 This guide covers every workflow in **cellmate**—from launching notebooks on local or remote GPU environments to multimodal paper reproduction, `@`-context grounding, non-blocking prompt queueing, cross-agent peer verification, reproducibility auditing, hypothesis branching, and distilling clean reports or scripts.
 
+> New here? Start with [Getting started](getting-started.md). For task-oriented workflows see [Recipes](recipes.md); for every `cm` flag see the [`cm` reference](cli.md); for what the agent can do and sees each turn see [Agent tools & context](agent-tools.md). All pages: [docs index](README.md).
+
 ---
 
 ## 1. Launching Notebooks & Managing Environments (`cm`)
@@ -31,8 +33,9 @@ cm exp/vit.ipynb    # opens or creates exp/vit.ipynb inside a subfolder of the p
 2. **Active virtualenv**: `$VIRTUAL_ENV/bin/python`.
 3. **Project virtualenv**: `.venv/bin/python`, `venv/bin/python`, or `env/bin/python` at the project root.
 4. **Active Conda environment**: `$CONDA_PREFIX/bin/python` (both named Conda environments and an active `base` environment).
-5. **Automatic `ipykernel` overlay**: If the detected Python environment does not have `ipykernel` installed, `cm` creates a lightweight overlay venv under `~/.local/share/cellmate/projects/<slug>/overlay` with `ipykernel` and a `_cellmate_project.pth` file pointing via `site.addsitedir(...)` to your environment's `site-packages` (so editable installs and `.pth` hooks work without installing anything into your project venv).
-6. **Fallback general kernel**: If no environment is found, `cm` uses cellmate's own environment (`numpy`, `pandas`, `matplotlib`) and notes this in the startup line.
+5. **A new project `.venv` on first run**: When none of the above exists, `cm` creates `.venv/` at the project root with `uv`. If the project has a `pyproject.toml` with a `[project]` table, it runs `uv sync`, so the kernel gets the repo's dependencies. Otherwise it seeds the venv with `ipykernel`, `numpy`, `pandas` and `matplotlib`, linked from uv's cache when that cache is on the same filesystem. uv writes `.venv/.gitignore`, so `git status` stays clean. `cm` never creates a venv in `$HOME` or `/`, and `cm --no-venv` skips this step.
+6. **Automatic `ipykernel` overlay**: If the detected Python environment does not have `ipykernel` installed, `cm` creates a lightweight overlay venv under `~/.local/share/cellmate/projects/<slug>/overlay` with `ipykernel` and a `_cellmate_project.pth` file pointing via `site.addsitedir(...)` to your environment's `site-packages` (so editable installs and `.pth` hooks work without installing anything into your project venv).
+7. **Fallback general kernel**: With `--no-venv` (or without `uv`), `cm` uses cellmate's own environment (`numpy`, `pandas`, `matplotlib`) and notes this in the startup line.
 
 Because every `.ipynb` file saves a standard `"name": "python3"` kernelspec in its metadata, committed notebooks open cleanly on GitHub, VS Code, Colab, or another researcher's machine.
 
@@ -125,11 +128,14 @@ Typing `/` at the start of the end-of-notebook ask line opens the command menu (
 - **`/ablate <factor>`**: Runs a controlled ablation holding baseline constants fixed, produces a comparison table/plot against the baseline, and logs the conclusion via `log_finding`.
 - **`/clean`**: Instructs the agent to run `check_reproducibility()` and resolve any ghost variables, out-of-order cells, stale edits, or missing random seeds.
 - **`/distill`**: Synthesizes the notebook's experiments, key metrics, and caveats into a concise markdown summary cell.
+- **`/extract [module.py]`**: Moves the functions and classes in the active cell(s) into a `.py` module (see [Keeping Helper Code Out of the Notebook](#10-keeping-helper-code-out-of-the-notebook)). With a path, it extracts straight there; without one, a dialog offers the companion `helpers/<notebook>_helpers.py` or a `src/` module.
+- **`/modularize [pkg-dir]`**: Has the agent move the notebook's reusable code into `src/*.py` (or `pkg-dir`) and open a clean `<name>-driver.ipynb` that imports it and reproduces the key results. The original notebook is kept.
 - **`/fork [branch-name]`**: Branches the notebook up to the currently active cell into `<branch-name>.ipynb` and opens it in a new tab.
 - **`/checkpoint [label]`**: Saves a restorable out-of-band snapshot of the notebook into the Research Drawer's Checkpoints timeline.
 - **`/export [md|py]`**: Immediately exports `<notebook>-report.md` (default) or `<notebook>.py` and offers an **Open** toast button.
 - **`/chat [question]`**: Toggles the General Research Chat window (`Ctrl/Cmd+Shift+I`), or opens it and immediately submits `<question>` without adding cells to the notebook.
 - **`/drawer`**: Toggles the right-side Research Drawer (`Ctrl/Cmd+Shift+L`).
+- **`/rewind [N|here]`**: Deletes the last turn and puts its prompt back in the ask line to edit; `/rewind 3` deletes the last three turns, `/rewind here` everything below the active cell. The agent starts a fresh context (see [Going Back](#9-going-back-delete-rewind--a-clean-agent-context)).
 - **`/reset`**: Starts a new agent conversation in the current notebook.
 
 ---
@@ -197,7 +203,7 @@ Before every turn (when the kernel is idle), cellmate runs a zero-history inspec
 - **Browser tab status badges**: When you switch to another browser tab or PDF viewer during a long run, the JupyterLab tab title updates to `● …` (running), `? …` (waiting for your approval or choice-chip answer), `✓ …` (completed while away), or `! …` (stopped with error), clearing automatically once you focus the tab.
 - **Turn folding, Steps, Undo & Retry**:
   - Hover any completed request cell to reveal `Collapse` (hides intermediate code cells while keeping the concluding markdown note visible), `N steps` (expandable model reasoning + `peek()` code/outputs + read/search log), `Verify with …`, `Fork`, `Retry`, and `Undo`.
-  - **Undo** reverses every notebook mutation from that turn: deletes cells it added, restores cells it deleted (with original outputs and execution counts), moves reordered cells back to their original indices, and restores edited cells and their pre-edit outputs.
+  - **Undo** reverses every notebook mutation from that turn: deletes cells it added, restores cells it deleted (with original outputs and execution counts), moves reordered cells back to their original indices, restores edited cells and their pre-edit outputs, and reverts `.py` modules it wrote. It also clears the turn from the agent's context. **Delete** removes the request too, and **Rewind here** removes everything below the turn.
 
 ---
 
@@ -291,7 +297,47 @@ Clicking any issue card in the drawer jumps straight to the offending cell; clic
 
 ---
 
-## 9. Configuration Settings & Troubleshooting
+## 9. Going Back: Delete, Rewind & a Clean Agent Context
+
+Once a dead end is in an agent's conversation it keeps steering the agent, even after the cells are gone. cellmate treats the notebook as the record. Whenever turns are removed, the agent's session is reset. The next turn starts fresh from the cells that remain: it gets a note that the notebook was rewound, the outline, and the live kernel state.
+
+![Hovering a request shows Rewind here and Delete; the Drawer outlines the turns](going-back.png)
+
+| To… | Do | What happens |
+|---|---|---|
+| Remove one turn | Hover the request → **Delete**, or **×** on the turn in the Drawer outline | Request and answer cells removed, its cell/`.py` edits reverted, agent context reset |
+| Go back to a point | Hover a request → **Rewind here**, **Rewind** in the Drawer outline, or *Rewind notebook & agent context to active cell* in the command palette | Everything below that turn removed, latest turn first, so edits to earlier cells and `.py` files revert cleanly |
+| Reword the last prompt | `/rewind` | Last turn removed; its prompt (and images) back in the ask line |
+| Remove several | `/rewind N`, `/rewind here` | Last N turns, or everything below the active cell |
+| Keep cells, forget the conversation | `/reset` or **New conversation** | No cells change |
+
+- **Deleting a request cell yourself** (`D, D`, cut) clears that turn from the agent's context but leaves its answer cells, since you may have cut the request to paste it elsewhere. A toast offers to delete them, and to revert the turn's `.py` edits.
+- **Every destructive step saves a checkpoint first.** The toast's **Undo** puts the notebook back exactly as it was, and the checkpoint stays in the Drawer's timeline. `.py` files reverted by a delete or rewind are not re-applied by Undo.
+
+  ![The toast after deleting a turn, with Restart & Run and Undo](rewind-toast.png)
+- **Kernel state**: deleting cells doesn't un-run them. **Restart & Run** in the toast restarts the kernel and re-runs the remaining cells, and `/clean` or **Check** flags ghost variables.
+- **Research Chat**: hover one of your messages → **Edit & rewind** (drop it and everything after it, and put it back in the input box) or **×** (drop it and everything after it). The next reply starts a fresh agent session seeded only with the messages you kept.
+
+---
+
+## 10. Keeping Helper Code Out of the Notebook
+
+Code that's useful but isn't part of the story has three homes:
+
+1. **Folded helper cells** (the notebook stays self-contained). The agent passes `helper=True` for cells that only define bulky utilities, and you can click **Fold as helper** on any code cell. The cell collapses to a one-line signature bar (`ƒ plot_ablation_grid(df, baseline) · class MetricMeter (74 lines)`, with **Expand** and **Extract to .py**). It still runs with **Run All** and appears in the `.py` script export. The Markdown report moves it into a collapsible *Appendix: Helper Definitions*.
+2. **Project modules written by the agent.** By default the agent keeps code in the notebook. It writes `.py` files, only through `write_module` / `edit_module`, when you ask for a module, `@`-mention a `.py` file, run `/extract` or `/modularize`, or when it's fixing or extending a local module the notebook already imports. Each write appears on the turn as a module card (path, new or changed functions and classes, diff, **Open split**). New files are written immediately. Edits to an existing file the agent didn't create wait for approval as an inline diff (`Alt+Enter` accept, `Alt+Backspace` reject; toggle with `askBefore.editProjectFiles`). Paths must be project-relative `.py` files, and code with a syntax error is refused. Turn **Undo** reverts `.py` changes.
+3. **Extract to .py** (`/extract`, or the button on a code cell). This opens a dialog to choose the companion `helpers/<notebook>_helpers.py` or a `src/` module, new or appended. AST analysis carries over the imports and constants the definitions use from earlier cells. The cell is replaced by `from … import …` and re-run. `/modularize` does this for the whole notebook and opens a clean `<name>-driver.ipynb`.
+
+Supporting this:
+
+- **Hot reload**: the kernel runs `%autoreload 2`, and modules cellmate writes are reloaded immediately. Project `.py` files are watched. When one changes after a cell importing from it last ran, the cell shows `src/model.py updated since [4] · Re-run`, flagging objects (e.g. a `model = MyNet()`) built from the old code.
+- **`@file.py:Symbol` mentions** (`@src/model.py:RotaryAttention`) put that definition's source into the agent's context.
+- **The Drawer's Project tab** lists project modules and their functions and classes. Click one to open the file split-screen at that line, or **@** to mention it.
+- The kernel's `PYTHONPATH` includes the project root and, if present, `src/`.
+
+---
+
+## 11. Configuration Settings & Troubleshooting
 
 ### Settings (`Settings → Settings Editor → Cellmate`)
 
@@ -307,12 +353,15 @@ Clicking any issue card in the drawer jumps straight to the offending cell; clic
     "delete": true,
     "install": true,
     "overwrite": true,
-    "editMyCells": true
+    "editMyCells": true,
+    "editProjectFiles": true
   },
   "suggestRename": true,
   "notifyLongRunsSeconds": 20
 }
 ```
+
+What each setting does, how to rebind shortcuts, the command-palette commands, and every file and directory cellmate writes are in **[Configuration](configuration.md)**.
 
 ### Troubleshooting
 
@@ -320,3 +369,5 @@ Clicking any issue card in the drawer jumps straight to the offending cell; clic
 - **Inspecting server & agent errors**: Run `cm --logs` in your project directory to inspect `~/.local/state/cellmate/logs/<project-slug>.log`.
 - **Model list shows "Listing Antigravity's models…"**: `agy acp` takes ~1–2 seconds to initialize a session on cold start; once ready, its models and thinking levels populate automatically and are cached in `~/.local/state/cellmate/catalog.json`.
 - **Terminal IPython / VS Code notebooks (legacy magics)**: While active development focuses on the JupyterLab extension, you can still run `%load_ext cellmate` in any IPython kernel to use `%%claude [-m MODEL] [-e EFFORT] [-c] [--ask]`, `%%agy [-m MODEL] [-e EFFORT] [-c] [--ask]`, `%claude_code`, and `%claude_reset`.
+
+Every error message cellmate prints, what it means and what to do, plus an FAQ: **[Troubleshooting & FAQ](troubleshooting.md)**.

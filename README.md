@@ -8,12 +8,26 @@ The agent's code arrives as ordinary, rerunnable cells along a thread in the mar
 
 ![A notebook turn in cellmate with margin thread, live chart, LaTeX conclusion note, and ask line](docs/notebook.png)
 
-> **Full Manual:** See **[docs/usage.md](docs/usage.md)** for step-by-step workflows, recipes, configuration examples, and troubleshooting.
+## Documentation
+
+| | |
+|---|---|
+| **[Getting started](docs/getting-started.md)** | Install, open a first notebook, and review a first agent turn |
+| **[User manual](docs/usage.md)** | Every feature of the notebook, the Research Drawer and Research Chat |
+| **[Recipes](docs/recipes.md)** | Workflows: first look at a dataset, paper reproduction, debugging a run, ablations, long runs, backing out of dead ends, sharing results, remote GPUs |
+| **[`cm` reference](docs/cli.md)** | Every flag, environment selection, the server lifecycle, SSH, exit codes |
+| **[Configuration](docs/configuration.md)** | Settings, shortcuts, command palette, and every file cellmate writes |
+| **[Agent tools & context](docs/agent-tools.md)** | What the agent can do, what it's told, and what it sees each turn |
+| **[Security & approvals](docs/security.md)** | What's gated, what's refused, what leaves your machine, known limits |
+| **[Notebook format](docs/notebook-format.md)** | What cellmate stores in your `.ipynb` files |
+| **[Troubleshooting & FAQ](docs/troubleshooting.md)** | Error messages and what to do about them |
+| **[Architecture](docs/architecture.md)** · **[Development](docs/development.md)** | How it works inside, and how to build, test and extend it |
 
 ---
 
 ## Contents
 
+- [Documentation](#documentation)
 - [Install](#install)
 - [Quickstart & `cm` CLI Reference](#quickstart--cm-cli-reference)
 - [Environment Detection & Remote SSH / GPU Servers](#environment-detection--remote-ssh--gpu-servers)
@@ -26,6 +40,8 @@ The agent's code arrives as ordinary, rerunnable cells along a thread in the mar
   - [Cross-Agent Peer Review & The Research Drawer (`Ctrl/Cmd+Shift+L`)](#6-cross-agent-peer-review--the-research-drawer-ctrlcmdshiftl)
   - [General Research Chat Window (`Ctrl/Cmd+Shift+I`) & Live Quota Meters](#7-general-research-chat-window-ctrlcmdshifti--live-quota-meters)
   - [Reproducibility Doctor, Branching (`Fork`) & Distillation](#8-reproducibility-doctor-branching-fork--distillation)
+  - [Going Back: Delete, Rewind & a Clean Agent Context](#9-going-back-delete-rewind--a-clean-agent-context)
+  - [Keeping Helper Code Out of the Notebook](#10-keeping-helper-code-out-of-the-notebook)
 - [Keyboard Shortcuts](#keyboard-shortcuts)
 - [Asking Before Risky Code & Settings](#asking-before-risky-code--settings)
 - [Architecture & Development](#architecture--development)
@@ -62,6 +78,7 @@ cm --export md eda         # distill eda.ipynb to eda-report.md + eda-report_fig
 cm --export py eda         # distill eda.ipynb to a runnable `# %%` Python script (eda.py)
 cm --usage                 # print Antigravity 5h/weekly quota buckets & installed agent status
 cm --python /path/to/env   # use a specific Python interpreter or virtualenv directory
+cm --no-venv               # don't create a .venv here; use cellmate's shared fallback env
 cm --port 8888             # run this project's server on a fixed localhost port
 cm --no-open               # start/reuse the server and print the URL without opening a browser
 cm --status                # list running cellmate servers and their open notebooks
@@ -83,8 +100,9 @@ cm --stop [all]            # stop this project's server and kernels (or `all` se
 2. Active `$VIRTUAL_ENV`.
 3. `.venv/`, `venv/`, or `env/` at the project root.
 4. Active Conda environment (`$CONDA_PREFIX`, including `base`).
-5. **Non-invasive `ipykernel` overlay**: If your project environment lacks `ipykernel`, `cm` builds a tiny overlay venv under `~/.local/share/cellmate/` linked to your environment's `site-packages` via `.pth`—your project venv is never modified.
-6. **Fallback shared kernel**: If no project environment exists, `cm` uses its own environment (`numpy`, `pandas`, `matplotlib`) and tells you in the terminal output.
+5. **A new `.venv` on first run**: If none of the above exists, `cm` creates `.venv/` at the project root with `uv`. If the project has a `pyproject.toml` with a `[project]` table, it runs `uv sync`, so the kernel gets the repo's dependencies. Otherwise it seeds the venv with `ipykernel`, `numpy`, `pandas` and `matplotlib`. uv links packages from its cache instead of copying them when the cache is on the same filesystem, so a new venv costs little disk. It also writes `.venv/.gitignore`, so `git status` stays clean. Your terminal and IDE see the same `.venv`, and `%pip install` in a notebook never touches cellmate's own environment. `cm` never creates a venv in `$HOME` or `/`.
+6. **Non-invasive `ipykernel` overlay**: If your project environment lacks `ipykernel`, `cm` builds a tiny overlay venv under `~/.local/share/cellmate/` linked to your environment's `site-packages` via `.pth`—your project venv is never modified.
+7. **Fallback shared kernel**: With `--no-venv` (or when `uv` isn't available), `cm` uses its own environment (`numpy`, `pandas`, `matplotlib`) and tells you in the terminal output.
 
 **Remote GPU / SSH sessions**: When `$SSH_CONNECTION` or `$SSH_CLIENT` is present, `cm` automatically skips remote browser launch, selects a deterministic per-project port (`18800–19799`) so your tunnel survives restarts, and prints the ready-to-paste SSH port-forward command:
 
@@ -119,11 +137,14 @@ Type `/` at the start of the ask line to open the keyboard-navigable research co
 | `/ablate <factor>` | Controlled ablation holding baseline settings fixed, comparing against the baseline in a table/plot, and logging the takeaway to project lab notes. |
 | `/clean` | Calls `check_reproducibility()` and fixes ghost variables, out-of-order cells, stale edits, or missing random seeds so the notebook runs top to bottom. |
 | `/distill` | Synthesizes experiments, metrics, and caveats so far into a concise markdown executive summary cell. |
+| `/extract [module.py]` | Moves the functions/classes in the active cell(s) into a companion `helpers/<notebook>_helpers.py` or a `src/` module, and replaces the cell with an import. |
+| `/modularize [pkg-dir]` | Extracts the notebook's reusable code into `src/*.py` and opens a clean `<name>-driver.ipynb` that imports it (the original notebook is kept). |
 | `/fork [name]` | Branches the notebook up to the active cell into a new `.ipynb` tab with outputs preserved and fresh agent sessions. |
 | `/checkpoint [label]` | Saves a restorable out-of-band snapshot of the notebook into the Drawer's Checkpoints timeline. |
 | `/export [md\|py]` | Exports a clean Markdown research report (`<stem>-report.md` + extracted figures) or a runnable `# %%` Python script (`<stem>.py`). |
 | `/chat [question]` | Opens the General Research Chat window (`Ctrl/Cmd+Shift+I`), or sends `<question>` there directly without adding cells. |
 | `/drawer` | Toggles the right-side Research Drawer (`Ctrl/Cmd+Shift+L`). |
+| `/rewind [N\|here]` | Deletes the last turn and puts its prompt back in the ask line to edit (`N`: the last N turns; `here`: everything below the active cell), with a fresh agent context. |
 | `/reset` | Starts a new agent conversation in this notebook (cells and kernel state are kept). |
 
 ![Slash commands palette in the ask line](docs/slash-commands.png)
@@ -163,7 +184,7 @@ Type `/` at the start of the ask line to open the keyboard-navigable research co
 - **Per-cell runtime, peak ΔVRAM & `>20s` OS notifications**: Every executed code cell records a subtle footer pill showing wall-clock runtime and active CUDA memory (`3.40 s · peak 14.2 GB (+1.6 GB VRAM)`), persisted in cell metadata. Runs taking `>= 20 s` that finish while JupyterLab is backgrounded trigger an OS desktop notification.
 - **Live thinking & `N steps`**: Model reasoning (`thinking_delta` / `agent_thought_chunk`) streams live in the status line and is stored alongside `peek()` inspections and file reads under `N steps` on the request.
 - **Background tab badges**: Browser tab titles show `●` while running, `?` when waiting on an approval or choice chip, `✓` when finished in a background tab, and `!` on error.
-- **Foldable margin threads & full Undo**: Click **Collapse** on any multi-cell request to fold intermediate code cells while keeping the concluding markdown note visible. **Undo** removes cells a turn created and restores cells it edited, moved, or deleted (including original code outputs); **Retry** undoes and asks again.
+- **Foldable margin threads & full Undo**: Click **Collapse** on any multi-cell request to fold intermediate code cells while keeping the concluding markdown note visible. **Undo** removes cells a turn created and restores cells it edited, moved, or deleted (including original code outputs and `.py` modules); **Retry** undoes and asks again. Both also clear the undone turn from the agent's context (see [Going Back](#9-going-back-delete-rewind--a-clean-agent-context)).
 
 ![Inline clickable choice chips, embedded request figure, and queued follow-up prompt](docs/choice-chips-and-queue.png)
 
@@ -209,9 +230,36 @@ Type `/` at the start of the ask line to open the keyboard-navigable research co
   - **Stale edits**: code cells modified after their last run (also flagged live under the cell as `Edited since [N]` and noted in `<notebook_context>`).
   - **Unseeded stochastic ops**: `torch` / `numpy.random` / `random` sampling or `DataLoader` calls with no seed set in the notebook.
 - **Hypothesis branching (`Fork`)**: Click **Fork** on any turn (or run `/fork name` / `cm --fork src dst --up-to N`) to branch a clean `.ipynb` up to that point with outputs preserved, isolated agent sessions, and clickable `Branched from …` lineage in the drawer.
-- **Artifact distillation**: Export any notebook to a publication-clean Markdown report (`<stem>-report.md` + `<stem>_figures/`, skipping folded/undone scratch cells) or a standalone runnable `# %%` Python script (`<stem>.py`, with IPython magics safely commented).
+- **Artifact distillation**: Export any notebook to a publication-clean Markdown report (`<stem>-report.md` + `<stem>-report_figures/`, skipping folded/undone scratch cells) or a standalone runnable `# %%` Python script (`<stem>.py`, with IPython magics safely commented).
 
 ![Reproducibility Doctor flagging an edited-since-run cell, ghost variable, and missing random seed](docs/reproducibility-doctor.png)
+
+---
+
+### 9. Going Back: Delete, Rewind & a Clean Agent Context
+
+Dead ends pollute an agent's context: even after you delete the cells, the agent still remembers the failed attempt. In cellmate the notebook is the record. Whenever you remove turns, the agent's conversation is reset, and its next turn starts from the cells that are left. The first turn after a reset gets a note that the notebook was rewound, the outline of the remaining cells, and live kernel state.
+
+![Hovering a request shows Rewind here and Delete; the Drawer outlines the turns](docs/going-back.png)
+
+- **Delete a turn**: hover a request and click **Delete**, or click **×** on a turn in the Drawer's outline. This removes the request and all of its answer cells, reverts the cell and `.py` edits it made, and clears it from the agent's context.
+- **Rewind here**: hover a request and click **Rewind here**, or **Rewind** in the Drawer outline. This keeps everything through that turn, deletes every cell and turn below it (latest first, so edits to earlier cells and `.py` files revert cleanly), and starts a fresh agent context. The command palette's *Rewind notebook & agent context to active cell* does the same from the active cell.
+- **`/rewind`**: removes the last turn and puts its prompt back in the ask line, so you can reword and resend it. `/rewind 3` removes the last three turns; `/rewind here` rewinds to the active cell.
+- **Deleting a request cell yourself** (`D, D`, cut): clears that turn from the agent's context. Its answer cells stay where they are; a toast offers to delete them too, and to revert any `.py` edits the turn made.
+- **Undo any of it**: each of these saves a checkpoint first. The toast's **Undo** puts the notebook back exactly as it was, and the checkpoint stays in the Drawer's timeline. **Restart & Run** in the same toast restarts the kernel and re-runs what's left, clearing variables that only deleted cells had made.
+- **Research Chat**: hover one of your messages and click **Edit & rewind** to drop it and everything after it and get it back in the input box to edit, or **×** to drop it and everything after it. The next reply starts a fresh agent session seeded with only the messages you kept.
+
+---
+
+### 10. Keeping Helper Code Out of the Notebook
+
+A long research session accumulates plotting helpers, dataset classes and metric functions that the narrative doesn't need. cellmate gives that code three places to live:
+
+- **Folded helper cells** (the notebook stays self-contained): the agent marks cells that only define bulky helpers (`run_cell(..., helper=True)`), and you can click **Fold as helper** on any code cell. A folded cell collapses to a one-line signature bar (`ƒ plot_ablation_grid(df, baseline) · class MetricMeter`) but still runs with **Run All** and in the exported `.py` script. Report `.md` export moves folded helpers into a collapsible Appendix.
+- **Project modules written by the agent**: the agent writes `.py` files only through `write_module` / `edit_module`. It uses them when you ask for a `.py` file, `@`-mention one, run `/extract` or `/modularize`, or when it's extending a local module the notebook already imports. Each change shows up on the turn as a module card listing the new functions and classes, with a diff and **Open split**. New files are written right away. Edits to your existing `.py` files wait for approval as an inline diff (`Alt+Enter` to accept). **Undo** reverts `.py` changes too.
+- **Extract to .py** (`/extract`, or the button on a code cell): moves the selected cells' functions and classes into a companion `helpers/<notebook>_helpers.py` or a `src/` module (new or appended). It carries over the imports and constants they depend on from earlier cells, then replaces the cell with `from … import …` and re-runs it. `/modularize` does this for the whole notebook and opens a clean `<name>-driver.ipynb`.
+- **Hot reload & stale-object warnings**: the kernel runs `%autoreload 2`, and a module is reloaded as soon as cellmate writes it. When a project `.py` file changes after a cell that imports from it last ran, the cell shows `src/model.py updated since [4] · Re-run`, so objects created from the old code are easy to spot.
+- **`@file.py:Symbol`**: `@`-mention a function or class (`@src/model.py:RotaryAttention`) to put its source in the agent's context. The Drawer's Project tab lists your modules and their symbols: click one to open the file split-screen at that line.
 
 ---
 
@@ -244,19 +292,22 @@ Ordinary analysis and plotting cells run immediately. The agent pauses and waits
 - **Delete or move files** (`rm`, `mv`, `os.remove`, `shutil.rmtree`, `Path.unlink`, `xargs rm`);
 - **Install or modify packages** (`pip install`, `uv pip install`, `conda install`, `%pip install`);
 - **Overwrite existing files** that the agent did not create itself (including variable-held paths, `Path` joins, `open(..., 'r+')`, `>>` shell appends, `sort -o`, and dynamic/computed write paths);
-- **Edit or delete your cells**, shown inline as a diff or confirmation bar.
+- **Edit or delete your cells**, shown inline as a diff or confirmation bar;
+- **Edit an existing project `.py` file** it didn't create (`write_module` / `edit_module`), shown inline as a diff.
 
-`peek()` is strictly read-only: any code flagged with a risk or file write/append is refused by the server before reaching the kernel. Each category can be toggled in **Settings → Settings Editor → Cellmate** (`askBefore.shell`, `delete`, `install`, `overwrite`, `editMyCells`, default agent/models, and `suggestRename`).
+`peek()` is strictly read-only: any code flagged with a risk or file write/append is refused by the server before reaching the kernel. Each category can be toggled in **Settings → Settings Editor → Cellmate** (`askBefore.shell`, `delete`, `install`, `overwrite`, `editMyCells`, `editProjectFiles`, default agent/models, and `suggestRename`).
 
-> **Security note:** `risk.py` is a best-effort static AST/shell check for interactive research convenience, not an OS sandbox. Claude Code is restricted to read-only built-in tools (`Read`, `Glob`, `Grep`, `WebSearch`, `WebFetch`) plus the notebook MCP server. Antigravity's built-in terminal requests are refused, though `agy`'s file-edit tool does not request client permission first; it is instructed to work strictly through notebook cells, and any direct file edit it makes is flagged as a warning on the turn's steps.
+> **Security note** ([full details](docs/security.md)): `risk.py` is a best-effort static AST/shell check for interactive research convenience, not an OS sandbox. Claude Code is restricted to read-only built-in tools (`Read`, `Glob`, `Grep`, `WebSearch`, `WebFetch`) plus the notebook MCP server, whose `write_module` / `edit_module` tools are the only way it writes files (project-relative `.py` paths, syntax-checked). Antigravity's built-in terminal requests are refused, though `agy`'s file-edit tool does not request client permission first; it is instructed to work strictly through notebook cells, and any direct file edit it makes is flagged as a warning on the turn's steps.
 
 ---
 
 ## Architecture & Development
 
+See **[docs/architecture.md](docs/architecture.md)** for how a turn flows through the browser, server, agent CLIs and kernel (with the WebSocket protocol and adapter details), and **[docs/development.md](docs/development.md)** for the edit loop, the test suite and its fake agents, and how to add tools, slash commands and settings.
+
 ```bash
 uv venv && source .venv/bin/activate && uv pip install -e '.[test]'
-cd labextension && jlpm install && jlpm run build:prod && jlpm test
+cd labextension && jlpm install && jlpm run build:prod && jlpm test   # tests import the compiled lib/
 mkdir -p ../.venv/share/jupyter/labextensions
 ln -sfn "$PWD/../src/cellmate/labextension" ../.venv/share/jupyter/labextensions/cellmate
 cd .. && pytest -v
@@ -267,7 +318,8 @@ cd .. && pytest -v
   - `hub.py`, `handlers.py`, `mcp.py`, `state.py` — per-window WebSocket, per-notebook and read-only chat `/cellmate/mcp/<token>` streamable HTTP MCP endpoints, out-of-band multi-tab chat & checkpoint persistence, project index, lab notes, fork/export/promote handlers, Antigravity quota polling, and GPU/RAM telemetry.
   - `agents/claude_code.py`, `agents/agy.py`, `catalog.py` — persistent `claude -p` (`stream-json`) and `agy acp` (JSON-RPC) adapters with live CLI model & quota discovery, multimodal prompts, and thinking streams.
   - `risk.py`, `doctor.py`, `export.py`, `outputs.py`, `prompts.py` — static risk checker, AST reproducibility doctor, Markdown/Python/Chat-to-Notebook distiller, rich HTML/Styler/SVG/Plotly output parser, and tool schemas.
-- **`labextension/`** — JupyterLab 4 prebuilt extension (`agent.ts`, `askline.ts`, `chat.ts`, `usage.ts`, `drawer.ts`, `inspector.ts`, `comparator.ts`, `selection.ts`, `mentions.ts`, `mergediff.ts`, `modelmenu.ts`, `catalog.ts`, `connection.ts`, `util.ts`).
+  - `modules.py` — project `.py` symbol index, `@file.py:Symbol` source injection, dependency-closed cell-to-module extraction, and the cell→module import map behind stale-cell warnings.
+- **`labextension/`** — JupyterLab 4 prebuilt extension (`agent.ts`, `askline.ts`, `chat.ts`, `usage.ts`, `drawer.ts`, `inspector.ts`, `comparator.ts`, `selection.ts`, `mentions.ts`, `mergediff.ts`, `modelmenu.ts`, `extract.ts`, `catalog.ts`, `connection.ts`, `util.ts`). The built output in `src/cellmate/labextension/` is committed: rebuild with `jlpm run build:prod` after frontend changes.
 - **`src/cellmate/magics.py` & `bridge.py`** — Legacy IPython `%load_ext cellmate` (`%%claude`, `%%agy`) magics for terminal IPython or VS Code notebooks.
 
 ## License
