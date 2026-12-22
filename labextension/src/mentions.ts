@@ -8,8 +8,8 @@
  */
 
 export interface IMentionCandidate {
-  kind: 'var' | 'cell' | 'notebook' | 'file' | 'cmd';
-  /** Token inserted after `@` or `/` (e.g. `train_df`, `[3]`, `src/model.py`, `verify`). */
+  kind: 'var' | 'cell' | 'symbol' | 'notebook' | 'file' | 'cmd';
+  /** Token inserted after `@` or `/` (e.g. `train_df`, `[3]`, `src/model.py:RotaryAttention`, `verify`). */
   token: string;
   label: string;
   detail: string;
@@ -62,6 +62,18 @@ export const SLASH_COMMANDS: ISlashCommand[] = [
     immediate: true
   },
   {
+    name: 'extract',
+    args: '[module.py]',
+    summary: 'Extract functions/classes from active cell(s) to a companion or src/ .py module',
+    immediate: true
+  },
+  {
+    name: 'modularize',
+    args: '[pkg-dir]',
+    summary: 'Extract reusable code into src/*.py and open a clean <name>-driver.ipynb (keeps original intact)',
+    immediate: true
+  },
+  {
     name: 'fork',
     args: '[branch-name]',
     summary: 'Branch this notebook up to the current cell into a new tab'
@@ -86,6 +98,12 @@ export const SLASH_COMMANDS: ISlashCommand[] = [
   {
     name: 'drawer',
     summary: 'Toggle the right-side Research Drawer (Ctrl/Cmd+Shift+L)',
+    immediate: true
+  },
+  {
+    name: 'rewind',
+    args: '[N|here]',
+    summary: 'Delete the last turn (or last N turns / below active cell) and purge polluted agent context',
     immediate: true
   },
   {
@@ -133,7 +151,7 @@ export function parseSlashSubmission(text: string): { cmd: string; rest: string 
 /** Detect an active `@...` mention right before `cursor`. */
 export function activeMentionQuery(text: string, cursor: number): IMentionQuery | null {
   const before = text.slice(0, cursor);
-  const m = /(?:^|(?<=[\s([{"']))@([\w./[\]-]*)$/.exec(before);
+  const m = /(?:^|(?<=[\s([{"']))@([\w./:[\]-]*)$/.exec(before);
   if (!m) {
     return null;
   }
@@ -198,6 +216,7 @@ export function extractCellReferences(text: string): { numbers: number[]; ids: s
 const KIND_TAG: Record<IMentionCandidate['kind'], string> = {
   var: 'var',
   cell: 'cell',
+  symbol: 'sym',
   notebook: 'nb',
   file: 'file',
   cmd: 'cmd'

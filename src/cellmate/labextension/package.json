@@ -53,7 +53,7 @@
     "outputDir": "../src/cellmate/labextension",
     "schemaDir": "schema",
     "_build": {
-      "load": "static/remoteEntry.e0a630240af4a1b8.js",
+      "load": "static/remoteEntry.9f1deefa051913a2.js",
       "extension": "./extension",
       "style": "./style"
     }

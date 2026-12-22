@@ -16,6 +16,8 @@ import {
 import { formatQuotedSelection } from '../lib/selection.js';
 import {
   KEY,
+  companionModuleFor,
+  extractPythonSignatures,
   formatDuration,
   formatTelemetryPill,
   meta,
@@ -185,4 +187,36 @@ test('UX pass v2 helpers: /checkpoint slash, telemetry formatting, selection quo
     { id: '3', cellId: 'c3', label: '[3] plot B', kind: 'svg', mime: 'image/svg+xml', content: '<svg/>', created: 3 }
   ];
   assert.deepEqual(visualPins(pins).map(p => p.id), ['1', '3']);
+});
+
+test('modularization helpers: signature stubs, companion paths, /extract & /modularize, and @file.py:Symbol queries', () => {
+  assert.equal(companionModuleFor('2026-12-22.ipynb'), 'helpers/nb_2026_12_22_helpers.py');
+  assert.equal(companionModuleFor('exp/sales-2025.ipynb'), 'helpers/sales_2025_helpers.py');
+
+  const pureSrc = [
+    'import numpy as np',
+    'EPS = 1e-6',
+    'def plot_ablation_grid(df: pd.DataFrame, baseline: float = 1.0):',
+    '    return df',
+    'class MetricMeter(object):',
+    '    def update(self, v):',
+    '        pass'
+  ].join('\n');
+  const sigs = extractPythonSignatures(pureSrc);
+  assert.deepEqual(sigs.signatures, ['def plot_ablation_grid(df, baseline)', 'class MetricMeter(object)']);
+  assert.equal(sigs.isPureDefinitions, true);
+
+  const mixedSrc = pureSrc + '\nres = plot_ablation_grid(sales)';
+  assert.equal(extractPythonSignatures(mixedSrc).isPureDefinitions, false);
+
+  assert.deepEqual(parseSlashSubmission('/extract src/metrics.py'), { cmd: 'extract', rest: 'src/metrics.py' });
+  assert.deepEqual(parseSlashSubmission('/modularize src/core'), { cmd: 'modularize', rest: 'src/core' });
+  assert.deepEqual(parseSlashSubmission('/rewind'), { cmd: 'rewind', rest: '' });
+  assert.deepEqual(parseSlashSubmission('/rewind 3'), { cmd: 'rewind', rest: '3' });
+  assert.deepEqual(parseSlashSubmission('/rewind here'), { cmd: 'rewind', rest: 'here' });
+  assert.equal(filterMentions(slashCandidates(), 'rew')[0].token, 'rewind');
+
+  // Colon in @src/model.py:RotaryAttention stays inside activeMentionQuery!
+  const symQ = activeMentionQuery('Refactor @src/model.py:Rotary', 29);
+  assert.deepEqual(symQ, { mode: 'mention', start: 9, end: 29, query: 'src/model.py:Rotary' });
 });

@@ -19,6 +19,7 @@ import { agentLabel, agentOf, IChoice, modelName, modelOf } from './catalog';
 import { Connection, Msg } from './connection';
 import { lineDiff } from './diff';
 import { IAuditReport, ICheckpointSummary, IDrawerNotebook, IOutlineEntry } from './drawer';
+import { openExtractDialog } from './extract';
 import {
   IVarInspection,
   VariableHoverController,
@@ -34,12 +35,14 @@ import {
   ICellTelemetry,
   IDeletedCell,
   IImageAttachment,
+  IModuleEditRecord,
   IMovedCell,
   IPinnedItem,
   IVarEntry,
   KEY,
   VARS_CODE,
   el,
+  extractPythonSignatures,
   formatDuration,
   formatTelemetryPill,
   meta,
@@ -66,7 +69,14 @@ export const DEFAULT_SETTINGS: ISettings = {
   claudeEffort: '',
   agyModel: '',
   agyEffort: '',
-  askBefore: { shell: true, delete: true, install: true, overwrite: true, editMyCells: true },
+  askBefore: {
+    shell: true,
+    delete: true,
+    install: true,
+    overwrite: true,
+    editMyCells: true,
+    editProjectFiles: true
+  },
   suggestRename: true,
   notifyLongRunsSeconds: 20
 };
@@ -152,6 +162,7 @@ class Turn {
   edits: Record<string, string> = {};
   deleted: IDeletedCell[] = [];
   moved: IMovedCell[] = [];
+  modules: IModuleEditRecord[] = [];
   noteId: string | null = null;
   noteText = '';
   noteTimer: number | null = null;
@@ -190,10 +201,11 @@ function latestThoughtLine(raw: string): string {
 }
 
 export interface IHostHooks {
-  openDoc?: (path: string) => void;
+  openDoc?: (path: string, opts?: { split?: boolean; line?: number }) => void;
   toggleDrawer?: () => void;
   openChat?: (initialPrompt?: string) => void;
   prefillChat?: (text: string, images?: IImageAttachment[]) => void;
+  scheduleModularizeOnOpen?: (path: string, pkgDir: string) => void;
 }
 
 export class NotebookAgent implements IDrawerNotebook {
@@ -278,11 +290,12 @@ export class NotebookAgent implements IDrawerNotebook {
           this.executedSource.set(w.model.id, w.model.sharedModel.getSource().trim());
         }
       }
-      this.nb.model?.cells.changed.connect(() => this.scheduleDecorate());
+      this.nb.model?.cells.changed.connect(() => this.onCellsModelChanged());
       this.decorateAll();
       this.showChoice();
       this.onChanged();
       void this.refreshVarsAsync();
+      this.syncCellImportDeps();
       if (this.conn.connected) {
         this.attachToServer();
       }
@@ -591,6 +604,16 @@ export class NotebookAgent implements IDrawerNotebook {
     });
     const files = await this.conn.requestFiles();
     const curPath = this.panel.context.path;
+    for (const mod of this.conn.modules) {
+      for (const s of mod.symbols) {
+        out.push({
+          kind: 'symbol',
+          token: `${mod.path}:${s.name}`,
+          label: `${mod.path}:${s.name}`,
+          detail: `${s.signature} (L${s.line})`
+        });
+      }
+    }
     for (const f of files) {
       if (f === curPath) {
         continue;
@@ -719,6 +742,7 @@ export class NotebookAgent implements IDrawerNotebook {
     this.setNbMeta({ sessions: undefined });
     this.ranSince.clear();
     this.restarted = false;
+    this.rewound = false;
     Notification.info('Started a new conversation. Cells and kernel variables are unchanged.', { autoClose: 4000 });
   }
 
@@ -783,8 +807,36 @@ export class NotebookAgent implements IDrawerNotebook {
         });
         return;
       case 'forked':
+        if (this.pendingModularizePkg) {
+          const pkg = this.pendingModularizePkg;
+          this.pendingModularizePkg = null;
+          Notification.success(`Created clean driver notebook ${m.path}`, { autoClose: 4500 });
+          this.hooks.scheduleModularizeOnOpen?.(m.path, pkg);
+          this.hooks.openDoc?.(m.path);
+          return;
+        }
         Notification.success(`Branched to ${m.path}`, { autoClose: 4000 });
         this.hooks.openDoc?.(m.path);
+        return;
+      case 'cell_imports_result':
+        this.cellModuleDeps.clear();
+        for (const [cid, list] of Object.entries((m.deps || {}) as Record<string, string[]>)) {
+          if (Array.isArray(list) && list.length) {
+            this.cellModuleDeps.set(cid, list);
+          }
+        }
+        return;
+      case 'module_changed':
+        void this.onExternalModuleChanged(String(m.module || ''), String(m.path || ''), Number(m.mtime || 0));
+        return;
+      case 'module_extracted':
+        void this.applyExtractedModule(m);
+        return;
+      case 'modules_reverted':
+        for (const modName of (m.modules || []) as string[]) {
+          void this.hotReloadModule(modName);
+        }
+        Notification.info(`Reverted module changes (${(m.paths || []).join(', ')})`, { autoClose: 3500 });
         return;
       case 'checkpoints':
         this.checkpointList = Array.isArray(m.checkpoints) ? m.checkpoints : [];
@@ -832,6 +884,10 @@ export class NotebookAgent implements IDrawerNotebook {
         this.closeNote(t);
         t.tools = t.tools.then(() => this.runTool(t, m));
         break;
+      case 'module_event':
+        this.closeNote(t);
+        this.recordTurnModuleEvent(t, m);
+        break;
       case 'done':
         void t.tools.then(() => this.finish(m));
         break;
@@ -876,8 +932,20 @@ export class NotebookAgent implements IDrawerNotebook {
       this.saveCheckpoint(rest || undefined);
       return true;
     }
+    if (cmd === 'extract') {
+      this.openExtractForSelection(rest || undefined);
+      return true;
+    }
+    if (cmd === 'modularize') {
+      this.startModularizeDriver(rest || undefined);
+      return true;
+    }
     if (cmd === 'drawer') {
       this.hooks.toggleDrawer?.();
+      return true;
+    }
+    if (cmd === 'rewind') {
+      this.handleRewindSlash(rest);
       return true;
     }
     if (cmd === 'reset') {
@@ -1098,6 +1166,7 @@ export class NotebookAgent implements IDrawerNotebook {
     }
     this.ranSince.clear();
     this.restarted = false;
+    this.rewound = false;
     const known = modelOf(this.conn.agents, c);
     const effort = !known || (known.efforts || []).includes(c.effort) ? c.effort : '';
     const ok = this.conn.send({
@@ -1135,6 +1204,7 @@ export class NotebookAgent implements IDrawerNotebook {
     const ctx: any = {
       kernel: sc.kernelDisplayName,
       restarted: this.restarted,
+      rewound: this.rewound || undefined,
       forked_from: this.nbMeta().forked_from
     };
     if (this.staleCells.size) {
@@ -1345,9 +1415,12 @@ export class NotebookAgent implements IDrawerNotebook {
     }
     if (cell.model.type === 'code') {
       this.executedSource.set(cell.model.id, cell.model.sharedModel.getSource().trim());
+      this.cellExecutedAt.set(cell.model.id, Date.now() / 1000);
       this.staleCells.delete(cell.model.id);
+      this.staleModuleCells.delete(cell.model.id);
       void this.finishCellTiming(cell as CodeCell, true);
       this.updateOutputActions(cell as CodeCell);
+      this.syncCellImportDeps();
     }
     this.changed.delete(cell.model.id);
     this.slot(cell, 'footer')?.querySelector(':scope > .mate-changed')?.remove();
@@ -1537,7 +1610,10 @@ export class NotebookAgent implements IDrawerNotebook {
         res = { status: 'failed', note: 'Not run: the researcher stopped this turn.' };
       } else if (m.name === 'run_cell') {
         this.ensureRequest(t);
-        res = await this.toolRunCell(t, m.args.code, m.risk || []);
+        res = await this.toolRunCell(t, m.args.code, m.risk || [], !!m.args.helper);
+      } else if (m.name === 'approve_module') {
+        this.ensureRequest(t);
+        res = await this.toolApproveModule(t, m.args);
       } else if (m.name === 'peek') {
         res = await this.toolPeek(t, m.args.code);
       } else if (m.name === 'edit_cell') {
@@ -1572,8 +1648,11 @@ export class NotebookAgent implements IDrawerNotebook {
     return risks.filter(r => ask[r.kind] !== false);
   }
 
-  private async toolRunCell(t: Turn, code: string, risks: any[]): Promise<IToolResult> {
-    const cell = this.insertForTurn(t, 'code', code);
+  private async toolRunCell(t: Turn, code: string, risks: any[], helperFlag = false): Promise<IToolResult> {
+    const sigInfo = extractPythonSignatures(code);
+    const isHelper = helperFlag || (sigInfo.isPureDefinitions && sigInfo.lines >= 22);
+    const extraMeta: ICCMeta = isHelper ? { helper: true, helper_folded: true } : {};
+    const cell = this.insertForTurn(t, 'code', code, extraMeta);
     const cid = cell.model.id;
     this.scrollTo(cell);
     const needs = this.needsOk(risks);
@@ -1616,8 +1695,13 @@ export class NotebookAgent implements IDrawerNotebook {
       this.scheduleVarsRefresh();
     }
     const outputs = cell.model.outputs.toJSON() as any[];
-    cell.model.id && this.executedSource.set(cell.model.id, cell.model.sharedModel.getSource().trim());
+    if (cell.model.id) {
+      this.executedSource.set(cell.model.id, cell.model.sharedModel.getSource().trim());
+      this.cellExecutedAt.set(cell.model.id, Date.now() / 1000);
+      this.staleModuleCells.delete(cell.model.id);
+    }
     this.staleCells.delete(cell.model.id);
+    this.syncCellImportDeps();
     const interrupted = outputs.some(o => o.output_type === 'error' && o.ename === 'KeyboardInterrupt');
     const ok = reply && (reply.content as any).status === 'ok';
     return { status: interrupted ? 'interrupted' : ok ? 'ok' : 'error', outputs };
@@ -2176,6 +2260,7 @@ export class NotebookAgent implements IDrawerNotebook {
         edits: t.edits,
         deleted: t.deleted.length ? t.deleted : undefined,
         moved: t.moved.length ? t.moved : undefined,
+        modules: t.modules.length ? t.modules : undefined,
         thought: t.thought.trim() ? t.thought.trim().slice(0, 6000) : undefined,
         warnings: t.activity.filter(a => a.warn).map(a => a.title),
         error: m.status === 'error' ? String(m.error || 'unknown error') : undefined
@@ -2235,7 +2320,8 @@ export class NotebookAgent implements IDrawerNotebook {
       (m.cells || []).length > 0 ||
       Object.keys(m.edits || {}).length > 0 ||
       (m.deleted || []).length > 0 ||
-      (m.moved || []).length > 0
+      (m.moved || []).length > 0 ||
+      (m.modules || []).length > 0
     );
   }
 
@@ -2292,58 +2378,413 @@ export class NotebookAgent implements IDrawerNotebook {
     }
     const m = meta(prompt);
     const sm = this.nb.model!.sharedModel;
-    sm.transact(() => {
-      for (const id of m.cells || []) {
-        const i = this.indexOf(id);
-        if (i >= 0) {
-          sm.deleteCell(i);
+    this.suppressTurnCascade = true;
+    try {
+      const childIds = new Set<string>(m.cells || []);
+      if (m.turn) {
+        for (const w of this.nb.widgets) {
+          if (w.model.id !== prompt.model.id && meta(w).role === 'agent' && meta(w).turn === m.turn) {
+            childIds.add(w.model.id);
+          }
         }
       }
-    });
-    for (const del of [...(m.deleted || [])].sort((a, b) => a.index - b.index)) {
-      const idx = Math.min(Math.max(0, del.index), this.nb.widgets.length);
-      const restored = this.insertCell(idx, del.type, del.source, {});
-      if (del.type === 'code' && del.outputs) {
-        const cm = (restored as CodeCell).model;
-        cm.outputs.fromJSON(del.outputs);
-        cm.executionCount = del.count ?? null;
+      const indicesToDelete = [...childIds]
+        .map(id => this.indexOf(id))
+        .filter(i => i >= 0)
+        .sort((a, b) => b - a);
+      if (indicesToDelete.length) {
+        sm.transact(() => {
+          for (const i of indicesToDelete) {
+            sm.deleteCell(i);
+          }
+        });
       }
-    }
-    for (const mv of [...(m.moved || [])].reverse()) {
-      const curIdx = this.indexOf(mv.id);
-      if (curIdx >= 0 && curIdx !== mv.fromIndex) {
-        const to = Math.min(Math.max(0, mv.fromIndex), this.nb.widgets.length - 1);
-        sm.moveCell(curIdx, to);
-      }
-    }
-    for (const [id, before] of Object.entries(m.edits || {})) {
-      const c = this.cellById(id);
-      if (!c) {
-        continue;
-      }
-      c.model.sharedModel.setSource(before);
-      if (c.model.type === 'code') {
-        const cm = (c as CodeCell).model;
-        const snap = this.beforeEdit.get(`${m.turn}:${id}`);
-        cm.outputs.clear();
-        cm.executionCount = null;
-        if (snap) {
-          cm.outputs.fromJSON(snap.outputs);
-          cm.executionCount = snap.count;
-          this.beforeEdit.delete(`${m.turn}:${id}`);
+      for (const del of [...(m.deleted || [])].sort((a, b) => a.index - b.index)) {
+        const idx = Math.min(Math.max(0, del.index), this.nb.widgets.length);
+        const restored = this.insertCell(idx, del.type, del.source, {});
+        if (del.type === 'code' && del.outputs) {
+          const cm = (restored as CodeCell).model;
+          cm.outputs.fromJSON(del.outputs);
+          cm.executionCount = del.count ?? null;
         }
       }
+      for (const mv of [...(m.moved || [])].reverse()) {
+        const curIdx = this.indexOf(mv.id);
+        if (curIdx >= 0 && curIdx !== mv.fromIndex) {
+          const to = Math.min(Math.max(0, mv.fromIndex), this.nb.widgets.length - 1);
+          sm.moveCell(curIdx, to);
+        }
+      }
+      for (const [id, before] of Object.entries(m.edits || {})) {
+        const c = this.cellById(id);
+        if (!c) {
+          continue;
+        }
+        c.model.sharedModel.setSource(before);
+        if (c.model.type === 'code') {
+          const cm = (c as CodeCell).model;
+          const snap = this.beforeEdit.get(`${m.turn}:${id}`);
+          cm.outputs.clear();
+          cm.executionCount = null;
+          if (snap) {
+            cm.outputs.fromJSON(snap.outputs);
+            cm.executionCount = snap.count;
+            this.beforeEdit.delete(`${m.turn}:${id}`);
+          }
+        }
+      }
+      if (m.modules && m.modules.length) {
+        this.conn.send({ type: 'module_revert', nb: this.nbid, edits: m.modules });
+      }
+      setMeta(prompt, {
+        cells: [],
+        edits: {},
+        deleted: undefined,
+        moved: undefined,
+        modules: undefined,
+        folded: undefined,
+        status: quiet ? m.status : 'undone'
+      });
+    } finally {
+      this.suppressTurnCascade = false;
     }
-    setMeta(prompt, {
-      cells: [],
-      edits: {},
-      deleted: undefined,
-      moved: undefined,
-      folded: undefined,
-      status: quiet ? m.status : 'undone'
-    });
+    if (!quiet) {
+      // Purge the undone turn from the persistent LLM session so dead-end attempts
+      // never pollute subsequent responses; surviving notebook cells re-ground the next turn.
+      this.purgeAgentContext();
+    }
     this.decorateAll();
     this.onChanged();
+  }
+
+  private purgeAgentContext(): void {
+    this.conn.send({ type: 'reset', nb: this.nbid });
+    this.setNbMeta({ sessions: undefined });
+    this.rewound = true;
+  }
+
+  /**
+   * Save a drawer checkpoint before a destructive edit and return an Undo action that
+   * puts back exactly this snapshot (held here, so it doesn't race the server's reply).
+   */
+  private undoSnapshot(label: string): () => void {
+    const snap = (this.nb.model as any)?.toJSON?.();
+    this.saveCheckpoint(label, 'auto');
+    return () => {
+      if (this.turn) {
+        Notification.info('Stop the running agent turn first.', { autoClose: 3500 });
+        return;
+      }
+      // an old toast's Undo would drop everything done since: keep that too
+      this.saveCheckpoint('Before undo', 'auto');
+      this.applyRestoredCheckpoint(snap, label);
+    };
+  }
+
+  private endIndexOfTurn(promptCell: Cell): number {
+    const pIdx = this.indexOf(promptCell.model.id);
+    if (pIdx < 0) {
+      return -1;
+    }
+    const m = meta(promptCell);
+    let end = pIdx;
+    for (const cid of m.cells || []) {
+      const idx = this.indexOf(cid);
+      if (idx > end) {
+        end = idx;
+      }
+    }
+    if (m.turn) {
+      for (let k = pIdx + 1; k < this.nb.widgets.length; k++) {
+        const km = meta(this.nb.widgets[k]);
+        if (km.role === 'agent' && km.turn === m.turn) {
+          end = Math.max(end, k);
+        } else if (km.role === 'prompt') {
+          break;
+        }
+      }
+    }
+    return end;
+  }
+
+  private async restartAndRunRemaining(): Promise<void> {
+    try {
+      await this.panel.sessionContext.restartKernel();
+      await this.panel.sessionContext.ready;
+      this.restarted = false;
+      void NotebookActions.runAll(this.nb, this.panel.sessionContext);
+    } catch (e) {
+      Notification.warning(`Kernel restart failed: ${e}`, { autoClose: 6000 });
+    }
+  }
+
+  /**
+   * Delete an entire turn (request cell + all LLM code/note cells + revert any cell/.py edits)
+   * and purge it from the agent's conversation context.
+   */
+  deleteTurn(promptCellId: string, opts: { skipCheckpoint?: boolean; prefillAsk?: boolean; quietToast?: boolean } = {}): void {
+    if (this.turn) {
+      Notification.info('Stop the running agent turn first.', { autoClose: 3500 });
+      return;
+    }
+    const prompt = this.cellById(promptCellId);
+    if (!prompt || !this.nb.model) {
+      return;
+    }
+    const m = meta(prompt);
+    const savedText = m.sent || prompt.model.sharedModel.getSource().trim();
+    const savedImages = this.extractCellAttachments(prompt);
+    const undoDelete = opts.skipCheckpoint ? null : this.undoSnapshot('Before deleting turn');
+    this.undo(prompt, true);
+    const sm = this.nb.model.sharedModel;
+    this.suppressTurnCascade = true;
+    try {
+      const idx = this.indexOf(prompt.model.id);
+      if (idx >= 0) {
+        if (sm.cells.length <= 1) {
+          sm.insertCell(0, { cell_type: 'code', source: '' });
+          sm.deleteCell(idx + 1);
+        } else {
+          sm.deleteCell(idx);
+        }
+      }
+      this.knownPromptTurns.delete(promptCellId);
+      if (this.nb.activeCellIndex >= this.nb.widgets.length) {
+        this.nb.activeCellIndex = Math.max(0, this.nb.widgets.length - 1);
+      }
+    } finally {
+      this.suppressTurnCascade = false;
+    }
+    this.purgeAgentContext();
+    this.decorateAll();
+    this.onChanged();
+
+    if (opts.prefillAsk) {
+      if (savedImages.length) {
+        this.askLine.setImages(savedImages);
+      }
+      this.askLine.setText(savedText);
+      this.focusEnd();
+    }
+
+    if (!opts.quietToast) {
+      const actions: { label: string; callback: () => void }[] = [
+        { label: 'Restart & Run', callback: () => void this.restartAndRunRemaining() }
+      ];
+      if (undoDelete) {
+        actions.push({ label: 'Undo', callback: undoDelete });
+      }
+      Notification.info('Deleted the turn and cleared it from the agent’s context.', { autoClose: 6000, actions });
+    }
+  }
+
+  /**
+   * Keep everything through `cellId` (or through the end of `cellId`'s turn if `cellId` is a request),
+   * delete all turns and cells below it in reverse order, and purge agent context to this point.
+   */
+  rewindAfter(cellId: string): void {
+    if (this.turn) {
+      Notification.info('Stop the running agent turn before rewinding.', { autoClose: 3500 });
+      return;
+    }
+    const anchor = this.cellById(cellId);
+    if (!anchor || !this.nb.model) {
+      return;
+    }
+    const am = meta(anchor);
+    let keepEndIdx = am.role === 'prompt' ? this.endIndexOfTurn(anchor) : this.indexOf(anchor.model.id);
+    if (am.role === 'agent' && am.turn) {
+      const parentPrompt = this.nb.widgets.find(w => meta(w).role === 'prompt' && meta(w).turn === am.turn);
+      if (parentPrompt) {
+        keepEndIdx = Math.max(keepEndIdx, this.endIndexOfTurn(parentPrompt));
+      }
+    }
+    if (keepEndIdx < 0 || keepEndIdx >= this.nb.widgets.length - 1) {
+      Notification.info('Already at the latest cell — click Delete on this turn to remove it too.', {
+        autoClose: 4000
+      });
+      return;
+    }
+
+    const keepEndCellId = this.nb.widgets[keepEndIdx].model.id;
+    const undoRewind = this.undoSnapshot('Before rewind');
+
+    let removedTurns = 0;
+    const beforeCount = this.nb.widgets.length;
+    const sm = this.nb.model.sharedModel;
+    this.suppressTurnCascade = true;
+    try {
+      // Undo any turns strictly below the anchor in reverse chronological order
+      // so edits to earlier cells and .py modules revert cleanly in LIFO order.
+      const laterPrompts = this.nb.widgets
+        .slice(keepEndIdx + 1)
+        .filter(w => meta(w).role === 'prompt')
+        .reverse();
+      removedTurns = laterPrompts.length;
+      for (const p of laterPrompts) {
+        this.undo(p, true);
+      }
+      const updatedKeepIdx = this.indexOf(keepEndCellId);
+      const cutFrom = (updatedKeepIdx >= 0 ? updatedKeepIdx : keepEndIdx) + 1;
+      sm.transact(() => {
+        for (let i = sm.cells.length - 1; i >= cutFrom; i--) {
+          sm.deleteCell(i);
+        }
+      });
+      this.nb.activeCellIndex = Math.min(this.nb.activeCellIndex, Math.max(0, this.nb.widgets.length - 1));
+    } finally {
+      this.suppressTurnCascade = false;
+    }
+
+    const removedCells = Math.max(0, beforeCount - this.nb.widgets.length);
+    this.purgeAgentContext();
+    this.decorateAll();
+    this.onChanged();
+
+    const turnDesc = removedTurns ? `${removedTurns} turn${removedTurns > 1 ? 's' : ''}, ` : '';
+    Notification.info(`Rewound (${turnDesc}${removedCells} cell${removedCells !== 1 ? 's' : ''} removed) · fresh agent context.`, {
+      autoClose: 6000,
+      actions: [
+        {
+          label: 'Restart & Run',
+          callback: () => void this.restartAndRunRemaining()
+        },
+        { label: 'Undo rewind', callback: undoRewind }
+      ]
+    });
+  }
+
+  rewindToActive(): void {
+    const active = this.nb.activeCell;
+    if (!active) {
+      return;
+    }
+    this.rewindAfter(active.model.id);
+  }
+
+  private handleRewindSlash(rest: string): void {
+    if (this.turn) {
+      Notification.info('Stop the running agent turn before rewinding.', { autoClose: 3500 });
+      return;
+    }
+    const arg = rest.trim().toLowerCase();
+    if (arg === 'here') {
+      this.rewindToActive();
+      return;
+    }
+    const prompts = this.nb.widgets.filter(w => meta(w).role === 'prompt');
+    if (!prompts.length) {
+      Notification.info('No agent turns in this notebook to rewind.', { autoClose: 3500 });
+      return;
+    }
+    const n = /^\d+$/.test(arg) ? Math.max(1, Math.min(prompts.length, Number(arg))) : 1;
+    if (n === 1 && !arg) {
+      // `/rewind` with no args removes the last turn & puts your prompt back in AskLine to tweak
+      this.deleteTurn(prompts[prompts.length - 1].model.id, { prefillAsk: true });
+      return;
+    }
+    const undoRewind = this.undoSnapshot(`Before rewinding ${n} turns`);
+    const targets = prompts.slice(-n).reverse();
+    for (const p of targets) {
+      this.deleteTurn(p.model.id, { skipCheckpoint: true, quietToast: true });
+    }
+    Notification.info(`Rewound last ${n} turn${n > 1 ? 's' : ''} · fresh agent context.`, {
+      autoClose: 6000,
+      actions: [
+        { label: 'Restart & Run', callback: () => void this.restartAndRunRemaining() },
+        { label: 'Undo rewind', callback: undoRewind }
+      ]
+    });
+  }
+
+  /**
+   * A request cell was deleted by hand (dd, cut): its turn is gone from the notebook, so
+   * drop it from the agent's context too. Its answer cells and .py edits are left alone
+   * (the request may have been cut to paste elsewhere); removing them is offered instead.
+   */
+  private onCellsModelChanged(): void {
+    if (!this.suppressTurnCascade && !this.turn && this.nb.model && this.knownPromptTurns.size) {
+      const presentIds = new Set(this.nb.widgets.map(w => w.model.id));
+      const gone: { id: string; turn: string; modules?: IModuleEditRecord[] }[] = [];
+      for (const [pid, info] of this.knownPromptTurns.entries()) {
+        if (!presentIds.has(pid)) {
+          gone.push({ id: pid, ...info });
+        }
+      }
+      if (gone.length) {
+        for (const g of gone) {
+          this.knownPromptTurns.delete(g.id);
+        }
+        this.purgeAgentContext();
+        this.offerOrphanCleanup(gone);
+      }
+    }
+    this.scheduleDecorate();
+  }
+
+  private orphanCellIds(turns: Set<string>): string[] {
+    return this.nb.widgets
+      .filter(w => meta(w).role === 'agent' && turns.has(meta(w).turn || ''))
+      .map(w => w.model.id);
+  }
+
+  private offerOrphanCleanup(gone: { turn: string; modules?: IModuleEditRecord[] }[]): void {
+    const turns = new Set(gone.map(g => g.turn).filter(Boolean));
+    const modules = gone.flatMap(g => g.modules || []);
+    const nCells = this.orphanCellIds(turns).length;
+    const what = gone.length > 1 ? `${gone.length} requests` : 'the request';
+    if (!nCells && !modules.length) {
+      Notification.info(`Deleted ${what} and cleared it from the agent’s context.`, { autoClose: 4000 });
+      return;
+    }
+    const parts = [];
+    if (nCells) {
+      parts.push(`${nCells} answer cell${nCells > 1 ? 's' : ''}`);
+    }
+    if (modules.length) {
+      parts.push(`revert ${[...new Set(modules.map(e => e.path))].join(', ')}`);
+    }
+    Notification.info(`Deleted ${what} and cleared it from the agent’s context. Its answer is still here.`, {
+      autoClose: 8000,
+      actions: [
+        {
+          label: `Delete ${parts.join(' + ')}`,
+          callback: () => this.deleteOrphans(turns, modules)
+        }
+      ]
+    });
+  }
+
+  private deleteOrphans(turns: Set<string>, modules: IModuleEditRecord[]): void {
+    if (this.turn || !this.nb.model) {
+      return;
+    }
+    const ids = this.orphanCellIds(turns);
+    const undoDelete = this.undoSnapshot('Before deleting answer cells');
+    const sm = this.nb.model.sharedModel;
+    this.suppressTurnCascade = true;
+    try {
+      const indices = ids.map(id => this.indexOf(id)).filter(i => i >= 0).sort((a, b) => b - a);
+      if (indices.length >= sm.cells.length) {
+        // never let the notebook reach 0 cells (Yjs `Length exceeded!` in activeCell observers)
+        sm.insertCell(0, { cell_type: 'code', source: '' });
+        indices.forEach(i => sm.deleteCell(i + 1));
+      } else {
+        sm.transact(() => indices.forEach(i => sm.deleteCell(i)));
+      }
+      this.nb.activeCellIndex = Math.min(this.nb.activeCellIndex, Math.max(0, this.nb.widgets.length - 1));
+    } finally {
+      this.suppressTurnCascade = false;
+    }
+    if (modules.length) {
+      this.conn.send({ type: 'module_revert', nb: this.nbid, edits: modules });
+    }
+    this.decorateAll();
+    this.onChanged();
+    Notification.info(`Deleted ${ids.length} answer cell${ids.length !== 1 ? 's' : ''}.`, {
+      autoClose: 6000,
+      actions: [{ label: 'Undo', callback: undoDelete }]
+    });
   }
 
   retry(prompt: Cell): void {
@@ -2483,34 +2924,40 @@ export class NotebookAgent implements IDrawerNotebook {
     this.nb.deselectAll();
     this.nb.activeCellIndex = 0;
 
-    // Insert a temporary guard cell at index 0 so `sm.cells` never empties to 0
-    // (avoiding Yjs `Length exceeded!` in JupyterLab's activeCell observers)
-    // while clearing all old cell IDs before re-inserting restored cells.
-    sm.insertCell(0, { cell_type: 'code', source: '' });
-    while (sm.cells.length > 1) {
-      sm.deleteCell(sm.cells.length - 1);
+    this.suppressTurnCascade = true;
+    try {
+      // Insert a temporary guard cell at index 0 so `sm.cells` never empties to 0
+      // (avoiding Yjs `Length exceeded!` in JupyterLab's activeCell observers)
+      // while clearing all old cell IDs before re-inserting restored cells.
+      sm.insertCell(0, { cell_type: 'code', source: '' });
+      while (sm.cells.length > 1) {
+        sm.deleteCell(sm.cells.length - 1);
+      }
+      savedCells.forEach((c: any, idx: number) => {
+        const src = Array.isArray(c.source) ? c.source.join('') : String(c.source || '');
+        const spec: any = {
+          cell_type: c.cell_type || 'code',
+          source: src,
+          metadata: c.metadata || {}
+        };
+        if (c.id) {
+          spec.id = c.id;
+        }
+        if (c.attachments) {
+          spec.attachments = c.attachments;
+        }
+        if (spec.cell_type === 'code') {
+          spec.execution_count = c.execution_count ?? null;
+          spec.outputs = Array.isArray(c.outputs) ? c.outputs : [];
+        }
+        sm.insertCell(idx + 1, spec);
+      });
+      sm.deleteCell(0);
+      this.nb.activeCellIndex = 0;
+    } finally {
+      this.suppressTurnCascade = false;
     }
-    savedCells.forEach((c: any, idx: number) => {
-      const src = Array.isArray(c.source) ? c.source.join('') : String(c.source || '');
-      const spec: any = {
-        cell_type: c.cell_type || 'code',
-        source: src,
-        metadata: c.metadata || {}
-      };
-      if (c.id) {
-        spec.id = c.id;
-      }
-      if (c.attachments) {
-        spec.attachments = c.attachments;
-      }
-      if (spec.cell_type === 'code') {
-        spec.execution_count = c.execution_count ?? null;
-        spec.outputs = Array.isArray(c.outputs) ? c.outputs : [];
-      }
-      sm.insertCell(idx + 1, spec);
-    });
-    sm.deleteCell(0);
-    this.nb.activeCellIndex = 0;
+    this.purgeAgentContext();
 
     this.staleCells.clear();
     this.executedSource.clear();
@@ -2602,6 +3049,379 @@ export class NotebookAgent implements IDrawerNotebook {
       this.askLine.setText((cur ? `${cur} ` : '') + token);
     }
     this.focusEnd();
+  }
+
+  mentionSymbol(path: string, symbol: string): void {
+    const token = `@${path}:${symbol} `;
+    const cur = this.askLine.text;
+    if (!cur.includes(`@${path}:${symbol}`)) {
+      this.askLine.setText((cur ? `${cur} ` : '') + token);
+    }
+    this.focusEnd();
+  }
+
+  // ---- Helper signature stubs, Extract to .py, Module Cards & Hot-Reload ------
+
+  private renderHelperStub(cell: CodeCell): void {
+    const host = this.slot(cell, 'header');
+    if (!host) {
+      return;
+    }
+    const m = meta(cell);
+    host.querySelector(':scope > .mate-helper-stub')?.remove();
+    if (!m.helper) {
+      cell.removeClass('mate-helper-folded');
+      return;
+    }
+    const folded = m.helper_folded !== false;
+    cell.toggleClass('mate-helper-folded', folded);
+    const info = extractPythonSignatures(cell.model.sharedModel.getSource());
+    const stub = el('div', 'mate-helper-stub' + (folded ? '' : ' mate-helper-open'));
+    const badge = el('span', 'mate-helper-fn', 'ƒ');
+    const summaryText = info.signatures.length
+      ? `${info.signatures.slice(0, 4).join(' · ')}${info.signatures.length > 4 ? ' …' : ''}`
+      : 'Helper definitions';
+    const sigSpan = el('span', 'mate-helper-sigs', summaryText);
+    const linesSpan = el('span', 'mate-helper-lines', `(${info.lines} lines)`);
+
+    const acts = el('div', 'mate-helper-acts');
+    const toggleBtn = el('button', 'mate-link mate-link-strong', folded ? 'Expand' : 'Fold helper');
+    toggleBtn.type = 'button';
+    toggleBtn.addEventListener('click', () => {
+      setMeta(cell, { helper_folded: !folded });
+      this.renderHelperStub(cell);
+    });
+    const extBtn = el('button', 'mate-link', 'Extract to .py');
+    extBtn.type = 'button';
+    extBtn.title = 'Move these definitions into a companion or project .py module';
+    extBtn.addEventListener('click', () => this.openExtractForSelection(undefined, [cell.model.id]));
+    const unmarkBtn = el('button', 'mate-link', '×');
+    unmarkBtn.type = 'button';
+    unmarkBtn.title = 'Keep expanded as a regular code cell';
+    unmarkBtn.addEventListener('click', () => {
+      setMeta(cell, { helper: undefined, helper_folded: undefined });
+      this.renderHelperStub(cell);
+      this.updateOutputActions(cell);
+    });
+    acts.append(toggleBtn, extBtn, unmarkBtn);
+    stub.append(badge, sigSpan, linesSpan, acts);
+    host.append(stub);
+  }
+
+  openExtractForSelection(presetDest?: string, explicitIds?: string[]): void {
+    const selected = explicitIds?.length
+      ? explicitIds.map(id => this.cellById(id)).filter((c): c is Cell => !!c && c.model.type === 'code')
+      : this.nb.widgets.filter(w => this.nb.isSelectedOrActive(w) && w.model.type === 'code');
+    if (!selected.length) {
+      Notification.info('Select a code cell containing functions or classes to extract.', { autoClose: 3500 });
+      return;
+    }
+    const targetIds = selected.map(w => w.model.id);
+    const allSigs: string[] = [];
+    for (const c of selected) {
+      allSigs.push(...extractPythonSignatures(c.model.sharedModel.getSource()).signatures);
+    }
+
+    const sendExtract = (destPath: string, generateTest: boolean) => {
+      const cells = this.nb.widgets.map(w => this.cellJSON(w.model.id, true)).filter(Boolean);
+      this.conn.send({
+        type: 'extract_module',
+        nb: this.nbid,
+        cells,
+        target_ids: targetIds,
+        dest_path: destPath,
+        generate_test: generateTest
+      });
+    };
+
+    if (presetDest && presetDest.trim()) {
+      sendExtract(presetDest.trim(), false);
+      return;
+    }
+    openExtractDialog({
+      nbPath: this.path || 'notebook.ipynb',
+      defaultPkg: this.conn.defaultPkg,
+      existingModules: this.conn.modules,
+      signatures: allSigs,
+      onConfirm: sendExtract
+    });
+  }
+
+  private async applyExtractedModule(m: Msg): Promise<void> {
+    this.saveCheckpoint(`Before Extract to ${m.rel_path}`, 'auto');
+    const primary = this.cellById(String(m.primary_cell_id || ''));
+    if (primary && primary.model.type === 'code') {
+      setMeta(primary, { helper: undefined, helper_folded: undefined });
+      primary.model.sharedModel.setSource(String(m.replacement_code || ''));
+      this.renderHelperStub(primary as CodeCell);
+    }
+    for (const remId of (m.removed_cell_ids || []) as string[]) {
+      const idx = this.indexOf(remId);
+      if (idx >= 0) {
+        this.nb.model?.sharedModel.deleteCell(idx);
+      }
+    }
+    await this.hotReloadModule(String(m.module || ''));
+    if (primary && primary.model.type === 'code') {
+      await this.panel.sessionContext.ready;
+      if (this.panel.sessionContext.session?.kernel) {
+        this.startCellTiming(primary.model.id);
+        await CodeCell.execute(primary as CodeCell, this.panel.sessionContext);
+        this.executedSource.set(primary.model.id, primary.model.sharedModel.getSource().trim());
+        this.cellExecutedAt.set(primary.model.id, Date.now() / 1000);
+        void this.finishCellTiming(primary as CodeCell, false);
+      }
+    }
+    this.syncCellImportDeps();
+    this.decorateAll();
+    this.onChanged();
+
+    Notification.success(`Extracted ${(m.exported || []).join(', ')} → ${m.rel_path}`, {
+      autoClose: 5500,
+      actions: this.hooks.openDoc
+        ? [
+            {
+              label: 'Open split',
+              displayType: 'accent',
+              callback: () => this.hooks.openDoc?.(m.rel_path, { split: true })
+            }
+          ]
+        : []
+    });
+
+    if (m.generate_test) {
+      const modStem = String(m.rel_path || 'module.py')
+        .split('/')
+        .pop()!
+        .replace(/\.py$/i, '');
+      void this.ask(
+        `Write a concise sanity pytest module in \`tests/test_${modStem}.py\` (via write_module) covering ` +
+          `${(m.exported || []).map((x: string) => `\`${x}\``).join(', ')} in @${m.rel_path} (shapes, edge cases, NaNs), ` +
+          `and verify the assertions via peek().`
+      );
+    }
+  }
+
+  private async toolApproveModule(t: Turn, args: any): Promise<IToolResult> {
+    if (this.settings().askBefore.editProjectFiles === false) {
+      return { status: 'ok' };
+    }
+    const hostCell = (t.promptId && this.cellById(t.promptId)) || (t.target && this.cellById(t.target)) || null;
+    if (!hostCell) {
+      return { status: 'ok' };
+    }
+    const who = agentLabel(this.conn.agents, t.agent);
+    const bar = el('div', 'mate-bar mate-bar-review mate-mod-review');
+    const hdrRow = el('div', 'mate-mod-review-hdr');
+    const desc = args.summary
+      ? `${who} proposes updating ${args.path}: ${args.summary}`
+      : `${who} proposes updating ${args.path}.`;
+    hdrRow.append(el('span', 'mate-bar-text', desc));
+    if (this.hooks.openDoc) {
+      const openBtn = el('button', 'mate-link', 'Open file');
+      openBtn.type = 'button';
+      openBtn.addEventListener('click', () => this.hooks.openDoc?.(args.path, { split: true }));
+      hdrRow.append(openBtn);
+    }
+    bar.append(hdrRow);
+
+    const pre = el('pre', 'mate-diff');
+    for (const line of lineDiff(String(args.before || ''), String(args.after || ''))) {
+      pre.append(
+        el('span', line.op === '+' ? 'mate-add' : line.op === '-' ? 'mate-del' : '', `${line.op} ${line.text}\n`)
+      );
+    }
+    bar.append(pre);
+
+    const d = await this.decide(t, hostCell, 'footer', bar, 'Accept module edit', 'Reject');
+    if (!d.ok) {
+      return { status: 'declined', note: d.reason || 'they rejected the module edit' };
+    }
+    return { status: 'ok' };
+  }
+
+  private recordTurnModuleEvent(t: Turn, m: Msg): void {
+    const existingIdx = t.modules.findIndex(x => x.path === m.path);
+    if (existingIdx >= 0) {
+      // Keep original `existed` and `before` from start of turn so Undo restores initial state
+      t.modules[existingIdx] = {
+        ...t.modules[existingIdx],
+        after: String(m.after || ''),
+        symbols: Array.isArray(m.symbols) ? m.symbols : t.modules[existingIdx].symbols,
+        summary: m.summary || t.modules[existingIdx].summary
+      };
+    } else {
+      t.modules.push({
+        path: String(m.path || ''),
+        module: String(m.module || ''),
+        action: m.action === 'updated' ? 'updated' : 'created',
+        existed: !!m.existed,
+        before: String(m.before || ''),
+        after: String(m.after || ''),
+        symbols: Array.isArray(m.symbols) ? m.symbols : [],
+        summary: m.summary ? String(m.summary) : undefined
+      });
+    }
+    t.live = `${m.action === 'updated' ? 'Updated' : 'Created'} ${m.path}`;
+    void this.hotReloadModule(String(m.module || ''), String(m.path || ''), Number(m.mtime || 0));
+    this.renderLive();
+  }
+
+  private renderModuleCards(host: HTMLElement, mods: IModuleEditRecord[]): void {
+    let box = host.querySelector(':scope > .mate-mod-cards') as HTMLDivElement | null;
+    if (!mods || !mods.length) {
+      box?.remove();
+      return;
+    }
+    if (!box) {
+      box = el('div', 'mate-mod-cards');
+      const metaNode = host.querySelector(':scope > .mate-meta');
+      if (metaNode && metaNode.nextSibling) {
+        host.insertBefore(box, metaNode.nextSibling);
+      } else {
+        host.append(box);
+      }
+    }
+    box.textContent = '';
+
+    for (const rec of mods) {
+      const card = el('div', 'mate-mod-card');
+      const row = el('div', 'mate-mod-card-row');
+      const badge = el(
+        'span',
+        'mate-ckpt-kind' + (rec.action === 'updated' ? ' mate-ckpt-auto' : ''),
+        rec.action
+      );
+      const pathBtn = el('button', 'mate-mod-card-path', rec.path);
+      pathBtn.type = 'button';
+      pathBtn.title = `Open ${rec.path} side-by-side`;
+      pathBtn.addEventListener('click', () => this.hooks.openDoc?.(rec.path, { split: true }));
+
+      const lineCount = (rec.after || '').split('\n').filter(Boolean).length;
+      const symText =
+        rec.symbols && rec.symbols.length
+          ? rec.symbols.slice(0, 3).join(' · ') + (rec.symbols.length > 3 ? ' …' : '')
+          : rec.summary || `${lineCount} lines`;
+      const detailSpan = el('span', 'mate-mod-card-det', symText);
+
+      const diffDetails = document.createElement('details');
+      diffDetails.className = 'mate-mod-card-diff-wrap';
+      const diffToggle = el('button', 'mate-link', 'Diff');
+      diffToggle.type = 'button';
+      const splitBtn = el('button', 'mate-link mate-link-strong', 'Open split');
+      splitBtn.type = 'button';
+      splitBtn.addEventListener('click', () => this.hooks.openDoc?.(rec.path, { split: true }));
+
+      const diffPre = el('pre', 'mate-diff mate-mod-diff');
+      diffPre.hidden = true;
+      diffToggle.addEventListener('click', () => {
+        diffPre.hidden = !diffPre.hidden;
+        if (!diffPre.hidden && !diffPre.childNodes.length) {
+          for (const ln of lineDiff(rec.before || '', rec.after || '')) {
+            diffPre.append(
+              el('span', ln.op === '+' ? 'mate-add' : ln.op === '-' ? 'mate-del' : '', `${ln.op} ${ln.text}\n`)
+            );
+          }
+        }
+      });
+
+      row.append(badge, pathBtn, detailSpan, diffToggle, splitBtn);
+      card.append(row, diffPre);
+      box.append(card);
+    }
+  }
+
+  private syncCellImportDeps(): void {
+    const codeCells = this.nb.widgets
+      .filter(w => w.model.type === 'code' && (w as CodeCell).model.executionCount !== null)
+      .map(w => ({ id: w.model.id, source: w.model.sharedModel.getSource() }));
+    if (codeCells.length) {
+      this.conn.send({ type: 'cell_imports', nb: this.nbid, cells: codeCells });
+    }
+  }
+
+  private async hotReloadModule(modName: string, relPath?: string, mtime?: number): Promise<void> {
+    if (!modName) {
+      return;
+    }
+    const k = this.panel.sessionContext.session?.kernel ?? null;
+    if (!k) {
+      return;
+    }
+    const safeMod = JSON.stringify(modName);
+    const code = `
+def __cc_hot_reload(_m):
+    import importlib, sys
+    ip = get_ipython()
+    if not getattr(ip, "_cellmate_autoreload", False):
+        try:
+            ip.run_line_magic("load_ext", "autoreload")
+            ip.run_line_magic("autoreload", "2")
+            ip._cellmate_autoreload = True
+        except Exception:
+            pass
+    importlib.invalidate_caches()
+    if _m in sys.modules:
+        try:
+            importlib.reload(sys.modules[_m])
+        except Exception:
+            pass
+try:
+    __cc_hot_reload(${safeMod})
+finally:
+    globals().pop("__cc_hot_reload", None)
+`;
+    await this.silentExecText(k, code, 2500);
+    if (relPath && mtime) {
+      this.flagStaleDependentCells(relPath, mtime);
+    }
+  }
+
+  private async onExternalModuleChanged(modName: string, relPath: string, mtime: number): Promise<void> {
+    await this.hotReloadModule(modName, relPath, mtime);
+  }
+
+  private flagStaleDependentCells(relPath: string, mtime: number): void {
+    let changedAny = false;
+    for (const [cid, deps] of this.cellModuleDeps.entries()) {
+      if (!deps.includes(relPath)) {
+        continue;
+      }
+      const ranAt = this.cellExecutedAt.get(cid) || 0;
+      if (ranAt > 0 && mtime > ranAt + 0.05) {
+        const cell = this.cellById(cid);
+        if (cell && cell.model.type === 'code') {
+          this.staleModuleCells.set(cid, relPath);
+          this.updateOutputActions(cell as CodeCell);
+          changedAny = true;
+        }
+      }
+    }
+    if (changedAny) {
+      this.onChanged();
+    }
+  }
+
+  private startModularizeDriver(targetPkg?: string): void {
+    const pkg = (targetPkg || this.conn.defaultPkg || 'src').replace(/\/+$/, '');
+    const base = (this.panel.context.path.split('/').pop() || 'notebook').replace(/\.ipynb$/i, '');
+    this.pendingModularizePkg = pkg;
+    const nbJson = (this.nb.model as any)?.toJSON?.();
+    this.conn.send({
+      type: 'fork',
+      nb: this.nbid,
+      name: `${base}-driver`,
+      notebook: nbJson
+    });
+  }
+
+  runModularizeTurn(pkgDir: string): void {
+    void this.ask(
+      `Modularize this branched driver notebook into \`${pkgDir}/\`: extract reusable data loaders, model/math ` +
+        `components, metrics, and plotting utilities into clean \`${pkgDir}/*.py\` modules using \`write_module\`, ` +
+        `replace the bulky cells in this driver notebook with concise imports + experiment driver steps (removing ` +
+        `dead-end scratch cells via \`delete_cell\`), and execute the driver cells top to bottom to verify reproduction.`
+    );
   }
 
   compareTwoPins(pinA: IPinnedItem, pinB: IPinnedItem, where: 'notebook' | 'chat'): void {
@@ -2903,13 +3723,15 @@ export class NotebookAgent implements IDrawerNotebook {
           state === 'working' || state === 'waiting'
             ? `${who} · ${state}`
             : `${m.model || who}${m.elapsed !== undefined ? ` · ${secs(m.elapsed * 1000)}` : ''}`;
+        const endIdx = this.endIndexOfTurn(w);
         entries.push({
           cellId: w.model.id,
           kind: 'turn',
           title: src.slice(0, 72),
           subtitle: sub,
           state,
-          folded: !!m.folded
+          folded: !!m.folded,
+          hasAfter: endIdx >= 0 && endIdx < this.nb.widgets.length - 1
         });
       } else if (w.model.type === 'markdown' && !m.role) {
         const line = w.model.sharedModel.getSource().trim().split('\n')[0] || '';
@@ -3027,14 +3849,19 @@ export class NotebookAgent implements IDrawerNotebook {
   private decorateAll(): void {
     const ws = this.nb.widgets;
     const foldedIds = new Set<string>();
+    const nextPrompts = new Map<string, { turn: string; modules?: IModuleEditRecord[] }>();
     for (const w of ws) {
       const m = meta(w);
-      if (m.role === 'prompt' && m.folded) {
-        for (const id of this.foldableCellsOf(w)) {
-          foldedIds.add(id);
+      if (m.role === 'prompt') {
+        nextPrompts.set(w.model.id, { turn: m.turn || '', modules: m.modules });
+        if (m.folded) {
+          for (const id of this.foldableCellsOf(w)) {
+            foldedIds.add(id);
+          }
         }
       }
     }
+    this.knownPromptTurns = nextPrompts;
     ws.forEach((c, i) => this.decorate(c, i, foldedIds));
   }
 
@@ -3073,6 +3900,7 @@ export class NotebookAgent implements IDrawerNotebook {
       this.renderRequest(cell);
     } else {
       this.slot(cell, 'footer')?.querySelector(':scope > .mate-meta')?.remove();
+      this.slot(cell, 'footer')?.querySelector(':scope > .mate-mod-cards')?.remove();
       this.slot(cell, 'footer')?.querySelector(':scope > .mate-steps')?.remove();
       for (const s of ['draft', 'working', 'waiting', 'stopping', 'ok', 'stopped', 'undone', 'error']) {
         cell.removeClass(`mate-state-${s}`);
@@ -3080,8 +3908,12 @@ export class NotebookAgent implements IDrawerNotebook {
     }
     if (cell.model.type === 'code') {
       this.watchOutputs(cell as CodeCell);
+      this.renderHelperStub(cell as CodeCell);
       this.updateFixBar(cell as CodeCell);
       this.updateOutputActions(cell as CodeCell);
+    } else {
+      cell.removeClass('mate-helper-folded');
+      this.slot(cell, 'header')?.querySelector(':scope > .mate-helper-stub')?.remove();
     }
   }
 
@@ -3239,6 +4071,14 @@ export class NotebookAgent implements IDrawerNotebook {
         }
         const createdIds = (m.cells || []).filter(id => this.indexOf(id) >= 0);
         const endId = createdIds.length ? createdIds[createdIds.length - 1] : cell.model.id;
+        const endIdx = this.endIndexOfTurn(cell);
+        if (endIdx >= 0 && endIdx < this.nb.widgets.length - 1) {
+          button(
+            'Rewind here',
+            'Keep through this turn, delete all cells/turns below it, and reset agent context to this point',
+            () => this.rewindAfter(cell.model.id)
+          );
+        }
         button('Fork', 'Branch a new notebook containing everything up to the end of this turn', () =>
           this.forkHere(endId)
         );
@@ -3246,12 +4086,20 @@ export class NotebookAgent implements IDrawerNotebook {
         if (this.hasUndoableChanges(m)) {
           button(
             'Undo',
-            'Remove cells it added and restore cells it edited, moved, or deleted (kernel variables stay)',
+            'Remove cells it added and restore cells or .py modules it edited, moved, or deleted (keeps request)',
             () => this.undo(cell)
           );
         }
+        button(
+          'Delete',
+          'Delete this request and all its LLM response cells, and purge it from agent context',
+          () => this.deleteTurn(cell.model.id),
+          'mate-link mate-link-danger'
+        );
       }
     }
+    const modList = t ? t.modules : m.modules || [];
+    this.renderModuleCards(host, modList);
   }
 
   private toggleSteps(cell: Cell, activity: IActivity[], thought = ''): void {
@@ -3358,9 +4206,14 @@ export class NotebookAgent implements IDrawerNotebook {
     const pinnable = !hasErr && this.extractPinnable(cell) !== null;
     const hasImg = !hasErr && outputs.some(o => o.data?.['image/png'] || o.data?.['image/jpeg'] || o.data?.['image/webp']);
     const isStale = this.staleCells.has(cell.model.id) && cell.model.executionCount !== null;
+    const staleMod = this.staleModuleCells.get(cell.model.id);
     const telemText = cell.model.executionCount !== null ? formatTelemetryPill(meta(cell).telemetry) : '';
+    const src = cell.model.sharedModel.getSource();
+    const sigInfo = extractPythonSignatures(src);
+    const hasDefs = sigInfo.signatures.length > 0;
+    const isHelper = !!meta(cell).helper;
     let bar = host.querySelector(':scope > .mate-out-actions') as HTMLElement | null;
-    if (!pinnable && !isStale && !telemText) {
+    if (!pinnable && !isStale && !staleMod && !telemText && !hasDefs) {
       bar?.remove();
       return;
     }
@@ -3383,6 +4236,48 @@ export class NotebookAgent implements IDrawerNotebook {
       );
       staleTag.title = 'Code changed after this cell last ran; re-run so outputs and kernel variables match.';
       bar.append(staleTag);
+    }
+    if (staleMod) {
+      const modWrap = el('span', 'mate-stale-mod');
+      modWrap.append(
+        el('span', 'mate-stale-tag', `${staleMod} updated since [${cell.model.executionCount ?? '?'}] · `)
+      );
+      const rerunBtn = el('button', 'mate-link mate-link-strong', 'Re-run');
+      rerunBtn.type = 'button';
+      rerunBtn.title = `Reload ${staleMod} and re-execute this cell`;
+      rerunBtn.addEventListener('click', () => {
+        this.staleModuleCells.delete(cell.model.id);
+        this.updateOutputActions(cell);
+        void this.panel.sessionContext.ready.then(() => {
+          this.startCellTiming(cell.model.id);
+          void CodeCell.execute(cell, this.panel.sessionContext).then(() => {
+            this.executedSource.set(cell.model.id, cell.model.sharedModel.getSource().trim());
+            this.cellExecutedAt.set(cell.model.id, Date.now() / 1000);
+            void this.finishCellTiming(cell, false);
+            this.scheduleVarsRefresh();
+          });
+        });
+      });
+      modWrap.append(rerunBtn);
+      bar.append(modWrap);
+    }
+    if (hasDefs && !isHelper) {
+      const foldHelperBtn = el('button', 'mate-link', 'Fold as helper');
+      foldHelperBtn.type = 'button';
+      foldHelperBtn.title = 'Collapse this helper cell into a 1-line signature stub (tucked into Appendix on Report .md export)';
+      foldHelperBtn.addEventListener('click', () => {
+        setMeta(cell, { helper: true, helper_folded: true });
+        this.renderHelperStub(cell);
+        this.updateOutputActions(cell);
+      });
+      bar.append(foldHelperBtn);
+    }
+    if (hasDefs) {
+      const extractBtn = el('button', 'mate-link', 'Extract to .py');
+      extractBtn.type = 'button';
+      extractBtn.title = 'Move definitions & required imports into a companion or src/ .py module and replace with import';
+      extractBtn.addEventListener('click', () => this.openExtractForSelection(undefined, [cell.model.id]));
+      bar.append(extractBtn);
     }
     if (pinnable) {
       const pinBtn = el('button', isPinned ? 'mate-link mate-link-strong' : 'mate-link', isPinned ? 'Pinned ✓' : 'Pin');
@@ -3497,6 +4392,9 @@ export class NotebookAgent implements IDrawerNotebook {
   private latestAudit: IAuditReport | null = null;
   private ranSince = new Set<string>();
   private restarted = false;
+  private rewound = false;
+  private suppressTurnCascade = false;
+  private knownPromptTurns = new Map<string, { turn: string; modules?: IModuleEditRecord[] }>();
   private decoratePending = false;
   private renameOffered = false;
   private watched = new WeakSet<CodeCell>();
@@ -3507,6 +4405,10 @@ export class NotebookAgent implements IDrawerNotebook {
   private lastActivity = new Map<string, IActivity[]>();
   private checkpointList: ICheckpointSummary[] = [];
   private inspectCache = new Map<string, IVarInspection>();
+  private cellExecutedAt = new Map<string, number>();
+  private cellModuleDeps = new Map<string, string[]>();
+  private staleModuleCells = new Map<string, string>();
+  private pendingModularizePkg: string | null = null;
   private varsRefreshTimer: number | null = null;
   private execStarts = new Map<string, { t0: number; baseVramGb?: number }>();
   private notificationAsked = false;

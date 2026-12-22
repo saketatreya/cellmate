@@ -26,6 +26,22 @@ export interface IChatTabMeta {
   busy: boolean;
 }
 
+export interface IProjectSymbol {
+  name: string;
+  kind: 'class' | 'function';
+  signature: string;
+  line: number;
+  end_line: number;
+}
+
+export interface IProjectModule {
+  path: string;
+  module: string;
+  mtime: number;
+  lines: number;
+  symbols: IProjectSymbol[];
+}
+
 export interface IHardwareGpu {
   index: number;
   name: string;
@@ -49,6 +65,8 @@ export class Connection {
   root = '';
   files: string[] = [];
   notebooks: IProjectNotebook[] = [];
+  modules: IProjectModule[] = [];
+  defaultPkg = 'src';
   notes: { path: string; text: string } = { path: '.cellmate/notes.md', text: '' };
   chatTabs: { active: string; tabs: IChatTabMeta[] } = { active: 'main', tabs: [] };
 
@@ -155,6 +173,17 @@ export class Connection {
         if (m.chat_tabs) {
           this.chatTabs = { active: m.chat_tabs.active || 'main', tabs: m.chat_tabs.tabs || [] };
         }
+        if (Array.isArray(m.modules)) {
+          this.modules = m.modules;
+        }
+        if (typeof m.default_pkg === 'string' && m.default_pkg) {
+          this.defaultPkg = m.default_pkg;
+        }
+      } else if (m.type === 'modules') {
+        this.modules = m.modules || [];
+        if (typeof m.default_pkg === 'string' && m.default_pkg) {
+          this.defaultPkg = m.default_pkg;
+        }
       } else if (m.type === 'chat_tabs') {
         this.chatTabs = { active: m.active || 'main', tabs: m.tabs || [] };
       } else if (m.type === 'hardware') {
@@ -198,12 +227,14 @@ export class Connection {
         for (const h of this.globalHandlers) {
           h(m);
         }
-        if (m.type === 'hello' || m.type === 'agents') {
+        if (m.type === 'hello' || m.type === 'agents' || m.type === 'module_changed') {
           for (const h of this.nbHandlers.values()) {
             h(m);
           }
-          for (const h of this.chatListeners) {
-            h(m);
+          if (m.type !== 'module_changed') {
+            for (const h of this.chatListeners) {
+              h(m);
+            }
           }
         }
       }

@@ -333,6 +333,11 @@ def context_block(ctx: dict, *, path: str, kernel_cwd: str, root: str, first_tur
         src_p = ff.get("path") if isinstance(ff, dict) else str(ff)
         if src_p:
             parts.append(f"Branch lineage: forked from {src_p}")
+    if first_turn and ctx.get("rewound"):
+        parts.append("The researcher rewound the notebook to here: later turns were deleted to clear "
+                     "context, and this is a fresh conversation. The cells now in the notebook are the "
+                     "record. Variables made only by deleted cells may linger in the kernel until it "
+                     "restarts; don't build on them.")
     if ctx.get("restarted"):
         parts.append("The kernel was restarted since your last turn: variables from before are "
                      "gone (cells are still in the notebook; re-run what you need).")
@@ -354,6 +359,12 @@ def context_block(ctx: dict, *, path: str, kernel_cwd: str, root: str, first_tur
         parts.append("Notebook outline (read_notebook for full cells):\n" + outline(cells))
     for rel_nb, digest in referenced_notebooks(prompt_text, root, path):
         parts.append(f"<referenced_notebook path={rel_nb!r}>\n{digest}\n</referenced_notebook>")
+    from . import modules as proj_modules
+    for sym in proj_modules.referenced_symbols(prompt_text, root):
+        parts.append(
+            f"<referenced_symbol path={sym['path']!r} symbol={sym['symbol']!r} "
+            f"lines='{sym['start_line']}-{sym['end_line']}'>\n```python\n{sym['source']}\n```\n</referenced_symbol>"
+        )
     budget = MAX_CONTEXT
     ran = ctx.get("ran") or []
     if ran:

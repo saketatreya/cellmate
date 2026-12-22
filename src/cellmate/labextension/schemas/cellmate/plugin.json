@@ -109,6 +109,11 @@
           "title": "edits my cells (shown as a diff)",
           "type": "boolean",
           "default": true
+        },
+        "editProjectFiles": {
+          "title": "edits existing project .py files (shown as a diff)",
+          "type": "boolean",
+          "default": true
         }
       },
       "default": {
@@ -116,7 +121,8 @@
         "delete": true,
         "install": true,
         "overwrite": true,
-        "editMyCells": true
+        "editMyCells": true,
+        "editProjectFiles": true
       }
     },
     "suggestRename": {

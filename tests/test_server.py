@@ -47,8 +47,10 @@ async def run_turn(info, sessions=None, answer_risky="declined", agent="claude",
                                  "model": model, "effort": effort,
                                  "text": "add one and one", "context": {"variables": "- x: int"}}))
     seen = {"text": "", "tools": [], "events": [], "activity": []}
+    deadline = time.monotonic() + 45
     while True:
-        m = json.loads(await asyncio.wait_for(ws.read_message(), 30))
+        rem = max(1.0, deadline - time.monotonic())
+        m = json.loads(await asyncio.wait_for(ws.read_message(), rem))
         seen["events"].append(m["type"])
         if m["type"] == "text":
             seen["text"] += m["text"]
@@ -81,7 +83,7 @@ def test_turn_round_trip(server):
     seen = asyncio.run(run_turn(info))
     assert seen["done"]["status"] == "ok", seen["done"]
     assert seen["session"] == "fake-session-1"
-    assert "TOOLS=ask_researcher,check_reproducibility,delete_cell,edit_cell,insert_markdown,log_finding,move_cell,peek,read_notebook,run_cell" in seen["text"]
+    assert "TOOLS=ask_researcher,check_reproducibility,delete_cell,edit_cell,edit_module,insert_markdown,log_finding,move_cell,peek,read_notebook,run_cell,write_module" in seen["text"]
     assert "RESULT='[cell c0ffee00]\\n2'" in seen["text"]
     assert "researcher declined this: not now" in seen["text"]
     assert "PEEK_REFUSED=True" in seen["text"]
@@ -658,6 +660,153 @@ def test_multitab_chat_promote_and_notebook_checkpoints_roundtrip(server):
             if m.get("type") == "forked":
                 ckpt_fork = m["path"]
         assert (proj / ckpt_fork).is_file()
+        ws.close()
+
+    asyncio.run(flow())
+
+
+def test_module_tools_extract_symbol_injection_and_file_undo(server):
+    info, proj = server
+    (proj / "src").mkdir(exist_ok=True)
+    (proj / "src" / "existing.py").write_text("SCALE = 1.0\n\ndef scale_vec(x):\n    return x * SCALE\n")
+
+    async def flow():
+        ws = await websocket_connect(f"ws://127.0.0.1:{info['port']}/cellmate/ws?token={info['token']}")
+        hello = json.loads(await ws.read_message())
+        assert any(m["path"] == "src/existing.py" for m in hello.get("modules", []))
+
+        ws.write_message(json.dumps({"type": "attach", "nb": "nbMod", "path": "2026-12-22.ipynb", "sessions": {}}))
+        ws.write_message(json.dumps({
+            "type": "prompt",
+            "nb": "nbMod",
+            "turn": "tm1",
+            "agent": "claude",
+            "text": "MODULE_FLOW using @src/existing.py:scale_vec",
+            "context": {},
+        }))
+        reply = ""
+        mod_events = []
+        while True:
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 30))
+            if m.get("type") == "text":
+                reply += m["text"]
+            elif m.get("type") == "module_event":
+                mod_events.append(m)
+            elif m.get("type") == "tool" and m["name"] == "approve_module":
+                assert m["args"]["path"] == "src/existing.py"
+                ws.write_message(json.dumps({"type": "tool_result", "nb": "nbMod", "call": m["call"], "status": "ok"}))
+            elif m.get("type") == "done":
+                assert m["status"] == "ok", m
+                break
+
+        assert "SYN_BLOCKED=True" in reply
+        assert "SYM_INJECTED=True" in reply
+        assert (proj / "src" / "metrics.py").is_file()
+        assert "SCALE = 2.5" in (proj / "src" / "existing.py").read_text()
+        assert [(e["path"], e["action"]) for e in mod_events] == [
+            ("src/metrics.py", "created"),
+            ("src/existing.py", "updated"),
+        ]
+
+        # Test WebSocket 1-click extract_module to companion helpers/ file
+        ws.write_message(json.dumps({
+            "type": "extract_module",
+            "nb": "nbMod",
+            "cells": [
+                {"id": "c_imp", "cell_type": "code", "source": "import math\nFACTOR = 2.0"},
+                {"id": "c_fn", "cell_type": "code", "source": "def boost(v):\n    return math.sqrt(v) * FACTOR\nout = boost(9)"},
+            ],
+            "target_ids": ["c_fn"],
+            "dest_path": "",  # defaults to companion_module_path("2026-12-22.ipynb")
+        }))
+        extracted = None
+        while extracted is None:
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 10))
+            if m.get("type") == "module_extracted":
+                extracted = m
+        assert extracted["rel_path"] == "helpers/nb_2026_12_22_helpers.py"
+        assert extracted["replacement_code"] == "from helpers.nb_2026_12_22_helpers import boost\n\nout = boost(9)"
+        assert (proj / "helpers" / "nb_2026_12_22_helpers.py").is_file()
+
+        # Test module_revert (Undo removes created src/metrics.py and restores src/existing.py)
+        ws.write_message(json.dumps({
+            "type": "module_revert",
+            "nb": "nbMod",
+            "edits": [
+                {"path": e["path"], "existed": e["existed"], "before": e["before"]}
+                for e in mod_events
+            ],
+        }))
+        reverted = None
+        while reverted is None:
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 10))
+            if m.get("type") == "modules_reverted":
+                reverted = m
+        assert not (proj / "src" / "metrics.py").exists()
+        assert "SCALE = 1.0" in (proj / "src" / "existing.py").read_text()
+        ws.close()
+
+    asyncio.run(flow())
+
+
+def test_rewind_purges_agent_context_in_chat_and_notebook(server):
+    info, proj = server
+
+    async def flow():
+        ws = await websocket_connect(f"ws://127.0.0.1:{info['port']}/cellmate/ws?token={info['token']}")
+        json.loads(await ws.read_message())  # hello
+
+        async def until(pred, timeout=30):
+            deadline = time.monotonic() + timeout
+            while True:
+                m = json.loads(await asyncio.wait_for(ws.read_message(), max(1.0, deadline - time.monotonic())))
+                if m.get("type") == "tool":  # chat has no notebook here: decline anything that gets through
+                    ws.write_message(json.dumps({"type": "tool_result", "nb": m.get("nb"), "call": m["call"],
+                                                 "status": "failed", "note": "no notebook"}))
+                if pred(m):
+                    return m
+
+        async def chat_turn(turn, text):
+            ws.write_message(json.dumps({"type": "chat_prompt", "chat": "main", "turn": turn,
+                                         "agent": "claude", "text": text}))
+            reply = ""
+            while True:
+                m = await until(lambda m: m.get("type") in ("chat_text", "chat_done"))
+                if m["type"] == "chat_text":
+                    reply += m.get("text", "")
+                else:
+                    assert m["status"] == "ok", m
+                    return reply
+
+        await chat_turn("c1", "KEEP_ME what is label smoothing")
+        await chat_turn("c2", "DROP_ME a dead-end idea")
+
+        # Edit & rewind from the second message: history keeps only the first exchange,
+        # and the removed prompt comes back for editing.
+        ws.write_message(json.dumps({"type": "chat_rewind", "chat": "main", "turn": "c2", "edit": True}))
+        hist = await until(lambda m: m.get("type") == "chat_history")
+        assert [x["turn"] for x in hist["messages"]] == ["c1", "c1"]
+        edit = await until(lambda m: m.get("type") == "chat_rewound_edit")
+        assert edit["text"] == "DROP_ME a dead-end idea"
+
+        # The next turn runs in a fresh agent session seeded with only the kept transcript.
+        reply = await chat_turn("c3", "REWIND_ECHO after rewind")
+        assert "PRIOR=True" in reply and "KEPT=True" in reply and "DROPPED=False" in reply
+
+        # Notebook: after a rewind the frontend resets the session and flags the next turn.
+        ws.write_message(json.dumps({"type": "attach", "nb": "nbRw", "path": "rw.ipynb", "sessions": {}}))
+        ws.write_message(json.dumps({"type": "reset", "nb": "nbRw"}))
+        ws.write_message(json.dumps({"type": "prompt", "nb": "nbRw", "turn": "t1", "agent": "claude",
+                                     "text": "REWIND_ECHO notebook", "context": {"rewound": True}}))
+        reply = ""
+        while True:
+            m = await until(lambda m: m.get("nb") == "nbRw" and m.get("type") in ("text", "done"))
+            if m["type"] == "text":
+                reply += m["text"]
+            else:
+                assert m["status"] == "ok", m
+                break
+        assert "REWOUND=True" in reply
         ws.close()
 
     asyncio.run(flow())

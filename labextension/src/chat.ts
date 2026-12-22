@@ -270,6 +270,20 @@ export class ChatPanel extends Widget {
     });
   }
 
+  private rewindFrom(turnId: string, edit: boolean): void {
+    if (this.liveTurn) {
+      this.stop();
+    }
+    this.liveTurn = null;
+    this.askLine.setRunning(false);
+    this.host.conn.send({
+      type: 'chat_rewind',
+      chat: this.activeChatId,
+      turn: turnId,
+      edit
+    });
+  }
+
   // ---- multi-tab bar -----------------------------------------------------------
 
   private renderTabs(): void {
@@ -536,13 +550,27 @@ export class ChatPanel extends Widget {
     if (nb) {
       return nb.chatMentions();
     }
+    const out: IMentionCandidate[] = [];
+    for (const mod of this.host.conn.modules) {
+      for (const s of mod.symbols) {
+        out.push({
+          kind: 'symbol',
+          token: `${mod.path}:${s.name}`,
+          label: `${mod.path}:${s.name}`,
+          detail: `${s.signature} (L${s.line})`
+        });
+      }
+    }
     const files = await this.host.conn.requestFiles();
-    return files.map(f => ({
-      kind: f.endsWith('.ipynb') ? ('notebook' as const) : ('file' as const),
-      token: f,
-      label: f,
-      detail: f.endsWith('.ipynb') ? 'project notebook' : 'project file'
-    }));
+    for (const f of files) {
+      out.push({
+        kind: f.endsWith('.ipynb') ? ('notebook' as const) : ('file' as const),
+        token: f,
+        label: f,
+        detail: f.endsWith('.ipynb') ? 'project notebook' : 'project file'
+      });
+    }
+    return out;
   }
 
   // ---- WebSocket messages ------------------------------------------------------
@@ -646,6 +674,13 @@ export class ChatPanel extends Widget {
       case 'chat_done':
         this.finishTurn(m);
         return;
+      case 'chat_rewound_edit':
+        if (Array.isArray(m.images)) {
+          this.askLine.setImages(m.images);
+        }
+        this.askLine.setText(String(m.text || ''));
+        this.askLine.focusInput();
+        return;
     }
   }
 
@@ -708,6 +743,19 @@ export class ChatPanel extends Widget {
 
   private appendUserEntry(entry: IChatEntry): void {
     const row = el('div', 'mate-chat-msg mate-chat-user');
+    if (entry.turn) {
+      const acts = el('div', 'mate-chat-user-actions');
+      const editBtn = el('button', 'mate-link', 'Edit & rewind');
+      editBtn.type = 'button';
+      editBtn.title = 'Rewind conversation to here (clearing later context) and edit this prompt';
+      editBtn.addEventListener('click', () => this.rewindFrom(entry.turn, true));
+      const delBtn = el('button', 'mate-link mate-link-danger', '×');
+      delBtn.type = 'button';
+      delBtn.title = 'Delete this message and everything below it (purges polluted agent context)';
+      delBtn.addEventListener('click', () => this.rewindFrom(entry.turn, false));
+      acts.append(editBtn, delBtn);
+      row.append(acts);
+    }
     if (entry.text) {
       row.append(el('div', 'mate-chat-user-text', entry.text));
     }

@@ -173,3 +173,79 @@ def test_out_of_band_state_chats_and_checkpoints_keep_repo_clean(tmp_path, monke
 
     # Nothing was written inside the git repository folder itself!
     assert list(repo.iterdir()) == []
+
+
+def test_modules_ast_extract_dependency_closure_symbols_and_helper_appendix(tmp_path):
+    from cellmate.server import modules, outputs
+
+    proj = tmp_path / "ml_repo"
+    proj.mkdir()
+
+    # Companion paths sanitize hyphens and leading digits (dated notebooks!)
+    assert modules.companion_module_path("2026-12-22.ipynb") == "helpers/nb_2026_12_22_helpers.py"
+    assert modules.companion_module_path("sales-2025.ipynb") == "helpers/sales_2025_helpers.py"
+
+    # Cell 1 defines imports + a constant; Cell 2 defines a function using both + a driver line
+    cells = [
+        {"id": "c1", "cell_type": "code", "source": "import math\nimport numpy as np\nEPS = 1e-6\nx = np.ones(4)"},
+        {"id": "c2", "cell_type": "code", "source": (
+            "def rms_norm(v):\n"
+            "    return v / math.sqrt(float((v ** 2).mean()) + EPS)\n\n"
+            "normed = rms_norm(x)"
+        )},
+        {"id": "c3", "cell_type": "code", "source": (
+            "class RunningMeter:\n"
+            "    def __init__(self):\n"
+            "        self.vals = []\n"
+        )},
+    ]
+
+    res1 = modules.extract_cells_to_module(str(proj), cells, ["c2"], "src/norms.py")
+    assert res1["rel_path"] == "src/norms.py"
+    assert res1["module"] == "src.norms"
+    assert res1["exported"] == ["rms_norm"]
+    # Replacement keeps driver call `normed = rms_norm(x)` below the import!
+    assert res1["replacement_code"] == "from src.norms import rms_norm\n\nnormed = rms_norm(x)"
+
+    written = (proj / "src" / "norms.py").read_text()
+    assert "import math" in written
+    assert "EPS = 1e-6" in written
+    assert "import numpy" not in written  # `np` wasn't used inside `rms_norm`, so unused imports aren't copied!
+
+    # Appending another cell into the same module preserves existing definitions & avoids duplicate imports
+    res2 = modules.extract_cells_to_module(str(proj), cells, ["c3"], "src/norms.py")
+    combined = (proj / "src" / "norms.py").read_text()
+    assert "def rms_norm(v):" in combined and "class RunningMeter:" in combined
+    assert res2["replacement_code"] == "from src.norms import RunningMeter"
+
+    # AST symbol indexing, @file.py:Symbol extraction, and cell import mapping
+    indexed = modules.index_project_modules(str(proj))
+    assert len(indexed) == 1 and indexed[0]["path"] == "src/norms.py"
+    sym_names = [s["name"] for s in indexed[0]["symbols"]]
+    assert sym_names == ["rms_norm", "RunningMeter"]
+
+    refs = modules.referenced_symbols("Please optimize @src/norms.py:rms_norm for fp16", str(proj))
+    assert len(refs) == 1 and refs[0]["symbol"] == "rms_norm" and "math.sqrt" in refs[0]["source"]
+
+    ctx_block = outputs.context_block(
+        {}, path="exp.ipynb", kernel_cwd=str(proj), root=str(proj),
+        first_turn=False, prompt_text="Check @src/norms.py:rms_norm",
+    )
+    assert "<referenced_symbol path='src/norms.py' symbol='rms_norm'" in ctx_block
+
+    assert modules.cell_local_module_imports(str(proj), "from src.norms import rms_norm\ny = rms_norm(x)") == ["src/norms.py"]
+
+    # Helper-folded cells tuck into collapsible Appendix in Report .md
+    nb_with_helper = {
+        "cells": [
+            {"id": "h1", "cell_type": "code", "metadata": {"cellmate": {"helper": True}},
+             "source": "def giant_plot_helper(ax):\n    return ax", "outputs": []},
+            {"id": "d1", "cell_type": "code", "metadata": {},
+             "source": "result = 42", "outputs": []},
+        ]
+    }
+    md_path = tmp_path / "clean-report.md"
+    export.export_markdown(nb_with_helper, md_path, title="Clean Study")
+    md_txt = md_path.read_text()
+    assert "Appendix: Helper Definitions" in md_txt
+    assert md_txt.index("result = 42") < md_txt.index("giant_plot_helper")

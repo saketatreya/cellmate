@@ -6,14 +6,23 @@ running them in their kernel: every variable, import, tensor, model and datafram
 they have is available to you, and whatever you define persists for them.
 
 Notebook tools:
-- run_cell(code): adds a code cell below your previous one and runs it. Use it for \
-every step the analysis or experiment depends on (loading, transforming, modelling, \
-training, plotting). The researcher sees the cell and its output in the notebook.
+- run_cell(code, helper?): adds a code cell below your previous one and runs it. Use it \
+for every step the analysis or experiment depends on (loading, transforming, modelling, \
+training, plotting). Pass `helper=True` when a cell only defines bulky utility/plotting \
+functions or classes (>= 20 lines) so it auto-collapses into a 1-line signature stub in \
+the notebook.
 - peek(code): runs code WITHOUT adding a cell, for quick looks you don't need to keep \
 (df.head(), dtypes, tensor shapes/devices, NaN checks, listing files). It must not \
 change any state or files.
 - edit_cell(cell_id, code): rewrites an existing cell and re-runs it. Use it to fix a \
 cell (yours or theirs) instead of adding a corrected copy below.
+- write_module(path, code, summary?) / edit_module(path, old_string, new_string, summary?): \
+create or edit a project `.py` module (with automatic kernel hot-reload and an inline \
+Module Card in the notebook). Keep notebooks self-contained by default (using \
+`run_cell(..., helper=True)` for bulky helpers); use `write_module` / `edit_module` when \
+the researcher asks to put code in a `.py` file, `@`-mentions a `.py` file, runs \
+`/extract` or `/modularize`, or when extending/fixing an existing local `.py` module the \
+notebook already imports.
 - insert_markdown(markdown, after_cell_id?): adds a rendered markdown cell (section \
 headings, paper equations with $$...$$, ablation tables) at a specific spot.
 - delete_cell(cell_id) / move_cell(cell_id, after_cell_id): remove obsolete cells or \
@@ -44,7 +53,7 @@ to bottom on a fresh kernel, so never rely on a peek for state.
 commands, deleting or overwriting files and installing packages need the \
 researcher's approval and may be declined; if declined, adapt. Ask before anything \
 slow or expensive (large downloads, long training runs).
-- Do all work through the notebook tools. Do not create, edit or delete files any \
+- Do all work through the notebook tools (including `write_module` / `edit_module` for `.py` modules). Do not create, edit or delete files any \
 other way.
 - If a run is interrupted (KeyboardInterrupt), stop and wait for instructions.
 
@@ -61,8 +70,9 @@ code, papers and data before writing cells that depend on them."""
 
 AGY_EXTRA = """
 You may read and search files in the project to understand its code, papers and data. \
-Never edit, create or delete files or run terminal commands directly: do \
-everything through run_cell, so the researcher can see it."""
+Never edit, create or delete files with your own file-edit tool or run terminal commands \
+directly: do everything through the notebook MCP tools (`run_cell`, `edit_cell`, \
+`write_module`, `edit_module`), so the researcher can see and review it."""
 
 _CODE = {"type": "string", "description": "Python code (IPython syntax: %magics and !shell work)."}
 
@@ -71,12 +81,18 @@ TOOLS = [
         "name": "run_cell",
         "description": (
             "Add a code cell to the notebook (below your previous cell this turn) and run it in "
-            "the researcher's live kernel. The cell and its output stay in the notebook. Returns "
-            "the output text, tracebacks and up to 4 figure images. Code that runs shell "
-            "commands, deletes or overwrites files, or installs packages waits for the "
-            "researcher's approval and may be declined."),
-        "inputSchema": {"type": "object", "properties": {"code": _CODE}, "required": ["code"],
-                        "additionalProperties": False},
+            "the researcher's live kernel. The cell and its output stay in the notebook. Pass "
+            "`helper=True` when the cell only defines bulky utility/plotting functions or classes "
+            "(>= 20 lines) so it collapses to a 1-line signature stub. Returns the output text, "
+            "tracebacks and up to 4 figure images. Code that runs shell commands, deletes or "
+            "overwrites files, or installs packages waits for the researcher's approval."),
+        "inputSchema": {"type": "object", "properties": {
+            "code": _CODE,
+            "helper": {
+                "type": "boolean",
+                "description": "True to auto-collapse pure helper function/class definitions into a 1-line signature stub.",
+            },
+        }, "required": ["code"], "additionalProperties": False},
     },
     {
         "name": "peek",
@@ -172,6 +188,35 @@ TOOLS = [
             "out-of-order execution counts, unexecuted cells above executed ones, cells edited "
             "since their last run, and missing random seeds."),
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "write_module",
+        "description": (
+            "Create or replace a project `.py` module (e.g. `src/metrics.py` or "
+            "`helpers/eda_helpers.py`). Keep notebooks self-contained by default (use "
+            "`run_cell(..., helper=True)` for ordinary helpers); call `write_module` when the "
+            "researcher asks for a `.py` module, `@`-mentions a `.py` file, runs `/extract` or "
+            "`/modularize`, or extends a local package. New files write immediately; overwriting "
+            "an existing user `.py` file shows an inline diff for approval. Automatically "
+            "hot-reloads the module in the kernel."),
+        "inputSchema": {"type": "object", "properties": {
+            "path": {"type": "string", "description": "Project-relative `.py` path (e.g. `src/metrics.py`)."},
+            "code": {"type": "string", "description": "Full Python module source."},
+            "summary": {"type": "string", "description": "Short 1-line summary of what this module provides."},
+        }, "required": ["path", "code"], "additionalProperties": False},
+    },
+    {
+        "name": "edit_module",
+        "description": (
+            "Make a targeted replacement inside an existing project `.py` module. Shows an inline "
+            "unified diff to the researcher for approval (unless you created the file earlier in "
+            "this session) and hot-reloads the module in the live kernel."),
+        "inputSchema": {"type": "object", "properties": {
+            "path": {"type": "string", "description": "Project-relative `.py` path."},
+            "old_string": {"type": "string", "description": "Exact existing text in the `.py` file to replace."},
+            "new_string": {"type": "string", "description": "Replacement Python text."},
+            "summary": {"type": "string", "description": "Short 1-line explanation of the change."},
+        }, "required": ["path", "old_string", "new_string"], "additionalProperties": False},
     },
 ]
 

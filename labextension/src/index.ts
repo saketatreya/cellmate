@@ -55,8 +55,45 @@ const plugin: JupyterFrontEndPlugin<void> = {
     const agents = new WeakMap<NotebookPanel, NotebookAgent>();
     const current = () => (tracker.currentWidget ? agents.get(tracker.currentWidget) : undefined);
 
-    const openDoc = (path: string) => {
-      void app.commands.execute('docmanager:open', { path });
+    const pendingModularize = new Map<string, string>();
+
+    const openDoc = (path: string, opts?: { split?: boolean; line?: number }) => {
+      void app.commands.execute('docmanager:open', { path }).then((widget: any) => {
+        if (!widget) {
+          return;
+        }
+        if (opts?.split && labShell && widget.id) {
+          try {
+            labShell.add(widget, 'main', { mode: 'split-right' });
+            labShell.activateById(widget.id);
+          } catch {
+            // already in main area
+          }
+        }
+        if (opts?.line && opts.line > 0) {
+          const jump = () => {
+            const ed = widget.content?.editor;
+            if (ed && typeof ed.setCursorPosition === 'function') {
+              ed.setCursorPosition({ line: opts.line! - 1, column: 0 });
+              ed.revealPosition?.({ line: opts.line! - 1, column: 0 });
+              ed.focus?.();
+              return;
+            }
+            const cmView = ed?.editor;
+            if (cmView?.state?.doc) {
+              const ln = Math.min(opts.line!, cmView.state.doc.lines);
+              const pos = cmView.state.doc.line(ln).from;
+              cmView.dispatch({ selection: { anchor: pos }, scrollIntoView: true });
+              cmView.focus?.();
+            }
+          };
+          if (widget.context?.ready) {
+            void widget.context.ready.then(() => window.setTimeout(jump, 60));
+          } else {
+            window.setTimeout(jump, 80);
+          }
+        }
+      });
     };
     const toggleDrawer = () => {
       void app.commands.execute('cellmate:drawer');
@@ -141,6 +178,10 @@ const plugin: JupyterFrontEndPlugin<void> = {
       chatPanel.prefillPrompt(text, images || []);
     };
 
+    const scheduleModularizeOnOpen = (path: string, pkgDir: string) => {
+      pendingModularize.set(path, pkgDir);
+    };
+
     tracker.widgetAdded.connect((_, panel) => {
       const nbAgent = new NotebookAgent(
         panel,
@@ -152,13 +193,20 @@ const plugin: JupyterFrontEndPlugin<void> = {
             chatPanel?.refreshContextPill();
           }
         },
-        { openDoc, toggleDrawer, openChat, prefillChat }
+        { openDoc, toggleDrawer, openChat, prefillChat, scheduleModularizeOnOpen }
       );
       agents.set(panel, nbAgent);
       if (tracker.currentWidget === panel) {
         drawer?.setNotebook(nbAgent);
         chatPanel?.refreshContextPill();
       }
+      void panel.context.ready.then(() => {
+        const modPkg = pendingModularize.get(panel.context.path);
+        if (modPkg) {
+          pendingModularize.delete(panel.context.path);
+          window.setTimeout(() => nbAgent.runModularizeTurn(modPkg), 400);
+        }
+      });
     });
 
     let usage: UsageItem | null = null;
@@ -179,7 +227,7 @@ const plugin: JupyterFrontEndPlugin<void> = {
       if (m.type === 'usage' || m.type === 'hello' || m.type === 'hardware') {
         usage?.setUsage(conn.usageFor(current()?.nbid), conn.hardware);
       }
-      if (m.type === 'hello' || m.type === 'notes' || m.type === 'notebooks') {
+      if (m.type === 'hello' || m.type === 'notes' || m.type === 'notebooks' || m.type === 'modules') {
         drawer?.refresh();
       }
       if (m.type === 'open') {
@@ -230,6 +278,16 @@ const plugin: JupyterFrontEndPlugin<void> = {
         }
       },
       isEnabled: () => !!current()
+    });
+    app.commands.addCommand('cellmate:extract', {
+      label: 'Extract active cell functions/classes to .py module',
+      execute: () => current()?.openExtractForSelection(),
+      isEnabled: () => !!current()
+    });
+    app.commands.addCommand('cellmate:rewind', {
+      label: 'Rewind notebook & agent context to active cell',
+      execute: () => current()?.rewindToActive(),
+      isEnabled: () => !!current() && !current()?.running
     });
     app.commands.addCommand('cellmate:audit', {
       label: 'Check notebook reproducibility',

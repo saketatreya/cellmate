@@ -64,6 +64,10 @@ def handle_prompt(prompt: str, n_images: int = 0):
     if is_kernel:
         r = mcp("tools/call", {"name": "run_python", "arguments": {"code": "magic_val = 21 * 2\nprint(magic_val)"}})
         text(f"MAGIC_RESULT={r['content'][0]['text']!r}\n")
+    elif "REWIND_ECHO" in request:
+        text(f"REWOUND={'rewound the notebook to here' in prompt}\n"
+             f"PRIOR={'<prior_chat_transcript' in prompt}\n"
+             f"KEPT={'KEEP_ME' in prompt}\nDROPPED={'DROP_ME' in prompt}\n")
     elif "SLOW" in request:
         r = mcp("tools/call", {"name": "run_cell", "arguments": {"code": "import time\nfor i in range(60):\n    time.sleep(0.5)"}})
         text(f"SLOW_RESULT={r['content'][0]['text'][:200]!r}\n")
@@ -79,6 +83,22 @@ def handle_prompt(prompt: str, n_images: int = 0):
              f"PEEK={pk['content'][0]['text']!r}\nNB={rn['content'][0]['text'][:120]!r}\n"
              f"CTX={'<notebook_context' in prompt}\n\n"
              f"```python\nz_score = (x_arr - x_arr.mean()) / x_arr.std()\nprint('z_mean', round(float(z_score.mean()), 4))\n```\n")
+    elif "MODULE_FLOW" in request:
+        bad_syn = mcp("tools/call", {"name": "write_module", "arguments": {"path": "src/broken.py", "code": "def (:"}})
+        created = mcp("tools/call", {"name": "write_module", "arguments": {
+            "path": "src/metrics.py",
+            "code": "def ece_score(p, y):\n    return abs(p - y)\n",
+            "summary": "Expected calibration error helper",
+        }})
+        edited = mcp("tools/call", {"name": "edit_module", "arguments": {
+            "path": "src/existing.py",
+            "old_string": "SCALE = 1.0",
+            "new_string": "SCALE = 2.5",
+            "summary": "Update scale factor",
+        }})
+        text(f"SYN_BLOCKED={bad_syn['isError']}\nCREATED={created['content'][0]['text']!r}\n"
+             f"EDITED={edited['content'][0]['text']!r}\n"
+             f"SYM_INJECTED={'<referenced_symbol' in prompt and 'def scale_vec' in prompt}\n")
     elif "WORKBENCH" in request:
         q = mcp("tools/call", {"name": "ask_researcher", "arguments": {
             "question": "Which lr schedule?", "options": ["cosine", "constant"]}})

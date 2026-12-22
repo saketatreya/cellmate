@@ -36,6 +36,7 @@ def export_markdown(nb_data: dict, dest_md: Path, *, title: str | None = None,
     fig_dir = dest_md.parent / fig_dir_name
     fig_count = 0
     sections: list[str] = []
+    helper_appendix: list[str] = []
     if title:
         sections.append(f"# {title}\n")
 
@@ -79,9 +80,13 @@ def export_markdown(nb_data: dict, dest_md: Path, *, title: str | None = None,
         outputs = c.get("outputs") or []
         if not src and not outputs:
             continue
+        is_helper = bool(cm.get("helper")) and skip_folded
         block_parts: list[str] = []
         if src:
-            block_parts.append(f"```python\n{src}\n```")
+            if is_helper:
+                helper_appendix.append(f"```python\n{src}\n```")
+            else:
+                block_parts.append(f"```python\n{src}\n```")
 
         out_chunks: list[str] = []
         fig_refs: list[str] = []
@@ -128,6 +133,13 @@ def export_markdown(nb_data: dict, dest_md: Path, *, title: str | None = None,
             block_parts.extend(fig_refs)
         if block_parts:
             sections.append("\n\n".join(block_parts))
+
+    if helper_appendix:
+        appendix_body = "\n\n".join(helper_appendix)
+        sections.append(
+            "<details>\n<summary><strong>Appendix: Helper Definitions</strong></summary>\n\n"
+            f"{appendix_body}\n\n</details>"
+        )
 
     dest_md.parent.mkdir(parents=True, exist_ok=True)
     content = "\n\n".join(sections).rstrip() + "\n"

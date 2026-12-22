@@ -10,11 +10,17 @@ import pytest
 
 
 @pytest.fixture
-def cli(tmp_path, monkeypatch):
+def cli(tmp_path, monkeypatch, request):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     from cellmate import cli
     importlib.reload(cli)
+    # tmp is often a different filesystem from uv's cache, where uv copies instead of
+    # linking: a fresh .venv costs ~150 MB even with only ipykernel. Only tests marked
+    # auto_venv build one; the rest get cellmate's shared fallback env as before.
+    monkeypatch.setattr(cli, "VENV_SEED", ("ipykernel",))
+    if "auto_venv" not in request.keywords:
+        monkeypatch.setattr(cli, "_auto_create_project_venv", lambda root: None)
     yield cli
     cli._stop(None)
     time.sleep(0.3)
@@ -30,6 +36,8 @@ def test_new_dated_notebooks_and_cleanup(cli, tmp_path, monkeypatch, capsys):
     proj = tmp_path / "proj"
     (proj / "nb").mkdir(parents=True)
     monkeypatch.chdir(proj / "nb")
+    monkeypatch.delenv("VIRTUAL_ENV", raising=False)
+    monkeypatch.delenv("CONDA_PREFIX", raising=False)
     today = date.today().isoformat()
 
     cli.main(["--no-open"])
@@ -179,3 +187,29 @@ def test_explicit_python_conda_base_opening_grace_and_cli_flags(cli, tmp_path, m
     assert "Antigravity quota:" in usage_out
     assert "Gemini Models" in usage_out and "56% used" in usage_out
     assert "Claude and GPT models" in usage_out
+
+
+@pytest.mark.auto_venv
+def test_no_venv_flag_and_home_guard(cli, tmp_path, monkeypatch):
+    scratch = tmp_path / "scratch-no-venv"
+    scratch.mkdir()
+    monkeypatch.chdir(scratch)
+    monkeypatch.delenv("VIRTUAL_ENV", raising=False)
+    monkeypatch.delenv("CONDA_PREFIX", raising=False)
+
+    desc = cli.ensure_kernel(scratch, None, auto_venv=False)
+    assert not (scratch / ".venv").exists()
+    assert "no venv in scratch-no-venv" in desc
+
+    # Home directory safety guard never creates ~/.venv
+    fake_home = tmp_path / "fake-home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    assert cli._auto_create_project_venv(fake_home) is None
+    assert not (fake_home / ".venv").exists()
+
+    # Auto-venv creation works and links ipykernel into scratch/.venv
+    desc2 = cli.ensure_kernel(scratch, None, auto_venv=True)
+    assert (scratch / ".venv" / "bin" / "python").exists()
+    assert "scratch-no-venv/.venv" in desc2
+    assert (scratch / ".venv" / ".gitignore").is_file()  # uv's, so git status stays clean

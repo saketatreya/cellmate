@@ -14,9 +14,11 @@
     cm --stop       stop this project's server and its kernels (--stop all: every server)
 
 The notebook runs in the project's own Python (an active venv, the project's
-.venv/venv/env, or an active conda env), with the project root importable. Nothing
-is installed into that environment: if it lacks ipykernel, cm builds a small
-overlay venv beside it (under ~/.local/share/cellmate) that sees its packages.
+.venv/venv/env, or an active conda env), with the project root importable. When
+none exists yet, cm initializes an isolated `.venv` via `uv` (linked from uv's
+wheel cache with near-zero extra disk usage; pass `--no-venv` to use cellmate's
+shared fallback env instead). Existing project environments are never modified:
+if one lacks ipykernel, cm builds a small overlay venv beside it.
 
 Each project (git root, else this folder) gets one JupyterLab server that runs in
 the background and stops itself after an hour with no open notebooks. Notebooks
@@ -44,6 +46,8 @@ import webbrowser
 from pathlib import Path
 
 HOME_ENV_PY = Path(sys.executable)  # cellmate's own env: the fallback kernel
+# what a new scratch .venv starts with (from uv's cache: links, not copies, on one filesystem)
+VENV_SEED = ("ipykernel", "numpy", "pandas", "matplotlib")
 
 
 def _xdg(var: str, default: str) -> Path:
@@ -150,11 +154,60 @@ def _slug(root: Path) -> str:
     return f"{name}-{hashlib.sha1(str(root).encode()).hexdigest()[:6]}"
 
 
-def ensure_kernel(root: Path, explicit_python: str | None) -> str:
+def _has_pyproject_deps(root: Path) -> bool:
+    pp = root / "pyproject.toml"
+    if not pp.is_file():
+        return False
+    try:
+        txt = pp.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return bool(re.search(r"(?m)^\s*\[project\]\s*$", txt))
+
+
+def _auto_create_project_venv(root: Path) -> tuple[Path, str] | None:
+    """Create `<root>/.venv` via `uv` on first run when no project environment exists.
+    Uses `uv`'s content-addressed cache hardlinks/reflinks so disk cost is negligible."""
+    resolved = root.resolve()
+    if resolved in (Path("/"), Path.home().resolve()):
+        return None
+    uv = shutil.which("uv")
+    if not uv:
+        return None
+    vdir = root / ".venv"
+    vpy = vdir / "bin" / "python"
+    if _has_pyproject_deps(root):
+        # No timeout and uv's own progress output: a repo pinning torch can take minutes
+        print("cm: initializing .venv from pyproject.toml (once)...", flush=True)
+        r = subprocess.run([uv, "sync"], cwd=root, stdout=sys.stderr)
+        if r.returncode == 0 and vpy.exists():
+            return vpy, ".venv/"
+        print("cm: uv sync failed; creating a plain .venv instead", flush=True)
+    print("cm: creating .venv for this project (once)...", flush=True)
+    # --allow-existing: reuse what a failed `uv sync` left behind rather than erroring
+    r = subprocess.run([uv, "venv", "-q", "--allow-existing", "--python", str(HOME_ENV_PY), str(vdir)],
+                       capture_output=True, text=True)
+    if r.returncode != 0 or not vpy.exists():
+        return None
+    pkgs = list(VENV_SEED)
+    # Prefer instant zero-network hardlink/reflink from `~/.cache/uv`, falling back gracefully
+    seeded = subprocess.run([uv, "pip", "install", "-q", "--offline", "--python", str(vpy), *pkgs],
+                            capture_output=True, text=True)
+    if seeded.returncode != 0:
+        subprocess.run([uv, "pip", "install", "-q", "--python", str(vpy), *pkgs],
+                       capture_output=True, text=True)
+    return vpy, ".venv/"
+
+
+def ensure_kernel(root: Path, explicit_python: str | None, *, auto_venv: bool = True) -> str:
     """Write this project's `python3` kernelspec (found first by the project's
     server through JUPYTER_PATH) and return a one-line description of the env."""
     pdir = DATA / "projects" / _slug(root)
     py, why = _find_python(root, explicit_python)
+    if py is None and auto_venv and not explicit_python:
+        created = _auto_create_project_venv(root)
+        if created is not None:
+            py, why = created
     probe = _probe(py) if py else None
     if py and probe is None:
         sys.exit(f"cm: {py} doesn't run")
@@ -166,7 +219,8 @@ def ensure_kernel(root: Path, explicit_python: str | None) -> str:
         sys.exit(f"cm: {py} is Python {ver}; cellmate needs 3.8+")
     kpy = py if has_ipykernel else _make_overlay(py, pdir / "overlay")
     label = "general env: no project venv" if general else why.rstrip("/").replace("active venv ", "")
-    pythonpath = os.pathsep.join(p for p in (str(root), os.environ.get("PYTHONPATH", "")) if p)
+    src_dir = str(root / "src") if (root / "src").is_dir() else ""
+    pythonpath = os.pathsep.join(p for p in (str(root), src_dir, os.environ.get("PYTHONPATH", "")) if p)
     spec = {
         "argv": [str(kpy), "-m", "ipykernel_launcher", "-f", "{connection_file}"],
         "display_name": f"Python {ver} ({label})",
@@ -789,6 +843,8 @@ def main(argv=None):
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("name", nargs="?", help="notebook to open or create (default: a new dated one)")
     ap.add_argument("--python", help="interpreter (or env dir) for the kernel instead of auto-detecting")
+    ap.add_argument("--no-venv", action="store_true",
+                    help="don't auto-create .venv when no project env exists; use cellmate's shared fallback")
     ap.add_argument("--port", type=int, help="port for the JupyterLab server (useful for SSH forwarding)")
     ap.add_argument("--no-open", action="store_true", help="don't open a browser; print the URL")
     ap.add_argument("-l", "--list", action="store_true", help="list notebooks in this project")
@@ -847,7 +903,7 @@ def main(argv=None):
         cleanup_untouched()
         nb = _dated_name(cwd)
 
-    env_desc = ensure_kernel(root, a.python)
+    env_desc = ensure_kernel(root, a.python, auto_venv=not a.no_venv)
     info = server_for(root, port=a.port)
     if not nb.exists():
         nb.parent.mkdir(parents=True, exist_ok=True)

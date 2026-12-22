@@ -60,3 +60,4 @@ exclude = ["labextension/node_modules", "labextension/lib", ".venv"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["auto_venv: let `cm` build a real project .venv (slow, ~150 MB in tmp)"]

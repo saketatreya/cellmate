@@ -24,6 +24,7 @@ export interface IOutlineEntry {
   subtitle?: string;
   state?: string;
   folded?: boolean;
+  hasAfter?: boolean;
 }
 
 export interface IAuditIssue {
@@ -74,6 +75,9 @@ export interface IDrawerNotebook {
   refreshVars(): void;
   inspectVar(name: string): Promise<IVarInspection | null>;
   mentionVar(name: string, where: 'notebook' | 'chat'): void;
+  mentionSymbol(path: string, symbol: string): void;
+  rewindAfter(cellId: string): void;
+  deleteTurn(promptCellId: string): void;
 }
 
 export const drawerIcon = new LabIcon({
@@ -121,11 +125,17 @@ export class ResearchDrawer extends Widget {
   private notesPathBadge: HTMLSpanElement;
   private notesStatus: HTMLSpanElement;
   private notesEditor: HTMLTextAreaElement;
+  private modulesBody: HTMLDivElement;
+  private modulesCount: HTMLSpanElement;
+  private expandedModules = new Set<string>();
   private notebooksBody: HTMLDivElement;
   private saveTimer: number | null = null;
   private editingNotes = false;
 
-  constructor(private conn: Connection, private openNotebook: (path: string) => void) {
+  constructor(
+    private conn: Connection,
+    private openNotebook: (path: string, opts?: { split?: boolean; line?: number }) => void
+  ) {
     super();
     this.id = 'cellmate-research-drawer';
     this.title.icon = drawerIcon;
@@ -277,6 +287,18 @@ export class ResearchDrawer extends Widget {
     this.notesEditor.addEventListener('input', () => this.scheduleNotesSave());
     secNotes.append(notesHdr, this.notesEditor);
 
+    const secMods = el('section', 'mate-drawer-sec');
+    const modsHdr = el('div', 'mate-drawer-hdr');
+    modsHdr.append(el('span', 'mate-drawer-title', 'Project Modules'));
+    this.modulesCount = el('span', 'mate-drawer-badge', '');
+    this.modulesCount.hidden = true;
+    const refreshModsBtn = el('button', 'mate-link', 'Refresh');
+    refreshModsBtn.type = 'button';
+    refreshModsBtn.addEventListener('click', () => this.conn.send({ type: 'modules' }));
+    modsHdr.append(this.modulesCount, refreshModsBtn);
+    this.modulesBody = el('div', 'mate-drawer-list');
+    secMods.append(modsHdr, this.modulesBody);
+
     const secNbs = el('section', 'mate-drawer-sec');
     const nbsHdr = el('div', 'mate-drawer-hdr');
     nbsHdr.append(el('span', 'mate-drawer-title', 'Project Notebooks'));
@@ -285,11 +307,12 @@ export class ResearchDrawer extends Widget {
     refreshBtn.addEventListener('click', () => {
       this.conn.send({ type: 'notebooks' });
       this.conn.send({ type: 'notes_get' });
+      this.conn.send({ type: 'modules' });
     });
     nbsHdr.append(refreshBtn);
     this.notebooksBody = el('div', 'mate-drawer-list');
     secNbs.append(nbsHdr, this.notebooksBody);
-    this.tabPanels.project.append(secNotes, secNbs);
+    this.tabPanels.project.append(secNotes, secMods, secNbs);
 
     const scrollHost = el('div', 'mate-drawer-body');
     scrollHost.append(this.tabPanels.notebook, this.tabPanels.inspect, this.tabPanels.project);
@@ -340,6 +363,7 @@ export class ResearchDrawer extends Widget {
   refresh(): void {
     this.refreshNotebook();
     this.refreshNotes();
+    this.refreshModulesList();
     this.refreshNotebooksList();
   }
 
@@ -419,11 +443,14 @@ export class ResearchDrawer extends Widget {
       this.outlineBody.append(el('div', 'mate-drawer-empty', 'Requests and markdown headings appear here.'));
     } else {
       for (const item of entries) {
+        const rowWrap = el('div', `mate-outline-item mate-outline-${item.kind}`);
         const row = el('button', `mate-outline-row mate-outline-${item.kind}`);
         row.type = 'button';
         if (item.kind === 'heading') {
           row.style.paddingLeft = `${Math.min(24, ((item.level || 1) - 1) * 10 + 6)}px`;
           row.append(el('span', 'mate-outline-title', item.title));
+          row.addEventListener('click', () => this.active?.jumpToCell(item.cellId));
+          rowWrap.append(row);
         } else {
           const bead = el('span', `mate-outline-bead mate-state-${item.state || 'ok'}`);
           const col = el('span', 'mate-outline-col');
@@ -432,9 +459,33 @@ export class ResearchDrawer extends Widget {
             col.append(el('span', 'mate-outline-sub', item.subtitle));
           }
           row.append(bead, col);
+          row.addEventListener('click', () => this.active?.jumpToCell(item.cellId));
+          rowWrap.append(row);
+
+          if (item.state !== 'working' && item.state !== 'waiting' && item.state !== 'stopping') {
+            const acts = el('div', 'mate-outline-actions');
+            if (item.hasAfter) {
+              const rw = el('button', 'mate-link', 'Rewind');
+              rw.type = 'button';
+              rw.title = 'Keep through this turn, delete all later cells/turns, and reset agent context';
+              rw.addEventListener('click', e => {
+                e.stopPropagation();
+                this.active?.rewindAfter(item.cellId);
+              });
+              acts.append(rw);
+            }
+            const del = el('button', 'mate-link mate-link-danger', '×');
+            del.type = 'button';
+            del.title = 'Delete this turn (request + all LLM output cells) and clear polluted agent context';
+            del.addEventListener('click', e => {
+              e.stopPropagation();
+              this.active?.deleteTurn(item.cellId);
+            });
+            acts.append(del);
+            rowWrap.append(acts);
+          }
         }
-        row.addEventListener('click', () => this.active?.jumpToCell(item.cellId));
-        this.outlineBody.append(row);
+        this.outlineBody.append(rowWrap);
       }
     }
 
@@ -663,6 +714,84 @@ export class ResearchDrawer extends Widget {
     this.notesPathBadge.textContent = this.conn.notes.path;
     if (!this.editingNotes && this.notesEditor.value !== this.conn.notes.text) {
       this.notesEditor.value = this.conn.notes.text;
+    }
+  }
+
+  refreshModulesList(): void {
+    this.modulesBody.textContent = '';
+    const mods = this.conn.modules.filter(m => !m.path.endsWith('__init__.py') || m.symbols.length > 0);
+    this.modulesCount.hidden = mods.length === 0;
+    this.modulesCount.textContent = String(mods.length);
+    this.tabBadges.project.hidden = mods.length === 0;
+    this.tabBadges.project.textContent = String(mods.length);
+
+    if (!mods.length) {
+      this.modulesBody.append(
+        el('div', 'mate-drawer-empty', 'Click "Extract to .py" on any cell to create companion or src/ modules.')
+      );
+      return;
+    }
+
+    for (const mod of mods.slice(0, 24)) {
+      const wrap = el('div', 'mate-mod-tree-item');
+      const row = el('div', 'mate-var-row');
+      const hasSyms = mod.symbols.length > 0;
+      const isOpen = this.expandedModules.has(mod.path);
+      const tog = el('button', 'mate-var-toggle', hasSyms ? (isOpen ? '▾' : '▸') : '·');
+      tog.type = 'button';
+      const pathSpan = el('span', 'mate-var-row-name', mod.path);
+      const metaSpan = el(
+        'span',
+        'mate-var-row-det',
+        hasSyms ? `${mod.symbols.length} sym` : `${mod.lines}L`
+      );
+      const splitBtn = el('button', 'mate-link', 'Split');
+      splitBtn.type = 'button';
+      splitBtn.title = `Open ${mod.path} side-by-side next to the active notebook`;
+      splitBtn.addEventListener('click', e => {
+        e.stopPropagation();
+        this.openNotebook(mod.path, { split: true });
+      });
+      row.append(tog, pathSpan, metaSpan, splitBtn);
+
+      const symBox = el('div', 'mate-mod-syms');
+      symBox.hidden = !isOpen;
+      for (const s of mod.symbols) {
+        const sRow = el('div', 'mate-mod-sym-row');
+        const jumpBtn = el('button', 'mate-mod-sym-jump', `${s.signature}`);
+        jumpBtn.type = 'button';
+        jumpBtn.title = `Open ${mod.path} at line ${s.line} (split-screen)`;
+        jumpBtn.addEventListener('click', () => {
+          this.openNotebook(mod.path, { split: true, line: s.line });
+        });
+        const atBtn = el('button', 'mate-link', '@');
+        atBtn.type = 'button';
+        atBtn.title = `Insert @${mod.path}:${s.name} into the ask line`;
+        atBtn.addEventListener('click', () => {
+          this.active?.mentionSymbol(mod.path, s.name);
+        });
+        sRow.append(jumpBtn, atBtn);
+        symBox.append(sRow);
+      }
+
+      row.addEventListener('click', () => {
+        if (!hasSyms) {
+          this.openNotebook(mod.path, { split: true });
+          return;
+        }
+        if (this.expandedModules.has(mod.path)) {
+          this.expandedModules.delete(mod.path);
+          tog.textContent = '▸';
+          symBox.hidden = true;
+        } else {
+          this.expandedModules.add(mod.path);
+          tog.textContent = '▾';
+          symBox.hidden = false;
+        }
+      });
+
+      wrap.append(row, symBox);
+      this.modulesBody.append(wrap);
     }
   }
 

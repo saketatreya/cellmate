@@ -40,6 +40,17 @@ export interface ICellTelemetry {
   delta_vram_gb?: number;
 }
 
+export interface IModuleEditRecord {
+  path: string;
+  module: string;
+  action: 'created' | 'updated';
+  existed: boolean;
+  before: string;
+  after: string;
+  symbols?: string[];
+  summary?: string;
+}
+
 /** What cellmate keeps in a cell's metadata. */
 export interface ICCMeta {
   role?: 'prompt' | 'agent';
@@ -57,7 +68,10 @@ export interface ICCMeta {
   edits?: Record<string, string>;
   deleted?: IDeletedCell[];
   moved?: IMovedCell[];
+  modules?: IModuleEditRecord[];
   folded?: boolean;
+  helper?: boolean;
+  helper_folded?: boolean;
   note?: boolean;
   warnings?: string[];
   thought?: string;
@@ -262,6 +276,71 @@ export function formatTelemetryPill(t: ICellTelemetry | undefined): string {
     parts.push(vram);
   }
   return parts.join(' · ');
+}
+
+export function extractPythonSignatures(code: string): {
+  signatures: string[];
+  lines: number;
+  isPureDefinitions: boolean;
+} {
+  const rawLines = (code || '').split('\n');
+  const nonEmpty = rawLines.filter(l => l.trim() && !l.trim().startsWith('#'));
+  const signatures: string[] = [];
+  let hasTopLevelExec = false;
+
+  for (const line of rawLines) {
+    if (!line.trim() || line.trim().startsWith('#')) {
+      continue;
+    }
+    // Top-level (unindented) statements
+    if (!/^\s/.test(line)) {
+      const fnMatch = /^(async\s+def|def)\s+([A-Za-z_]\w*)\s*\(([^)]*)\)/.exec(line);
+      if (fnMatch) {
+        const kw = fnMatch[1].replace(/\s+/g, ' ');
+        const name = fnMatch[2];
+        const params = fnMatch[3]
+          .split(',')
+          .map(p => p.trim().split(':')[0].split('=')[0].trim())
+          .filter(p => p && p !== 'self');
+        const shortParams = params.slice(0, 4).join(', ') + (params.length > 4 ? ', …' : '');
+        signatures.push(`${kw} ${name}(${shortParams})`);
+        continue;
+      }
+      const clsMatch = /^class\s+([A-Za-z_]\w*)(?:\s*\(([^)]*)\))?/.exec(line);
+      if (clsMatch) {
+        const bases = (clsMatch[2] || '').trim();
+        signatures.push(bases ? `class ${clsMatch[1]}(${bases})` : `class ${clsMatch[1]}`);
+        continue;
+      }
+      if (
+        /^(?:import\s+|from\s+\S+\s+import\s+|@[A-Za-z_]|[A-Z][A-Z0-9_]*\s*=|"""|''')/.test(line)
+      ) {
+        continue;
+      }
+      if (/^[)}\]]/.test(line)) {
+        continue;
+      }
+      hasTopLevelExec = true;
+    }
+  }
+
+  return {
+    signatures,
+    lines: rawLines.length,
+    isPureDefinitions: signatures.length > 0 && !hasTopLevelExec && nonEmpty.length >= 4
+  };
+}
+
+export function companionModuleFor(nbPath: string): string {
+  const base = (nbPath.split('/').pop() || 'notebook.ipynb').replace(/\.ipynb$/i, '');
+  let ident = base.replace(/[^a-zA-Z0-9_]+/g, '_').replace(/^_+|_+$/g, '') || 'notebook';
+  if (/^\d/.test(ident)) {
+    ident = `nb_${ident}`;
+  }
+  if (!ident.endsWith('_helpers')) {
+    ident = `${ident}_helpers`;
+  }
+  return `helpers/${ident}.py`;
 }
 
 export function slugify(text: string): string {

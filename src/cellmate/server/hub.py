@@ -7,6 +7,7 @@ and activity stream back to the window; its tool calls arrive over MCP
 the live notebook and answers with {"type": "tool_result"}."""
 from __future__ import annotations
 
+import ast
 import asyncio
 import datetime as dt
 import json
@@ -21,6 +22,7 @@ import time
 from . import catalog
 from . import doctor
 from . import export as nb_export
+from . import modules as proj_modules
 from . import outputs as out
 from . import risk
 from . import state as proj_state
@@ -238,6 +240,8 @@ class NotebookSession:
             self.send({"type": "activity", "turn": self.turn["id"], "agent": self.turn["agent"],
                        "title": f"logged finding in {saved['path']}"})
             return _text(f"Recorded finding in {saved['path']}.")
+        if name in ("write_module", "edit_module"):
+            return await self._call_module_tool(name, args)
         risks, new_files = [], []
         if name in ("run_cell", "peek", "edit_cell"):
             code = args.get("code")
@@ -274,6 +278,103 @@ class NotebookSession:
             self.created_files.update(p for p in new_files if os.path.exists(p))
         res = self._to_mcp(name, args, res)
         return res
+
+    async def _call_module_tool(self, name: str, args: dict) -> dict:
+        try:
+            full_dest, norm_rel = proj_modules.safe_module_path(self.hub.root, str(args.get("path") or ""))
+        except ValueError as e:
+            return _text(str(e), True)
+        existed = full_dest.is_file()
+        before = full_dest.read_text(encoding="utf-8", errors="replace") if existed else ""
+        if name == "write_module":
+            code = args.get("code")
+            if not isinstance(code, str) or not code.strip():
+                return _text("`code` must be a non-empty Python string", True)
+            after = code.rstrip() + "\n"
+        else:
+            if not existed:
+                return _text(f"{norm_rel} does not exist yet; use write_module to create it.", True)
+            old_s = args.get("old_string")
+            new_s = args.get("new_string")
+            if not isinstance(old_s, str) or not old_s or not isinstance(new_s, str):
+                return _text("`old_string` (non-empty) and `new_string` are required", True)
+            if old_s not in before:
+                return _text(f"`old_string` was not found in {norm_rel}; Read the file first.", True)
+            after = before.replace(old_s, new_s, 1)
+
+        try:
+            ast.parse(after, filename=norm_rel)
+        except SyntaxError as e:
+            return _text(f"SyntaxError in {norm_rel} line {e.lineno}: {e.msg}", True)
+
+        needs_review = existed and str(full_dest) not in self.created_files
+        if needs_review and self.turn is not None:
+            cid = secrets.token_hex(6)
+            fut = asyncio.get_running_loop().create_future()
+            self.calls[cid] = fut
+            self.send({
+                "type": "tool",
+                "turn": self.turn["id"],
+                "call": cid,
+                "name": "approve_module",
+                "args": {
+                    "path": norm_rel,
+                    "before": before,
+                    "after": after,
+                    "summary": str(args.get("summary") or ""),
+                },
+                "risk": [],
+            })
+            try:
+                res = await fut
+            finally:
+                self.calls.pop(cid, None)
+            if res.get("status") != "ok":
+                return self._to_mcp(name, args, res)
+            if isinstance(res.get("edited"), str) and res["edited"].strip():
+                after = res["edited"].rstrip() + "\n"
+
+        full_dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = full_dest.with_name(f".{full_dest.name}.tmp")
+        tmp.write_text(after, encoding="utf-8")
+        tmp.replace(full_dest)
+        if not existed:
+            self.created_files.add(str(full_dest))
+        proj_modules._SYMBOL_CACHE.pop(str(full_dest), None)
+        mtime = round(full_dest.stat().st_mtime, 3)
+        self.hub._known_py_mtimes[norm_rel] = mtime
+        parsed = proj_modules.parse_file_symbols(full_dest, norm_rel, self.hub.root) or {}
+        mod_name = parsed.get("module") or proj_modules.rel_to_import_module(self.hub.root, norm_rel)
+        sigs = [s["signature"] for s in (parsed.get("symbols") or [])]
+
+        if self.turn is not None:
+            self.send({
+                "type": "module_event",
+                "turn": self.turn["id"],
+                "agent": self.turn["agent"],
+                "action": "updated" if existed else "created",
+                "path": norm_rel,
+                "module": mod_name,
+                "symbols": sigs,
+                "existed": existed,
+                "before": before,
+                "after": after,
+                "mtime": mtime,
+                "summary": str(args.get("summary") or ""),
+            })
+        self.hub.broadcast({
+            "type": "modules",
+            "modules": proj_modules.index_project_modules(self.hub.root),
+            "default_pkg": proj_modules.detect_default_package_dir(self.hub.root),
+        })
+        self.hub.broadcast({
+            "type": "module_changed",
+            "path": norm_rel,
+            "module": mod_name,
+            "mtime": mtime,
+        })
+        verb = "Updated" if existed else "Created"
+        return _text(f"{verb} {norm_rel} (importable as `{mod_name}`, hot-reloaded in kernel).")
 
     def tool_result(self, msg: dict):
         fut = self.calls.get(msg.get("call"))
@@ -489,17 +590,55 @@ class ChatSession:
             agent = self.agent(name)
             first = not agent.session_id
             prompt = raw_text
+            prior_block = ""
+            if first and len(self.history) > 1:
+                # Session was rewound (or restarted) with surviving prior chat turns:
+                # feed ONLY the kept history so deleted turns never pollute context.
+                kept_lines: list[str] = []
+                for item in self.history[:-1][-20:]:
+                    who = "Researcher" if item.get("role") == "user" else f"Assistant ({item.get('model') or item.get('agent') or 'agent'})"
+                    body = out.clean_text(str(item.get("text") or "").strip(), 2500)
+                    if body:
+                        kept_lines.append(f"[{who}]\n{body}")
+                if kept_lines:
+                    prior_block = (
+                        "<prior_chat_transcript note='Conversation was rewound to this point; "
+                        "later discarded turns are omitted.'>\n"
+                        + "\n\n".join(kept_lines)
+                        + "\n</prior_chat_transcript>"
+                    )
             if msg.get("context") and nb_sess is not None:
                 ctx = out.context_block(
                     msg["context"], path=nb_sess.path, kernel_cwd=nb_sess.kernel_cwd,
                     root=self.hub.root, first_turn=first, prompt_text=raw_text
                 )
-                prompt = f"{ctx}\n\n{raw_text}"
+                prefix = f"{ctx}\n\n{prior_block}" if prior_block else ctx
+                prompt = f"{prefix}\n\n{raw_text}"
             elif first:
+                extra_blocks: list[str] = []
                 rel_notes, notes_text = out.read_notes(self.hub.root)
                 if notes_text.strip():
-                    prompt = (f"<project_research_notes path={rel_notes!r}>\n"
-                              f"{out.clean_text(notes_text.strip(), 4000)}\n</project_research_notes>\n\n{raw_text}")
+                    extra_blocks.append(
+                        f"<project_research_notes path={rel_notes!r}>\n"
+                        f"{out.clean_text(notes_text.strip(), 4000)}\n</project_research_notes>"
+                    )
+                if prior_block:
+                    extra_blocks.append(prior_block)
+                for sym in proj_modules.referenced_symbols(raw_text, self.hub.root):
+                    extra_blocks.append(
+                        f"<referenced_symbol path={sym['path']!r} symbol={sym['symbol']!r} "
+                        f"lines='{sym['start_line']}-{sym['end_line']}'>\n```python\n{sym['source']}\n```\n</referenced_symbol>"
+                    )
+                if extra_blocks:
+                    prompt = "\n\n".join(extra_blocks) + f"\n\n{raw_text}"
+            else:
+                sym_blocks = [
+                    f"<referenced_symbol path={sym['path']!r} symbol={sym['symbol']!r} "
+                    f"lines='{sym['start_line']}-{sym['end_line']}'>\n```python\n{sym['source']}\n```\n</referenced_symbol>"
+                    for sym in proj_modules.referenced_symbols(raw_text, self.hub.root)
+                ]
+                if sym_blocks:
+                    prompt = "\n\n".join(sym_blocks) + f"\n\n{raw_text}"
             model = msg.get("model")
             if name == "claude" and model == "default":
                 model = None
@@ -566,6 +705,37 @@ class ChatSession:
         self.hub.broadcast(self.hub.chats_meta())
         self.send({"type": "chat_history", "title": self.title, "messages": []})
 
+    async def rewind(self, turn_id: str, *, edit: bool = False):
+        """Truncate chat history from `turn_id` onwards and purge the agent session
+        so subsequent turns re-seed cleanly from only the surviving messages."""
+        if self.turn:
+            await self.stop(self.turn["id"])
+        cut_idx = next((i for i, m in enumerate(self.history) if m.get("turn") == turn_id), None)
+        removed_user = None
+        if cut_idx is not None:
+            for item in self.history[cut_idx:]:
+                if item.get("role") == "user":
+                    removed_user = item
+                    break
+            self.history = self.history[:cut_idx]
+        for a in list(self.agents.values()):
+            try:
+                await a.close()
+            except Exception:
+                log.exception("closing chat agent on rewind")
+        self.agents.clear()
+        self.session_ids.clear()
+        self.updated_at = time.time()
+        self.hub.persist_chats()
+        self.hub.broadcast(self.hub.chats_meta())
+        self.send({"type": "chat_history", "title": self.title, "messages": self.history[-60:]})
+        if edit and removed_user is not None:
+            self.send({
+                "type": "chat_rewound_edit",
+                "text": removed_user.get("text") or "",
+                "images": removed_user.get("images") or [],
+            })
+
     async def call_tool(self, name: str, args: dict) -> dict:
         if name not in CHAT_TOOL_NAMES:
             return _text(f"tool {name!r} is not available in general chat (read-only)", True)
@@ -619,7 +789,11 @@ class Hub:
         self.fresh: set = set()  # agents whose list was confirmed since this server started
         self._open_waits: dict = {}
         self._agy_quota_lock = asyncio.Lock()
+        self._known_py_mtimes: dict[str, float] = {
+            m["path"]: m["mtime"] for m in proj_modules.index_project_modules(self.root)
+        }
         self._hw_task = asyncio.ensure_future(self._hardware_loop())
+        self._mod_task = asyncio.ensure_future(self._module_watch_loop())
         if claude_code.available():
             asyncio.ensure_future(self._refresh_claude_catalog())
         if agy.available():
@@ -757,7 +931,9 @@ class Hub:
         w.send({"type": "hello", "root": self.root, "agents": self.agents_info(),
                 "usage": list(self.usage.values()), "notes": self.get_notes(),
                 "notebooks": self.list_project_notebooks(), "hardware": self.hardware,
-                "chat_tabs": self.chats_meta()})
+                "chat_tabs": self.chats_meta(),
+                "modules": proj_modules.index_project_modules(self.root),
+                "default_pkg": proj_modules.detect_default_package_dir(self.root)})
         asyncio.ensure_future(self._refresh_hardware())
 
     # ---- project index & research notes -----------------------------------------
@@ -930,6 +1106,36 @@ class Hub:
         except asyncio.CancelledError:
             return
 
+    async def _module_watch_loop(self):
+        try:
+            while True:
+                await asyncio.sleep(2.5)
+                if not self.windows:
+                    continue
+                current = proj_modules.index_project_modules(self.root)
+                cur_map = {m["path"]: m for m in current}
+                changed: list[dict] = []
+                for path, entry in cur_map.items():
+                    old_m = self._known_py_mtimes.get(path)
+                    if old_m is not None and entry["mtime"] > old_m + 1e-4:
+                        changed.append(entry)
+                if changed or set(cur_map) != set(self._known_py_mtimes):
+                    self._known_py_mtimes = {p: e["mtime"] for p, e in cur_map.items()}
+                    self.broadcast({
+                        "type": "modules",
+                        "modules": current,
+                        "default_pkg": proj_modules.detect_default_package_dir(self.root),
+                    })
+                    for entry in changed:
+                        self.broadcast({
+                            "type": "module_changed",
+                            "path": entry["path"],
+                            "module": entry["module"],
+                            "mtime": entry["mtime"],
+                        })
+        except asyncio.CancelledError:
+            return
+
     def _safe_nb_dir(self, nb_rel_path: str) -> Path:
         real_root = Path(self.root).resolve()
         candidate = (real_root / os.path.dirname(nb_rel_path or "")).resolve()
@@ -1017,9 +1223,7 @@ class Hub:
             path = msg.get("path", "")
             raw_sessions = dict(msg.get("sessions") or {})
             if s is None:
-                if path:
-                    for old in [x for x in self.sessions.values() if x.window is None and x.path == path]:
-                        await old.close()
+                stale = [x for x in self.sessions.values() if x.window is None and path and x.path == path]
                 collided = []
                 if path and raw_sessions:
                     in_use = {
@@ -1033,6 +1237,8 @@ class Hub:
                         if v and (k, v) in in_use:
                             raw_sessions.pop(k, None)
                             collided.append(k)
+                # Register `self.sessions[nbid]` synchronously BEFORE any `await` so a
+                # back-to-back `warm` or `prompt` message on the same socket never races `attach`.
                 s = self.sessions[nbid] = NotebookSession(self, nbid, path, w, raw_sessions)
                 for k in collided:
                     s.send({"type": "session", "agent": k, "id": None})
@@ -1040,6 +1246,8 @@ class Hub:
                     s.send({"type": "notice", "text": "Started a fresh conversation for this copy of the notebook."})
                 if path:
                     s.send({"type": "checkpoints", "checkpoints": proj_state.list_checkpoints(self.root, path)})
+                for old in stale:
+                    await old.close()
             else:
                 s.path = path or s.path
                 s.attach(w, raw_sessions)
@@ -1061,6 +1269,82 @@ class Hub:
             await s.warm(msg.get("agent") or "claude")
         elif t == "files":
             w.send({"type": "files", "files": await self.list_project_files()})
+        elif t == "modules":
+            mods = proj_modules.index_project_modules(self.root)
+            self._known_py_mtimes = {m["path"]: m["mtime"] for m in mods}
+            w.send({
+                "type": "modules",
+                "modules": mods,
+                "default_pkg": proj_modules.detect_default_package_dir(self.root),
+            })
+        elif t == "cell_imports" and s is not None:
+            deps: dict[str, list[str]] = {}
+            for item in (msg.get("cells") or []):
+                if isinstance(item, dict) and item.get("id"):
+                    imp = proj_modules.cell_local_module_imports(self.root, str(item.get("source") or ""))
+                    if imp:
+                        deps[str(item["id"])] = imp
+            s.send({"type": "cell_imports_result", "deps": deps})
+        elif t == "extract_module" and s is not None:
+            try:
+                dest = str(msg.get("dest_path") or "").strip() or proj_modules.companion_module_path(s.path)
+                info = proj_modules.extract_cells_to_module(
+                    self.root,
+                    msg.get("cells") or [],
+                    msg.get("target_ids") or [],
+                    dest,
+                )
+                full_p = Path(self.root).resolve() / info["rel_path"]
+                mtime = round(full_p.stat().st_mtime, 3)
+                self._known_py_mtimes[info["rel_path"]] = mtime
+                self.broadcast({
+                    "type": "modules",
+                    "modules": proj_modules.index_project_modules(self.root),
+                    "default_pkg": proj_modules.detect_default_package_dir(self.root),
+                })
+                s.send({
+                    "type": "module_extracted",
+                    **info,
+                    "mtime": mtime,
+                    "generate_test": bool(msg.get("generate_test")),
+                })
+            except Exception as e:  # noqa: BLE001
+                s.send({"type": "notice", "text": f"Extract to .py failed: {e}"})
+        elif t == "module_revert":
+            reverted_paths: list[str] = []
+            reverted_mods: list[str] = []
+            for ed in reversed(msg.get("edits") or []):
+                if not isinstance(ed, dict) or not ed.get("path"):
+                    continue
+                try:
+                    full_p, norm_rel = proj_modules.safe_module_path(self.root, str(ed["path"]))
+                except ValueError:
+                    continue
+                mod_name = proj_modules.rel_to_import_module(self.root, norm_rel)
+                if ed.get("existed"):
+                    full_p.parent.mkdir(parents=True, exist_ok=True)
+                    full_p.write_text(str(ed.get("before") or ""), encoding="utf-8")
+                    self._known_py_mtimes[norm_rel] = round(full_p.stat().st_mtime, 3)
+                else:
+                    if full_p.is_file():
+                        full_p.unlink()
+                    self._known_py_mtimes.pop(norm_rel, None)
+                    # Clean up empty created helper dir if empty
+                    if full_p.parent != Path(self.root).resolve():
+                        try:
+                            full_p.parent.rmdir()
+                        except OSError:
+                            pass
+                proj_modules._SYMBOL_CACHE.pop(str(full_p), None)
+                reverted_paths.append(norm_rel)
+                reverted_mods.append(mod_name)
+            self.broadcast({
+                "type": "modules",
+                "modules": proj_modules.index_project_modules(self.root),
+                "default_pkg": proj_modules.detect_default_package_dir(self.root),
+            })
+            if s is not None:
+                s.send({"type": "modules_reverted", "paths": reverted_paths, "modules": reverted_mods})
         elif t == "notebooks":
             w.send({"type": "notebooks", "notebooks": self.list_project_notebooks()})
         elif t == "notes_get":
@@ -1135,7 +1419,7 @@ class Hub:
         elif t == "usage_refresh":
             await self._refresh_hardware()
             await self.refresh_agy_quota()
-        elif t in ("chat_attach", "chat_prompt", "chat_stop", "chat_reset", "chat_warm",
+        elif t in ("chat_attach", "chat_prompt", "chat_stop", "chat_reset", "chat_rewind", "chat_warm",
                    "chat_new", "chat_select", "chat_rename", "chat_close", "chat_promote"):
             cid = msg.get("chat") or self.active_chat_id or "main"
             if t == "chat_new":
@@ -1199,6 +1483,8 @@ class Hub:
                 await cs.stop(msg.get("turn"))
             elif t == "chat_reset":
                 await cs.reset()
+            elif t == "chat_rewind":
+                await cs.rewind(str(msg.get("turn") or ""), edit=bool(msg.get("edit")))
             elif t == "chat_promote":
                 try:
                     nb_Session = self.sessions.get(msg.get("nb")) if msg.get("nb") else None
@@ -1237,6 +1523,8 @@ class Hub:
     async def shutdown(self):
         if self._hw_task is not None:
             self._hw_task.cancel()
+        if self._mod_task is not None:
+            self._mod_task.cancel()
         for s in list(self.sessions.values()):
             await s.close()
         for cs in list(self.chats.values()):
