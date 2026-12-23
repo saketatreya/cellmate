@@ -42,6 +42,7 @@ jobs:
         env:
           CELLMATE_E2E_SHOTS: ${{ runner.temp }}/e2e-shots
         run: |
+          source .venv/bin/activate
           uv pip install pandas matplotlib
           cd labextension
           npx playwright-core install --with-deps chromium
