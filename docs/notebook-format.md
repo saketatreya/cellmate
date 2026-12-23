@@ -72,6 +72,7 @@ Example:
 | `thought` | string | The model's reasoning, first 6,000 characters (shown under **N steps**). |
 | `warnings` | string[] | Warnings from the turn, such as a blocked Antigravity tool or a direct file edit. |
 | `error` | string | The error, for failed turns. |
+| `plan` | `{"goal"?, "steps", "estimate"?, "prediction", "status", "feedback"?, "verdict"?}` | The plan the agent proposed for this turn (`propose_plan`). `status` is `"approved"` after **Go** or `"changed"` after **Change**; `feedback` is what you typed; `verdict` is `{"outcome": "held" \| "failed" \| "inconclusive", "evidence"}` from `resolve_prediction`. Shown on the request, in the Drawer outline and in reports. |
 
 On **agent cells**:
 

@@ -6,12 +6,15 @@
  *  - Tab 2 ("Inspect"): Live Kernel Variables (expandable stats/sparklines/3-row DF preview) + Pinned Figures & A/B Comparator
  *  - Tab 3 ("Project"): Project Lab Notes (RESEARCH.md / .cellmate/notes.md) + Project Notebooks
  */
+import { Dialog, showDialog } from '@jupyterlab/apputils';
 import { LabIcon } from '@jupyterlab/ui-components';
 import { Widget } from '@lumino/widgets';
 
 import { openComparatorLightbox, renderFigureComparator, visualPins } from './comparator';
 import { Connection } from './connection';
 import { IVarInspection, renderVarDetailCard } from './inspector';
+import { IFinding, IRun, IRunsView, renderFindings, renderRuns } from './memory';
+import { VERDICT_LABEL } from './plan';
 import { IPinnedItem, IVarEntry, el } from './util';
 
 export type DrawerTab = 'notebook' | 'inspect' | 'project';
@@ -25,6 +28,8 @@ export interface IOutlineEntry {
   state?: string;
   folded?: boolean;
   hasAfter?: boolean;
+  /** A turn's plan: open (no verdict yet), held, failed or inconclusive. */
+  prediction?: string;
 }
 
 export interface IAuditIssue {
@@ -70,6 +75,8 @@ export interface IDrawerNotebook {
   checkpoints(): ICheckpointSummary[];
   saveCheckpoint(label?: string): void;
   restoreCheckpoint(id: string): void;
+  fetchArxiv(text: string): Promise<{ path: string; title?: string } | null>;
+  mentionPaper(path: string): void;
   forkCheckpoint(id: string): void;
   deleteCheckpoint(id: string): void;
   liveVars(): IVarEntry[];
@@ -133,9 +140,18 @@ export class ResearchDrawer extends Widget {
   private saveTimer: number | null = null;
   private editingNotes = false;
 
+  private findingsBody!: HTMLDivElement;
+  private findingsCount!: HTMLSpanElement;
+  private runsBody!: HTMLDivElement;
+  private runsCount!: HTMLSpanElement;
+  private runsView: IRunsView = { selected: new Set(), metric: '', showAll: false };
+  private papersBody!: HTMLDivElement;
+  private papersCount!: HTMLSpanElement;
+
   constructor(
     private conn: Connection,
-    private openNotebook: (path: string, opts?: { split?: boolean; line?: number }) => void
+    private openNotebook: (path: string, opts?: { split?: boolean; line?: number }) => void,
+    private jumpTo: (path: string, cellId?: string) => void = path => openNotebook(path)
   ) {
     super();
     this.id = 'cellmate-research-drawer';
@@ -318,7 +334,60 @@ export class ResearchDrawer extends Widget {
     nbsHdr.append(refreshBtn);
     this.notebooksBody = el('div', 'mate-drawer-list');
     secNbs.append(nbsHdr, this.notebooksBody);
-    this.tabPanels.project.append(secNotes, secMods, secNbs);
+    const secFindings = el('section', 'mate-drawer-sec');
+    const findingsHdr = el('div', 'mate-drawer-hdr');
+    findingsHdr.append(el('span', 'mate-drawer-title', 'Findings'));
+    this.findingsCount = el('span', 'mate-drawer-badge', '');
+    this.findingsCount.hidden = true;
+    findingsHdr.append(this.findingsCount);
+    this.findingsBody = el('div', 'mate-drawer-list');
+    secFindings.append(findingsHdr, this.findingsBody);
+
+    const secRuns = el('section', 'mate-drawer-sec');
+    const runsHdr = el('div', 'mate-drawer-hdr');
+    runsHdr.append(el('span', 'mate-drawer-title', 'Runs'));
+    this.runsCount = el('span', 'mate-drawer-badge', '');
+    this.runsCount.hidden = true;
+    runsHdr.append(this.runsCount);
+    this.runsBody = el('div', 'mate-drawer-list');
+    secRuns.append(runsHdr, this.runsBody);
+
+    const secPapers = el('section', 'mate-drawer-sec');
+    const papersHdr = el('div', 'mate-drawer-hdr');
+    papersHdr.append(el('span', 'mate-drawer-title', 'Papers'));
+    this.papersCount = el('span', 'mate-drawer-badge', '');
+    this.papersCount.hidden = true;
+    papersHdr.append(this.papersCount);
+    const addRow = el('div', 'mate-papers-add');
+    const arxivInput = el('input', 'mate-papers-input');
+    arxivInput.placeholder = 'arXiv id or URL';
+    const addBtn = el('button', 'mate-link mate-link-strong', 'Add');
+    addBtn.type = 'button';
+    const add = () => {
+      const v = arxivInput.value.trim();
+      if (!v || !this.active) {
+        return;
+      }
+      addBtn.disabled = true;
+      void this.active.fetchArxiv(v).then(p => {
+        addBtn.disabled = false;
+        if (p) {
+          arxivInput.value = '';
+        }
+      });
+    };
+    addBtn.addEventListener('click', add);
+    arxivInput.addEventListener('keydown', e => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        add();
+      }
+    });
+    addRow.append(arxivInput, addBtn);
+    this.papersBody = el('div', 'mate-drawer-list');
+    secPapers.append(papersHdr, addRow, this.papersBody);
+
+    this.tabPanels.project.append(secFindings, secRuns, secPapers, secNotes, secMods, secNbs);
 
     const scrollHost = el('div', 'mate-drawer-body');
     scrollHost.append(this.tabPanels.notebook, this.tabPanels.inspect, this.tabPanels.project);
@@ -368,9 +437,86 @@ export class ResearchDrawer extends Widget {
 
   refresh(): void {
     this.refreshNotebook();
+    this.refreshMemory();
+    this.refreshPapers();
     this.refreshNotes();
     this.refreshModulesList();
     this.refreshNotebooksList();
+  }
+
+  refreshPapers(): void {
+    const list = this.conn.papers;
+    this.papersCount.hidden = !list.length;
+    this.papersCount.textContent = String(list.length);
+    this.papersBody.textContent = '';
+    if (!list.length) {
+      this.papersBody.append(
+        el('div', 'mate-drawer-empty', 'Add one from arXiv here, drop a PDF on the ask line, or use /paper <arXiv id>. Mention it as @papers/name.pdf (#p5 for a page).')
+      );
+      return;
+    }
+    for (const p of list) {
+      const row = el('div', 'mate-paper');
+      row.title = [p.title, p.authors, p.path].filter(Boolean).join('\n');
+      const col = el('div', 'mate-outline-col');
+      col.append(el('span', 'mate-outline-title', p.title || p.path));
+      const sub = [p.authors, p.year, p.pages ? `${p.pages} pages` : ''].filter(Boolean).join(' · ');
+      col.append(el('span', 'mate-outline-sub', sub || p.path));
+      const acts = el('div', 'mate-paper-actions');
+      const mention = el('button', 'mate-link mate-link-strong', 'Mention');
+      mention.type = 'button';
+      mention.title = `Add @${p.path} to the ask line (add #p5 for a page)`;
+      mention.addEventListener('click', () => this.active?.mentionPaper(p.path));
+      const open = el('button', 'mate-link', 'Open');
+      open.type = 'button';
+      open.title = 'Open the PDF in a tab';
+      open.addEventListener('click', () => this.openNotebook(p.path));
+      acts.append(mention, open);
+      row.append(col, acts);
+      this.papersBody.append(row);
+    }
+  }
+
+  /** Findings and Runs, from the project's memory. */
+  refreshMemory(): void {
+    const { runs, findings } = this.conn.memory;
+    const actions = {
+      jumpTo: (path: string, cellId?: string) => {
+        if (this.active && this.active.path === path && cellId) {
+          this.active.jumpToCell(cellId);
+        } else {
+          this.jumpTo(path, cellId);
+        }
+      },
+      deleteRun: (r: IRun) => this.confirmDelete(`Delete run “${r.name}” from the registry?`, () => this.conn.send({ type: 'run_delete', id: r.id })),
+      deleteFinding: (f: IFinding) =>
+        this.confirmDelete('Delete this finding? Its line in the lab notes stays.', () => this.conn.send({ type: 'finding_delete', id: f.id }))
+    };
+    renderFindings(this.findingsBody, findings, actions);
+    const flagged = findings.filter(f => f.status !== 'current').length;
+    this.findingsCount.hidden = !findings.length;
+    this.findingsCount.textContent = flagged ? `${findings.length} · ${flagged} to re-check` : String(findings.length);
+    this.findingsCount.classList.toggle('mate-warn', flagged > 0);
+    for (const id of [...this.runsView.selected]) {
+      if (!runs.some(r => r.id === id)) {
+        this.runsView.selected.delete(id);
+      }
+    }
+    renderRuns(this.runsBody, runs, this.runsView, actions, () => this.refreshMemory());
+    this.runsCount.hidden = !runs.length;
+    this.runsCount.textContent = String(runs.length);
+  }
+
+  private confirmDelete(message: string, go: () => void): void {
+    void showDialog({
+      title: 'Delete',
+      body: message,
+      buttons: [Dialog.cancelButton(), Dialog.warnButton({ label: 'Delete' })]
+    }).then(r => {
+      if (r.button.accept) {
+        go();
+      }
+    });
   }
 
   refreshNotebook(): void {
@@ -462,7 +608,12 @@ export class ResearchDrawer extends Widget {
           const col = el('span', 'mate-outline-col');
           col.append(el('span', 'mate-outline-title', item.title + (item.folded ? ' (folded)' : '')));
           if (item.subtitle) {
-            col.append(el('span', 'mate-outline-sub', item.subtitle));
+            const sub = el('span', 'mate-outline-sub', item.subtitle);
+            if (item.prediction) {
+              const label = item.prediction === 'open' ? 'prediction open' : VERDICT_LABEL[item.prediction] || item.prediction;
+              sub.append(' · ', el('span', `mate-verdict mate-verdict-${item.prediction}`, label));
+            }
+            col.append(sub);
           }
           row.append(bead, col);
           row.addEventListener('click', () => this.active?.jumpToCell(item.cellId));

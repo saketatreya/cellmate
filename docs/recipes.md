@@ -45,15 +45,21 @@ cd ~/research/churn && cm eda
 
 ## Reproduce an equation or algorithm from a paper
 
-1. Crop the equation, algorithm box or table from the PDF and paste it into the ask line (`Ctrl/Cmd+V`). Up to 6 images per request.
-2. Use `/paper` and say what to build:
+1. Get the paper into the project. For an arXiv paper, give its id to `/paper` and it's downloaded into `papers/`:
    ```text
-   /paper Eq. 3–5: rotary position embedding applied to q and k
+   /paper 2104.09864 Eq. 13–15: rotary position embedding applied to q and k
    ```
+   For any other PDF, drop it on the ask line; it's saved in `papers/` and mentioned for you. Point at the page that matters with `#p5`:
+   ```text
+   /paper @papers/roformer.pdf#p5 Eq. 13–15: rotary position embedding applied to q and k
+   ```
+   The agent gets that page's text (with `pdftotext` or `pypdf` installed) and reads the rest of the PDF when it needs to.
+2. For an equation whose layout matters, also crop it from the PDF and paste it into the ask line (`Ctrl/Cmd+V`), up to 6 images per request.
    The agent first writes down the equations, tensor shapes and hyperparameters. Where the paper leaves something open that changes the result, it asks with **choice chips** instead of guessing. Answer with a click, the `1`–`6` keys, or a typed answer.
 3. The implementation comes with shape assertions and a toy sanity check (for example, "rotating by position 0 is the identity").
 4. If you have the paper's figure or a baseline curve, paste it next to your result and ask "Does our curve match Figure 4? What's different?". Or pin both plots in the Drawer and compare them with **Swipe**, **Blend** or **Diff**.
 5. Ask the other agent to check the work: **Verify with Antigravity** (or Claude) on the turn. See [Get a second opinion](#get-a-second-opinion-on-a-result).
+6. Notes that rely on the paper cite the page (`[RoFormer, p. 5](papers/roformer.pdf#page=5)`), and **Report .md** ends with a References section.
 
 ---
 
@@ -81,9 +87,11 @@ cd ~/research/churn && cm eda
    ```text
    /ablate warmup steps: 0, 500, 2000
    ```
-   The agent keeps every other setting fixed, runs the variants, compares them with the baseline in a table or plot, and records the takeaway in the lab notes with `log_finding`.
-3. Check what was recorded in the Drawer's **Project** tab. You can edit it there; it saves automatically.
-4. Later, find it from the terminal:
+   Because it's a multi-run job, the agent first proposes a **plan** with a prediction (for example, *2,000 warmup steps lowers final val loss by at least 0.02*). Click **Go**, or type a change and click **Change**.
+   It keeps every other setting fixed, runs the variants, logs each one as a **run** (config and metrics), compares them with the baseline in a table or plot, records the takeaway as a **finding** tied to the cell that shows it, and says whether the prediction held.
+3. Check the results in the Drawer's **Project** tab: under **Runs**, pick the metric and tick the variants to see exactly which settings differ; under **Findings**, the takeaway with a link to its evidence. The lab notes get a line too.
+4. If you later re-run that comparison and the numbers change, the finding is flagged **evidence changed** so you know to look again.
+5. Find it later from any notebook (ask *what did we learn about warmup?*) or from the terminal:
    ```bash
    cm --search warmup
    ```
@@ -260,7 +268,9 @@ Tips:
 - **Mention another notebook** in a request (`@2026-12-20-baseline.ipynb`). The agent gets a digest of it: its requests, notes, and a code outline with short outputs.
 - **Mention a cell** with `@[4]` to attach its code and outputs, even when asking from the bottom of a long notebook.
 - **Lab notes** (`RESEARCH.md` or `.cellmate/notes.md`) are shared by every notebook in the project, and the agent reads them on the first turn of each conversation. Edit them in the Drawer's Project tab, or ask the agent to save a finding.
-- **Find things** across the project with `cm --list` and `cm --search QUERY`, or the notebook switcher in the Drawer's Project tab.
+- **Project memory:** every new conversation starts with the project's findings, its best runs and the latest runs, so a fresh notebook knows what's been tried. The Drawer's **Runs** compares runs from every notebook.
+- **Ask the agent to look:** *have we tried label smoothing before?* It searches findings, runs, notes and every notebook's cells and outputs with `search_project`.
+- **Find things** yourself across the project with `cm --list` and `cm --search QUERY`, or the notebook switcher in the Drawer's Project tab.
 
 ---
 

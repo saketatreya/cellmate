@@ -52,6 +52,8 @@ export interface IModuleEditRecord {
 }
 
 /** What cellmate keeps in a cell's metadata. */
+import type { IPlan } from './plan';
+
 export interface ICCMeta {
   role?: 'prompt' | 'agent';
   kind?: 'verify';
@@ -77,6 +79,8 @@ export interface ICCMeta {
   thought?: string;
   error?: string;
   telemetry?: ICellTelemetry;
+  /** A request's plan and prediction (propose_plan / resolve_prediction). */
+  plan?: IPlan;
 }
 
 export interface IVarEntry {
@@ -373,4 +377,64 @@ export function slugify(text: string): string {
     w => !STOPWORDS.has(w) && w.length > 1
   );
   return words.slice(0, 4).join('-');
+}
+
+/**
+ * A fingerprint of what a cell shows: output types and their text and image data, without
+ * execution counts or metadata, so re-running a cell that prints the same thing keeps it.
+ * FNV-1a, 32 bit, as 8 hex digits.
+ */
+export function outputHash(outputs: any[]): string {
+  const parts: string[] = [];
+  for (const o of outputs || []) {
+    parts.push(String(o.output_type ?? ''));
+    const text = (v: any) => (Array.isArray(v) ? v.join('') : v === undefined || v === null ? '' : String(v));
+    if (o.text !== undefined) {
+      parts.push(text(o.text));
+    }
+    if (o.ename !== undefined) {
+      parts.push(`${o.ename}: ${o.evalue}`);
+    }
+    const data = o.data || {};
+    for (const mime of ['text/plain', 'text/html', 'text/markdown', 'image/png', 'image/jpeg', 'image/svg+xml']) {
+      if (data[mime] !== undefined) {
+        parts.push(mime, text(data[mime]));
+      }
+    }
+  }
+  let h = 0x811c9dc5;
+  const s = parts.join('\u0000');
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+const LOWER_IS_BETTER = /(loss|err|error|rmse|mse|mae|perplexity|ppl|wer|cer|fid|time|latency)/i;
+
+export function lowerIsBetter(metric: string): boolean {
+  return LOWER_IS_BETTER.test(metric);
+}
+
+/** Numeric metric names, most used first. */
+export function numericMetrics(runs: { metrics?: Record<string, any> }[]): string[] {
+  const count = new Map<string, number>();
+  for (const r of runs) {
+    for (const [k, v] of Object.entries(r.metrics || {})) {
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        count.set(k, (count.get(k) || 0) + 1);
+      }
+    }
+  }
+  return [...count.keys()].sort((a, b) => count.get(b)! - count.get(a)!);
+}
+
+/** Config keys whose values differ across the given runs (the ones worth showing). */
+export function differingKeys(runs: { config?: Record<string, any> }[]): string[] {
+  const keys = new Set<string>();
+  for (const r of runs) {
+    Object.keys(r.config || {}).forEach(k => keys.add(k));
+  }
+  return [...keys].filter(k => new Set(runs.map(r => JSON.stringify(r.config?.[k] ?? null))).size > 1).sort();
 }

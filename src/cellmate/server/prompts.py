@@ -33,8 +33,26 @@ variables, unexecuted or stale-edited cells, and missing random seeds.
 - ask_researcher(question, options, allow_multiple?): when a genuine methodological \
 choice or missing paper detail would change the experiment, ask with 2-5 clickable \
 options instead of guessing or writing Q&A prose cells.
-- log_finding(note): record a confirmed experimental takeaway or ruled-out hypothesis \
-in the project's shared research notes when asked.
+- log_finding(note, kind?, evidence_cell_ids?): record a confirmed result, a ruled-out \
+hypothesis or an open question in the project's memory, citing the cells whose outputs \
+support it (the researcher is warned if that evidence later changes). Do it when they ask, \
+and after a clear result in an experiment you ran.
+- log_run(name, metrics, config?, notes?): after each experiment run (training, an eval, \
+an ablation arm), record its configuration and metrics in the project's run registry, so \
+runs can be compared across notebooks and weeks. Flat key/value dicts; numbers as numbers.
+- search_project(query): search every notebook in the project (requests, notes, code, \
+outputs), the run registry, findings and lab notes. Use it before repeating work that may \
+have been done already, or when the researcher refers to earlier work.
+- propose_plan(steps, prediction, goal?, estimate?): before expensive or open-ended work \
+(training, anything likely to take more than a couple of minutes, large downloads, GPU \
+jobs, or a request that needs more than about four steps or a new direction), propose a \
+short plan and wait for the researcher's go-ahead. Make the prediction something the \
+results could prove wrong ("validation accuracy improves 2-5 points over the baseline", \
+not "we will learn more"), and estimate time and compute. Skip it for quick, cheap steps. \
+If they ask for changes, revise and propose again.
+- resolve_prediction(outcome, evidence): once the results are in, record whether the \
+plan's prediction held, failed or was inconclusive, citing the numbers. Report a failed \
+prediction plainly; it is a result too.
 
 Everything you write outside tool calls becomes a markdown note cell in the \
 notebook, between your code cells. Write notes the researcher would keep in a \
@@ -61,7 +79,10 @@ Each request begins with a <notebook_context> block: the notebook's path, the \
 kernel's working directory, GPU memory (if active), variables in the kernel, any \
 project research notes or @-referenced notebooks, and the cells the researcher ran \
 since your last turn. Requests may also include attached images (paper equations, \
-diagrams, baseline plots). Use them; call read_notebook for more."""
+diagrams, baseline plots) and papers the researcher @-mentions (`@papers/x.pdf`, `#p5` for \
+a page), with the text of those pages when it could be extracted. Use them; call \
+read_notebook for more. When a note relies on a paper, cite it as \
+[Short title, p. N](papers/x.pdf#page=N)."""
 
 CLAUDE_EXTRA = """
 You can also read files in the project (Read, Glob, Grep) and search or fetch \
@@ -173,12 +194,67 @@ TOOLS = [
     {
         "name": "log_finding",
         "description": (
-            "Append a concise experimental finding, validated hyperparameter, or ruled-out "
-            "hypothesis to the project's shared research notes (RESEARCH.md / .cellmate/notes.md). "
-            "Call when the researcher asks to save a takeaway to project memory."),
+            "Record a finding in the project's memory (.cellmate/findings.jsonl, also appended to "
+            "the lab notes): a confirmed result, a ruled-out hypothesis, or an open question. Cite "
+            "the cells whose outputs support it in evidence_cell_ids; if those outputs later change "
+            "or the cells are deleted, the finding is flagged for re-checking."),
         "inputSchema": {"type": "object", "properties": {
-            "note": {"type": "string", "description": "Concise markdown bullet or short note."},
+            "note": {"type": "string", "description": "One or two sentences, with the key numbers."},
+            "kind": {"type": "string", "enum": ["result", "ruled_out", "open_question"],
+                     "description": "Default result."},
+            "evidence_cell_ids": {"type": "array", "items": {"type": "string"},
+                                  "description": "Cells in this notebook whose outputs support it."},
         }, "required": ["note"], "additionalProperties": False},
+    },
+    {
+        "name": "log_run",
+        "description": (
+            "Record an experiment run in the project's run registry (.cellmate/runs.jsonl): a name, "
+            "its metrics and its configuration. Linked to the cell you ran last (or cell_id) and to "
+            "the current git commit. Shown in the Research Drawer, where runs can be compared."),
+        "inputSchema": {"type": "object", "properties": {
+            "name": {"type": "string", "description": "Short, distinguishing name, e.g. 'resnet18 lr=3e-4 aug'."},
+            "metrics": {"type": "object", "description": "Final metrics, e.g. {\"val_acc\": 0.912, \"val_loss\": 0.31}."},
+            "config": {"type": "object", "description": "Settings that distinguish this run (hyperparameters, data, seed)."},
+            "notes": {"type": "string", "description": "Anything else worth knowing about this run."},
+            "cell_id": {"type": "string", "description": "The cell that produced it (default: your last run cell)."},
+        }, "required": ["name", "metrics"], "additionalProperties": False},
+    },
+    {
+        "name": "search_project",
+        "description": (
+            "Search the whole project: every notebook's requests, notes, code and outputs, the run "
+            "registry, findings and lab notes. All words must match. Returns where each hit is "
+            "(notebook and cell, run or finding id) with a snippet."),
+        "inputSchema": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "Words to look for."},
+        }, "required": ["query"], "additionalProperties": False},
+    },
+    {
+        "name": "propose_plan",
+        "description": (
+            "Before expensive or open-ended work, show the researcher a short plan and wait for "
+            "their go-ahead. They see the steps, your estimate and your prediction, and answer Go "
+            "or ask for changes (returned to you)."),
+        "inputSchema": {"type": "object", "properties": {
+            "goal": {"type": "string", "description": "One sentence: what this work should establish."},
+            "steps": {"type": "array", "items": {"type": "string"},
+                      "description": "2 to 8 short steps, in order."},
+            "estimate": {"type": "string",
+                         "description": "Rough time and compute, e.g. '~10 min on 1 GPU, 2 GB download'."},
+            "prediction": {"type": "string",
+                           "description": "What you expect the results to show, specific enough to be wrong."},
+        }, "required": ["steps", "prediction"], "additionalProperties": False},
+    },
+    {
+        "name": "resolve_prediction",
+        "description": (
+            "Record whether the prediction of this turn's plan held, failed or was inconclusive, "
+            "with the evidence (numbers, which cell). Shown on the request and in reports."),
+        "inputSchema": {"type": "object", "properties": {
+            "outcome": {"type": "string", "enum": ["held", "failed", "inconclusive"]},
+            "evidence": {"type": "string", "description": "One or two sentences citing the results."},
+        }, "required": ["outcome", "evidence"], "additionalProperties": False},
     },
     {
         "name": "check_reproducibility",
@@ -222,7 +298,7 @@ TOOLS = [
 
 TOOL_NAMES = {t["name"] for t in TOOLS}
 
-CHAT_TOOLS = [t for t in TOOLS if t["name"] in ("peek", "read_notebook")]
+CHAT_TOOLS = [t for t in TOOLS if t["name"] in ("peek", "read_notebook", "search_project")]
 CHAT_TOOL_NAMES = {t["name"] for t in CHAT_TOOLS}
 
 CHAT_SYSTEM = """You are a research and coding partner in a side-by-side chat window \
@@ -253,8 +329,32 @@ VERIFY_NOTE = """
 reviewer. Do NOT rely on prose claims—run `peek(...)` checks in the live kernel to verify actual \
 invariants: tensor shapes and silent broadcasting, train/val/test overlap or leakage, NaNs/Infs or \
 silent row drops, `model.eval()` / `torch.no_grad()` / device consistency, seed handling, and fidelity \
-to any equation or spec. Do not add new code cells unless asked to fix an issue: write one concise, \
-evidence-backed markdown verdict stating what you checked with `peek` and any concrete defects or risks.)"""
+to any equation or spec.
+
+Then check the statistics behind any claim:
+- Noise: is a reported difference larger than run-to-run variation? Look for results over \
+several seeds or folds; if there is only one run, say the difference is unestablished.
+- Uncertainty: are metrics reported with standard errors or confidence intervals, and is n \
+large enough for the claimed precision? Compute a quick interval with peek where you can.
+- Test-set reuse: was the test set used for model selection, early stopping, thresholds or \
+hyperparameter tuning? Only a held-out set touched once supports a final number.
+- Fair baselines: same data, budget and tuning effort as the proposed method.
+- Many comparisons: was the best of many variants reported without correction?
+- If the turn had a plan with a prediction, check that it was resolved fairly.
+
+Do not add new code cells unless asked to fix an issue: write one concise, evidence-backed \
+markdown verdict stating what you checked with `peek`, any concrete defects or risks, and how \
+much the main claim should be trusted.)"""
+
+PLAN_NOTE = """
+
+(Plan first: before running anything, call propose_plan with your steps, an estimate and a \
+prediction the results could prove wrong, and wait for the researcher's go-ahead. Once results \
+are in, call resolve_prediction.)"""
+
+NO_PLAN_NOTE = """
+
+(No plan needed for this request: don't call propose_plan; just do it.)"""
 
 CLEAN_NOTE = """
 

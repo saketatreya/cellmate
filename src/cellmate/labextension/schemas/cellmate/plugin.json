@@ -82,7 +82,7 @@
       "default": ""
     },
     "askBefore": {
-      "title": "Ask me before the agent\u2026",
+      "title": "Ask me before the agent…",
       "type": "object",
       "properties": {
         "shell": {
@@ -134,6 +134,17 @@
       "title": "Desktop notification threshold for background runs (seconds, 0 to disable)",
       "type": "number",
       "default": 20
+    },
+    "planFirst": {
+      "title": "Plan first",
+      "description": "When the agent shows you a plan with a prediction and waits for Go: auto (before expensive or open-ended work), always (every request), or never. /plan forces it for one request.",
+      "type": "string",
+      "enum": [
+        "auto",
+        "always",
+        "never"
+      ],
+      "default": "auto"
     }
   },
   "additionalProperties": false

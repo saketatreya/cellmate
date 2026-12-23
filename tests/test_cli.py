@@ -147,6 +147,14 @@ def test_explicit_python_conda_base_opening_grace_and_cli_flags(cli, tmp_path, m
     search_notes = capsys.readouterr().out
     assert "notes.md" in search_notes and "weight_decay=0.5" in search_notes
 
+    from cellmate.server import memory
+    memory.add_finding(str(proj), note="Label smoothing 0.1 fixes overconfidence", kind="result", notebook="pinned.ipynb")
+    memory.add_run(str(proj), name="smooth-0.1", metrics={"ece": 0.031}, config={"label_smoothing": 0.1})
+    cli.main(["--search", "smooth"])
+    search_mem = capsys.readouterr().out
+    assert "[finding · result] Label smoothing 0.1 fixes overconfidence (pinned.ipynb)" in search_mem
+    assert "[run] smooth-0.1: ece=0.031" in search_mem
+
     # 6) Automatic SSH / remote GPU ergonomics (deterministic port, no browser open, tunnel hint)
     cli._stop(proj)
     monkeypatch.setenv("SSH_CONNECTION", "10.0.0.2 51234 192.168.1.50 22")

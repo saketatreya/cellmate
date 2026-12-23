@@ -104,7 +104,11 @@ pytest tests/test_server.py -v                       # one file
 pytest tests/test_server.py::test_turn_round_trip -v # one test
 cd labextension && jlpm test                         # Node unit tests (needs a build first)
 cd labextension && node --test --test-name-pattern='slugify' test/unit.test.mjs
+cd labextension && jlpm test:e2e                     # browser suites (needs a build and Chromium)
+cd labextension && node --test e2e/plan.test.mjs     # one browser suite
 ```
+
+The browser suites need Chromium for `playwright-core` once (`npx playwright-core install chromium`), and pandas and matplotlib in the repo's `.venv`, which their kernels use.
 
 | File | Covers |
 |---|---|
@@ -115,16 +119,21 @@ cd labextension && node --test --test-name-pattern='slugify' test/unit.test.mjs
 | `tests/test_doctor_export.py` | The reproducibility doctor and the Markdown/Python exporters. |
 | `tests/test_catalog.py` | Parsing the CLIs' model lists and Antigravity's quota. |
 | `tests/test_magics.py` | The legacy magics. |
+| `tests/test_dataflow.py` | Out-of-date tracking: defs/uses, mutations, file reads, upstream propagation. |
+| `tests/test_memory.py` | The run registry, findings, the digest and project search. |
+| `tests/test_papers.py` | Adding PDFs, arXiv ids and downloads (against a local stand-in), page text in the context, references. |
 | `tests/test_frontend.py` | Runs the Node unit tests inside pytest (skipped without `node`). |
-| `labextension/test/unit.test.mjs` | Pure frontend logic (mention and slash parsing, slugify, signature extraction, …), imported from the **compiled** `labextension/lib/`. |
+| `labextension/test/unit.test.mjs` | Pure frontend logic (mention and slash parsing, slugify, signature extraction, output fingerprints, …), imported from the **compiled** `labextension/lib/`. |
+| `labextension/e2e/*.test.mjs` | The real thing in headless Chromium: `core` (turns, reviews, delete and Undo, peek, modules, checkpoints, rewind, pins), `waiting` (approval statuses, Show, Retry), `cleanup` (`/clean`, the slash menu), `flow` (out-of-date tags), `plan` (plan cards, outcomes, `/plan`, Verify's statistics), `memory` (runs, findings, evidence flags, digest, search), `papers` (PDF drop, page mentions, `/paper` with arXiv, references). |
 
 Things to know:
 
-- **Node tests read `lib/`**, not `src/`. Run `jlpm run build` (or `tsc`) first. `tests/test_frontend.py` runs them too, so a stale `lib/` also fails pytest.
+- **Node tests read `lib/`**, not `src/`. Run `jlpm run build` (or `tsc`) first. `tests/test_frontend.py` runs them too, so a stale `lib/` also fails pytest. Node can't follow the extensionless imports between `lib/` files, so only modules without local imports (`util`, `catalog`, `diff`, `mentions`, …) can be unit-tested: keep pure helpers in those.
+- **The browser harness** (`labextension/e2e/harness.mjs`): `start({scenario, notebook, files, env})` creates a tmp project whose `.venv` links to the repo's, isolates `XDG_*` and the Jupyter config, settings and workspace dirs, hides any real `claude`/`agy` from `PATH`, and runs `cm <notebook> --no-open`. Then it opens the notebook in Chromium. The fake `e2e/fakes/claude` speaks just enough of `stream-json` and MCP: on each turn it calls `handle(t)` in the scenario (`e2e/scenarios/*.py`), where `t.prompt`, `t.request`, `t.tool(name, **args)`, `t.text()` and `t.cells()` script the agent, and it logs turns and tool calls for the test to read (`h.turns()`, `h.toolCalls()`, `h.callsSince(re)`). `CELLMATE_E2E_KEEP=1` keeps the tmp dir; `CELLMATE_E2E_SHOTS=<dir>` writes the screenshots `h.shot(name)` takes.
 - **The `server` fixture** points `XDG_*` at tmp dirs, puts `tests/fakes/` first on `PATH`, and starts a real server with `cli._start_server`. The test then plays the browser: it connects to `/cellmate/ws`, sends `attach` and `prompt`, and answers each `tool` message with a `tool_result`, as `agent.ts` would. `run_turn()` in that file is the helper to copy.
 - **The fakes are part of the contract.** If an adapter starts relying on a new CLI flag, stream event or JSON-RPC method, implement it in `tests/fakes/claude` or `tests/fakes/agy`, or the server tests can't exercise it.
 - **`cm`'s first-run `.venv` creation is stubbed out** in the `cli` fixture, unless a test is marked `@pytest.mark.auto_venv`. Pytest's tmp dir is often on a different filesystem from uv's cache, where each real venv costs about 150 MB. Old runs live under `/tmp/pytest-of-$USER/`; clear them if `/tmp` fills up.
-- **CI** (`.github/workflows/ci.yml`) runs on Ubuntu with Python 3.12 and Node 22: `jlpm install --immutable`, `build:prod`, `jlpm test`, `pytest -v` and `uv build`.
+- **CI** (`.github/workflows/ci.yml`) runs on Ubuntu with Python 3.12 and Node 22: `jlpm install --immutable`, `build:prod`, `jlpm test`, `pytest -v` (with poppler installed, for the PDF text checks), the browser suites, and `uv build`. Screenshots from failed browser runs are uploaded as an artifact.
 
 ---
 
@@ -135,15 +144,15 @@ Things to know:
 A tool touches four places, plus the fakes and the docs:
 
 1. **Schema:** add it to `TOOLS` in `src/cellmate/server/prompts.py` (`name`, `description`, `inputSchema`). `TOOL_NAMES` comes from it, and so does Claude's `--allowedTools` (`mcp__notebook__<name>`). Mention it in `SYSTEM` if the agent needs guidance on when to use it. For Research Chat, add it to `CHAT_TOOLS` only if it is strictly read-only.
-2. **Validation and gating:** `NotebookSession.call_tool` in `hub.py`. Check argument types, run `risk.check` if it executes code, or handle it entirely on the server (like `log_finding` and the module tools).
-3. **Execution in the browser:** a branch in `NotebookAgent.runTool` (`labextension/src/agent.ts`) that does the work and returns an `IToolResult` (`status` plus whatever the formatter needs). Record anything Undo must reverse on the `Turn`.
+2. **Validation and gating:** `NotebookSession.call_tool` in `hub.py`. Check argument types, run `risk.check` if it executes code, or handle it entirely on the server (like `log_finding`, `log_run`, `search_project` and the module tools). A server-side tool that needs something from the page can ask with `await self._ask_window(name, args)`, handled like any tool in `runTool`.
+3. **Execution in the browser:** a branch in `ToolRunner.runTool` (`labextension/src/tools.ts`) that does the work and returns an `IToolResult` (`status` plus whatever the formatter needs). Record anything Undo must reverse on the `Turn`.
 4. **Result formatting:** `NotebookSession._to_mcp`, which turns the browser's result into MCP content (text, plus images).
-5. **Tests:** teach a fake agent to call it, and add a `test_server.py` test that answers the `tool` message.
+5. **Tests:** teach a fake agent to call it, and add a `test_server.py` test that answers the `tool` message. For anything with UI, add a browser suite: a scenario in `labextension/e2e/scenarios/` that calls the tool, and a `*.test.mjs` that drives it.
 6. **Docs:** [Agent tools & context](agent-tools.md), and [Security](security.md) if it changes what's gated.
 
 ### Add a slash command
 
-1. Add an entry to `SLASH_COMMANDS` in `labextension/src/mentions.ts` (`name`, `args`, `summary`, and `immediate: true` if it acts without the agent).
+1. Add an entry to `SLASH_COMMANDS` in `labextension/src/mentions.ts` (`name`, `args`, `summary`, and `immediate: true` only if it takes no arguments and should run as soon as it's picked from the menu; a command with arguments is put in the line for the user to finish).
 2. Handle it in `agent.ts`: in `handleImmediateSlash` for direct actions, or in `expandSlashPrompt` to turn it into a prompt (optionally with `agentOverride`/`verify` options).
 3. Add a parsing assertion to `labextension/test/unit.test.mjs`.
 4. Document it in the slash tables in `README.md` and `docs/usage.md` (and the prompt text in `docs/agent-tools.md`).

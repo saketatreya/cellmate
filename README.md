@@ -4,6 +4,8 @@ A research notebook in JupyterLab with Claude Code and Antigravity built directl
 
 Type `cm` in any project and a notebook opens on that project's own Python environment. Ask on the line at the end of the notebook—or press `Ctrl/Cmd+K` on any cell; paste paper equations or reference plots, `@`-mention files, live tensors/dataframes, or earlier notebooks, and queue follow-up steps while long GPU training cells run.
 
+Expensive work starts with a plan and a falsifiable prediction that waits for your **Go**; finished runs and findings land in a project-wide memory (a run registry you can compare across notebooks, findings tied to the outputs that support them); cells that went stale when something upstream changed are tagged **Out of date**; and papers in `papers/` can be `@`-mentioned down to the page.
+
 The agent's code arrives as ordinary, rerunnable cells along a thread in the margin. Quick inspections (`df.dtypes`, tensor shapes, NaN checks) run out of sight via `peek()` under `N steps`; changes to your own cells appear as word-level unified diffs inside the cell editor. Both agents run on your existing **Claude Code (`claude`)** and **Antigravity (`agy`)** subscriptions—no API keys or per-token billing required.
 
 ![A notebook turn in cellmate with margin thread, live chart, LaTeX conclusion note, and ask line](docs/notebook.png)
@@ -42,6 +44,7 @@ The agent's code arrives as ordinary, rerunnable cells along a thread in the mar
   - [Reproducibility Doctor, Branching (`Fork`) & Distillation](#8-reproducibility-doctor-branching-fork--distillation)
   - [Going Back: Delete, Rewind & a Clean Agent Context](#9-going-back-delete-rewind--a-clean-agent-context)
   - [Keeping Helper Code Out of the Notebook](#10-keeping-helper-code-out-of-the-notebook)
+  - [Plans, Experiment Memory & Papers](#11-plans-experiment-memory--papers)
 - [Keyboard Shortcuts](#keyboard-shortcuts)
 - [Asking Before Risky Code & Settings](#asking-before-risky-code--settings)
 - [Architecture & Development](#architecture--development)
@@ -50,7 +53,9 @@ The agent's code arrives as ordinary, rerunnable cells along a thread in the mar
 
 ## Install
 
-Requires [uv](https://docs.astral.sh/uv/) (Python 3.10+, Linux or macOS), plus `claude` (Claude Code CLI) and/or `agy` (Antigravity CLI) on `PATH` and logged in.
+Requires [uv](https://docs.astral.sh/uv/) (Python 3.10+, Linux or macOS), plus `claude` (Claude Code CLI) and/or `agy` (Antigravity CLI) on `PATH` and logged in. Optional: `pdftotext` (poppler) or `pypdf`, so mentioned paper pages come with their text.
+
+cellmate is for **Python** kernels only. A turn runs through the notebook's browser tab, so keep that tab open while the agent works (other tabs and windows are fine; closing or reloading it stops the turn).
 
 ```bash
 git clone https://github.com/saketatreya/cellmate && cd cellmate
@@ -128,12 +133,13 @@ Click the model chip on the right end of the ask line to open a native JupyterLa
 
 ### 2. Slash Commands (`/`)
 
-Type `/` at the start of the ask line to open the keyboard-navigable research command palette:
+Type `/` at the start of the ask line to open the keyboard-navigable research command palette. Picking a command that takes arguments puts it in the line for you to finish; typing a command's whole name and pressing Enter runs it.
 
 | Command | Effect |
 |---|---|
 | `/verify [focus]` | Cross-agent peer review of the latest turn (or notebook) checking shapes, broadcasting, leakage, NaNs, `model.eval()`, seeds, and equations via live `peek()` calls. |
-| `/paper <spec>` | Structured paper-to-code reproduction: states equations, tensor shapes, and hyperparameters, asks via choice chips for ambiguities, and implements with shape assertions and a toy sanity check. |
+| `/plan <request>` | Asks for a plan with steps, an estimate and a falsifiable prediction, and waits for your **Go** before running anything. |
+| `/paper [arXiv id] <spec>` | Structured paper-to-code reproduction: with an arXiv id or link, downloads the PDF into `papers/` and mentions it; then states equations, tensor shapes, and hyperparameters, asks via choice chips for ambiguities, and implements with shape assertions and a toy sanity check. |
 | `/ablate <factor>` | Controlled ablation holding baseline settings fixed, comparing against the baseline in a table/plot, and logging the takeaway to project lab notes. |
 | `/clean [instructions]` | Cleans up the notebook in place: removes dead ends, scratch cells and request cells, gathers imports into a setup cell, adds a title and headings, and orders cells to run top to bottom, keeping every result. The agent then starts a fresh context; one **Undo** restores everything. |
 | `/distill` | Synthesizes experiments, metrics, and caveats so far into a concise markdown executive summary cell. |
@@ -159,6 +165,7 @@ Type `/` at the start of the ask line to open the keyboard-navigable research co
   - **`CELL` (`@[1]`, `@[4]`)** — attaches that cell's full code and outputs to the request context.
   - **`NB` (`@2026-12-20-baseline.ipynb`)** — automatically extracts a compact digest of that prior notebook's requests, markdown conclusions, and code outputs into `<notebook_context>`.
   - **`FILE` (`@src/model.py`, `@data/sales.csv`)** — project files tracked or untracked in the workspace.
+  - **Papers (`@papers/attention.pdf#p5`)** — a PDF's title, authors and the text of the page (or range, or opening pages) you point at. Drop or paste a PDF on the ask line to add it to `papers/`.
 - **ML & GPU kernel awareness**: Every turn automatically reports active CUDA VRAM (`allocated / total GB`), PyTorch `nn.Module` parameter counts (`124.4M params, cuda:0, train/eval`), tensor shapes/dtypes/devices/`requires_grad`, and floating-point `[HAS NaN!]` / `[HAS Inf!]` warnings—without importing `torch` if your notebook hasn't loaded it.
 
 ![Pasted image attachment pill and live @-mention autocomplete menu](docs/mentions-and-images.png)
@@ -192,11 +199,11 @@ Type `/` at the start of the ask line to open the keyboard-navigable research co
 
 ### 6. Cross-Agent Peer Review & The Research Drawer (`Ctrl/Cmd+Shift+L`)
 
-- **1-click cross-agent verification**: Every completed turn offers **Verify with Claude** (on Antigravity turns) or **Verify with Antigravity** (on Claude turns). The second frontier model audits the turn by running live `peek()` checks in your kernel—verifying tensor shapes, broadcasting semantics, train/val/test leakage, silent NaNs or `dropna`, `model.eval()` / `torch.no_grad()`, and fidelity to equations.
+- **1-click cross-agent verification**: Every completed turn offers **Verify with Claude** (on Antigravity turns) or **Verify with Antigravity** (on Claude turns). The second frontier model audits the turn by running live `peek()` checks in your kernel—verifying tensor shapes, broadcasting semantics, train/val/test leakage, silent NaNs or `dropna`, `model.eval()` / `torch.no_grad()`, and fidelity to equations—then checks the statistics behind each claim: seed-to-seed noise, confidence intervals, test-set reuse for model selection, fair baselines, uncorrected multiple comparisons.
 - **Toggleable 3-Tab Research Drawer (`Ctrl/Cmd+Shift+L`)**: Closed by default so the notebook stays distraction-free. A fixed top Quick Actions bar (**Check**, **Fork**, **+ Snapshot**, **Report `.md`**, **Script `.py`**) sits above three focused tabs:
   1. **`Notebook` tab (Turns & Outline + Checkpoints Timeline)**: Jump to any heading or turn, fold/expand turns, and scrub across out-of-band **Checkpoints** (`~/.local/state/cellmate/...`—auto-saved before `/clean` and multi-cell edits, or manually via `+ Snapshot` / `/checkpoint`), with 1-click **Restore** (auto-saves `"Before restore"` first) and **Fork**.
   2. **`Inspect` tab (Live Variables + Pinned A/B Figure Comparator)**: Expand any live tensor/array for min/mean/std/quantiles + an inline **SVG histogram sparkline** (or DataFrame column types/nulls + 3-row preview—also shown on **~450ms dwell hover** over variable tokens in code cells!), and compare any 2 pinned plots via **Swipe** split-curtain, **Blend** opacity slider, **Diff** pixel-difference heatmap, or full-resolution **Expand** lightbox.
-  3. **`Project` tab (Lab Notes & Notebooks)**: Auto-saving shared research log (`RESEARCH.md` or `.cellmate/notes.md`) and project notebook switcher.
+  3. **`Project` tab (Findings, Runs, Papers, Lab Notes, Modules & Notebooks)**: findings with evidence-changed flags, the run registry with metric bars and a compare table, the project's papers (add from arXiv, Mention, Open), the auto-saving shared research log (`RESEARCH.md` or `.cellmate/notes.md`), project modules, and the notebook switcher.
 
 ![Dwell DataFrame hover card alongside the Inspect tab's SVG variable sparkline and A/B Figure Swipe Comparator](docs/inspector-and-comparator.png)
 
@@ -228,9 +235,10 @@ Type `/` at the start of the ask line to open the keyboard-navigable research co
   - **Ghost variables**: names used by a cell that only exist in `user_ns` memory from a deleted or overwritten earlier cell.
   - **Used-before-defined & out-of-order runs**: variables defined in a later cell `j > i`, decreasing execution counts (`[5]` above `[2]`), or unexecuted code cells sitting above executed ones.
   - **Stale edits**: code cells modified after their last run (also flagged live under the cell as `Edited since [N]` and noted in `<notebook_context>`).
+- **Live out-of-date tracking**: re-run a cell that redefines or mutates `x`, and every cell below that used the old `x` is tagged **Out of date: x changed by [5]** (or *uses y from [2]*, or *data.csv changed on disk*), with **Re-run** and **Re-run all N**. The agent is told which cells are stale and why.
   - **Unseeded stochastic ops**: `torch` / `numpy.random` / `random` sampling or `DataLoader` calls with no seed set in the notebook.
 - **Hypothesis branching (`Fork`)**: Click **Fork** on any turn (or run `/fork name` / `cm --fork src dst --up-to N`) to branch a clean `.ipynb` up to that point with outputs preserved, isolated agent sessions, and clickable `Branched from …` lineage in the drawer.
-- **Artifact distillation**: Export any notebook to a publication-clean Markdown report (`<stem>-report.md` + `<stem>-report_figures/`, skipping folded/undone scratch cells) or a standalone runnable `# %%` Python script (`<stem>.py`, with IPython magics safely commented).
+- **Artifact distillation**: Export any notebook to a publication-clean Markdown report (`<stem>-report.md` + `<stem>-report_figures/`, skipping folded/undone scratch cells, with each approved plan and its outcome and a References section for cited papers) or a standalone runnable `# %%` Python script (`<stem>.py`, with IPython magics safely commented).
 
 ![Reproducibility Doctor flagging an edited-since-run cell, ghost variable, and missing random seed](docs/reproducibility-doctor.png)
 
@@ -267,6 +275,16 @@ A long research session accumulates plotting helpers, dataset classes and metric
 
 ---
 
+### 11. Plans, Experiment Memory & Papers
+
+- **Plan, predict, resolve**: before expensive or open-ended work, the agent proposes a plan card (goal, steps, time/compute estimate, and a prediction specific enough to be wrong). **Go** approves it (with optional notes); **Change** sends it back for revision. When results are in, it records whether the prediction **held**, **failed** or was **inconclusive**, shown on the request, in the Drawer outline and in the report. The `planFirst` setting (`auto`/`always`/`never`) and `/plan` decide when it plans.
+- **Run registry**: `log_run` records each experiment's metrics, config, notebook, cell and git commit in `.cellmate/runs.jsonl`. The Drawer charts any metric across every run in the project (best in green, ↑/↓ for higher/lower-is-better), and ticking runs shows a table of exactly the config that differs.
+- **Findings tied to evidence**: `log_finding` records a result, ruled-out idea or open question with the cells that show it, fingerprinting their outputs. Re-run a cited cell and get a different output, and the finding is flagged **evidence changed** in the Drawer and in what the agent is told.
+- **Project memory for every new conversation**: the agent starts each conversation, in any notebook, with the findings, the best runs and the latest runs, and can `search_project` (also in Research Chat) across findings, runs, notes and every notebook's cells and outputs.
+- **Papers as sources**: `/paper 1706.03762 …` or **Add** in the Drawer downloads from arXiv into `papers/`; dropped PDFs are saved there too. `@papers/x.pdf#p5` gives the agent that page's text, and it cites pages as `[Title, p. 5](papers/x.pdf#page=5)`.
+
+---
+
 ## Keyboard Shortcuts
 
 | Shortcut | Context | Action |
@@ -299,7 +317,7 @@ Ordinary analysis and plotting cells run immediately. The agent pauses and waits
 - **Edit or delete your cells**, shown inline as a diff or confirmation bar;
 - **Edit an existing project `.py` file** it didn't create (`write_module` / `edit_module`), shown inline as a diff.
 
-`peek()` is strictly read-only: any code flagged with a risk or file write/append is refused by the server before reaching the kernel. Each category can be toggled in **Settings → Settings Editor → Cellmate** (`askBefore.shell`, `delete`, `install`, `overwrite`, `editMyCells`, `editProjectFiles`, default agent/models, and `suggestRename`).
+`peek()` is strictly read-only: any code flagged with a risk or file write/append is refused by the server before reaching the kernel. Each category can be toggled in **Settings → Settings Editor → Cellmate** (`askBefore.shell`, `delete`, `install`, `overwrite`, `editMyCells`, `editProjectFiles`, default agent/models, `planFirst`, and `suggestRename`).
 
 > **Security note** ([full details](docs/security.md)): `risk.py` is a best-effort static AST/shell check for interactive research convenience, not an OS sandbox. Claude Code is restricted to read-only built-in tools (`Read`, `Glob`, `Grep`, `WebSearch`, `WebFetch`) plus the notebook MCP server, whose `write_module` / `edit_module` tools are the only way it writes files (project-relative `.py` paths, syntax-checked). Antigravity's built-in terminal requests are refused, though `agy`'s file-edit tool does not request client permission first; it is instructed to work strictly through notebook cells, and any direct file edit it makes is flagged as a warning on the turn's steps.
 
@@ -315,6 +333,7 @@ cd labextension && jlpm install && jlpm run build:prod && jlpm test   # tests im
 mkdir -p ../.venv/share/jupyter/labextensions
 ln -sfn "$PWD/../src/cellmate/labextension" ../.venv/share/jupyter/labextensions/cellmate
 cd .. && pytest -v
+cd labextension && npx playwright-core install chromium && jlpm test:e2e   # browser suites (fake agent, headless Chromium)
 ```
 
 - **`src/cellmate/cli.py`** — `cm` launcher, virtualenv/Conda/`ipykernel`-overlay setup, per-project server lifecycle, `--list`/`--search`/`--check`/`--export`/`--fork`/`--usage`, and SSH tunnel detection.
@@ -322,8 +341,9 @@ cd .. && pytest -v
   - `hub.py`, `handlers.py`, `mcp.py`, `state.py` — per-window WebSocket, per-notebook and read-only chat `/cellmate/mcp/<token>` streamable HTTP MCP endpoints, out-of-band multi-tab chat & checkpoint persistence, project index, lab notes, fork/export/promote handlers, Antigravity quota polling, and GPU/RAM telemetry.
   - `agents/claude_code.py`, `agents/agy.py`, `catalog.py` — persistent `claude -p` (`stream-json`) and `agy acp` (JSON-RPC) adapters with live CLI model & quota discovery, multimodal prompts, and thinking streams.
   - `risk.py`, `doctor.py`, `export.py`, `outputs.py`, `prompts.py` — static risk checker, AST reproducibility doctor, Markdown/Python/Chat-to-Notebook distiller, rich HTML/Styler/SVG/Plotly output parser, and tool schemas.
+  - `dataflow.py`, `memory.py`, `papers.py` — out-of-date tracking, the run registry/findings/project search, and papers (arXiv, PDF text, references).
   - `modules.py` — project `.py` symbol index, `@file.py:Symbol` source injection, dependency-closed cell-to-module extraction, and the cell→module import map behind stale-cell warnings.
-- **`labextension/`** — JupyterLab 4 prebuilt extension (`agent.ts`, `askline.ts`, `chat.ts`, `usage.ts`, `drawer.ts`, `inspector.ts`, `comparator.ts`, `selection.ts`, `mentions.ts`, `mergediff.ts`, `modelmenu.ts`, `extract.ts`, `catalog.ts`, `connection.ts`, `util.ts`). The built output in `src/cellmate/labextension/` is committed: rebuild with `jlpm run build:prod` after frontend changes.
+- **`labextension/`** — JupyterLab 4 prebuilt extension: `agent.ts` (the per-notebook turn loop) with its feature modules (`tools.ts`, `timeline.ts`, `snapshots.ts`, `decorations.ts`, `flow.ts`, `memory.ts`, `plan.ts`, `pymodules.ts`, `kernelstate.ts`, `pinboard.ts`, `turn.ts`), plus `askline.ts`, `chat.ts`, `drawer.ts`, `usage.ts`, `inspector.ts`, `comparator.ts`, `selection.ts`, `mentions.ts`, `mergediff.ts`, `modelmenu.ts`, `extract.ts`, `catalog.ts`, `connection.ts`, `util.ts`. Browser end-to-end suites live in `labextension/e2e/`. The built output in `src/cellmate/labextension/` is committed: rebuild with `jlpm run build:prod` after frontend changes.
 - **`src/cellmate/magics.py` & `bridge.py`** — Legacy IPython `%load_ext cellmate` (`%%claude`, `%%agy`) magics for terminal IPython or VS Code notebooks.
 
 ## License

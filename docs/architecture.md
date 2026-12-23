@@ -77,6 +77,9 @@ src/cellmate/
     outputs.py           cell outputs → text for agents; <notebook_context>
     risk.py              static risk checker
     doctor.py            reproducibility audit
+    dataflow.py          out-of-date tracking: names each cell defines/uses, files it reads
+    memory.py            run registry, findings with evidence, the project digest, project search
+    papers.py            papers/: arXiv fetch, PDF upload, page text for @mentions, references
     export.py            Markdown/Python export, chat → notebook
     modules.py           .py symbol index, @file.py:Symbol, Extract to .py, path safety
     state.py             chats and checkpoints under $XDG_STATE_HOME
@@ -84,8 +87,17 @@ src/cellmate/
   magics.py, bridge.py   legacy %%claude / %%agy magics
 labextension/
   src/index.ts           plugin activation, commands, status bar, global shortcuts
-  src/agent.ts           NotebookAgent: turns, tool execution, undo/rewind, decorations
-  src/askline.ts         the ask line (input, queue, images, mentions)
+  src/agent.ts           NotebookAgent: turns, the ask lines and queue, context gathering
+  src/turn.ts            Turn, settings and shared types
+  src/tools.ts           ToolRunner: runs each agent tool against the notebook and kernel
+  src/timeline.ts        turn grouping, collapse, rewind, request-cell bookkeeping
+  src/snapshots.ts       checkpoints and undo
+  src/decorations.ts     request footers, beads, output actions, helper bars
+  src/flow.ts            out-of-date tags (talks to server/dataflow.py)
+  src/memory.ts          ProjectMemory: evidence checks; the Drawer's Findings and Runs views
+  src/plan.ts            plan cards and the plan line on requests
+  src/pymodules.ts, kernelstate.ts, pinboard.ts   modules and module cards, kernel/variables, pins
+  src/askline.ts         the ask line (input, queue, images, PDFs, mentions)
   src/chat.ts            Research Chat panel
   src/drawer.ts          Research Drawer (Notebook / Inspect / Project tabs)
   src/connection.ts      the WebSocket client (reconnects, routes by nb/chat)
@@ -95,6 +107,7 @@ labextension/
   schema/plugin.json     settings schema and default shortcuts
   style/base.css
   test/unit.test.mjs     Node tests against the compiled lib/
+  e2e/                   browser suites: harness.mjs, a scripted fake claude, scenarios/*.py
 jupyter-config/          server-extension enablement and JupyterLab overrides (shipped as data files)
 tests/                   pytest suite, with fake `claude` and `agy` in tests/fakes/
 ```
@@ -138,14 +151,14 @@ Step by step:
 
 1. **The browser builds context** (`NotebookAgent.gatherContext`). It gets the kernel's variables by running `VARS_CODE` silently, when the kernel is idle. It adds stale cells, cells you ran since the last turn, attached cells, an outline of every cell, and flags (`restarted`, `rewound`, `cleaned`, `forked_from`).
 2. **`prompt`** goes over the WebSocket. `Hub.dispatch` routes it to the notebook's `NotebookSession.run_turn`. Only one turn per session runs at a time; the browser queues the rest.
-3. **`run_turn`** gets or starts the agent (one adapter per agent per session). It calls `outputs.context_block()`, which adds the server-side parts: lab notes and the outline on the first turn, `@notebook` digests, `@file.py:Symbol` sources, and the rewound/cleaned/restarted notes. It appends `TARGET_NOTE`, `VERIFY_NOTE` or `CLEAN_NOTE` where needed, keeps up to 6 allowed images, and calls `agent.turn(text, model, effort, images, emit)`.
+3. **`run_turn`** gets or starts the agent (one adapter per agent per session). It calls `outputs.context_block()`, which adds the server-side parts: lab notes (head and tail when long), the project memory digest and the outline on the first turn, out-of-date cells, `@notebook` digests, `@file.py:Symbol` sources, `<paper>` blocks for `@papers/x.pdf` mentions, and the rewound/cleaned/restarted notes. It appends `TARGET_NOTE`, `VERIFY_NOTE`, `CLEAN_NOTE`, and `PLAN_NOTE` or `NO_PLAN_NOTE` where needed, keeps up to 6 allowed images, and calls `agent.turn(text, model, effort, images, emit)`.
 4. **The adapter** writes the message to the CLI and converts the CLI's output into the [common event set](#agent-adapters). `_on_event` forwards each event to the window, tagged with `turn`, `agent` and `nb`. The browser turns `text` into note cells, `break` (a tool call is starting) ends the current note, `thought` feeds the status line and **N steps**, and `activity` adds a step.
 5. **Tool calls** arrive at the MCP endpoint as `tools/call`, with the session's token in the URL. `NotebookSession.call_tool`:
    - validates the arguments;
    - runs `risk.check` for code tools, and refuses `peek` if it finds anything;
    - creates a Future, sends `{type: tool, call, name, args, risk}` to the window, and awaits the reply.
 
-   `log_finding` and the module tools are handled on the server instead (the module tools may first do an `approve_module` round trip to the window).
+   `log_finding`, `log_run`, `search_project` and the module tools are handled on the server instead. When one of them needs the browser, it makes a pseudo-tool round trip with `_ask_window`: `approve_module` to review an edit to an existing `.py` file, `finding_evidence` to fingerprint the outputs of a finding's cells.
 6. **The browser** runs the tool in `NotebookAgent.runTool` and records what it did on the turn (created cells, original sources, deleted snapshots, moves, module edits). It replies with `{type: tool_result, call, status, …}`, where status is `ok`, `error`, `interrupted`, `declined`, `missing` or `failed`.
 7. **`_to_mcp`** formats the result for the agent: a text block, plus image blocks for up to 4 PNG figures. `isError` is set for errors and interrupts.
 8. **`done`** carries the final status, the model label and the elapsed time. The browser writes the turn's record into the request cell's metadata (see [Notebook format](notebook-format.md#cell-metadata)) and starts the next queued request if the status was `ok`.
@@ -154,7 +167,7 @@ Step by step:
 
 - The browser sends `stop`, and the session calls `agent.stop()`: an `interrupt` control request for Claude, `session/cancel` for Antigravity, with a kill if the turn hasn't ended 10 or 15 seconds later.
 - Pending tool Futures resolve with "Not run: the researcher stopped this turn."
-- When a window closes, its sessions **detach**: the running turn is stopped, and the agents are closed after `DETACHED_GRACE` (600 s) unless the window comes back and re-attaches.
+- When a window closes or reloads, its sessions **detach**: the running turn is stopped (the agent's tools run in the page, so a turn can't continue without it), and the agents are closed after `DETACHED_GRACE` (600 s) unless the window comes back and re-attaches.
 
 ---
 
@@ -182,6 +195,13 @@ One WebSocket per JupyterLab window, at `/cellmate/ws`, authenticated like any J
 | `notebooks` | | List project notebooks. |
 | `notes_get`, `notes_save` | `text` | Read or write the lab notes. |
 | `audit` | `nb, cells, kernel_vars, stale_ids` | Run the doctor. |
+| `flow` | `nb, cells, ran?, reset?` | Record a cell that ran (`ran: {id, source}`), forget everything after a kernel restart (`reset`), and get the out-of-date cells back. |
+| `memory_get` | | Send this window the runs and findings. |
+| `run_delete`, `finding_delete` | `id` | Delete a run or a finding. |
+| `finding_status` | `id, status` | Mark a finding's evidence `current`, `changed` or `gone`. |
+| `papers_get` | | Send this window the papers list. |
+| `paper_upload` | `req, name, data` | Save a dropped PDF (base64) under `papers/`. |
+| `paper_arxiv` | `req, text` | Download the arXiv paper named in `text`. |
 | `export` | `nb, format, notebook?` | Export to `.md` or `.py`. |
 | `fork` | `nb, notebook?, cell_id?, name?` | Fork. |
 | `checkpoint_list`, `checkpoint_save`, `checkpoint_restore`, `checkpoint_fork`, `checkpoint_delete` | `nb, notebook?, label?, kind?, id?, current_notebook?, name?` | Checkpoints. |
@@ -201,6 +221,9 @@ Global:
 | `usage` | Claude rate limits (`five_hour`, `seven_day`, `resets_at`), Antigravity quota groups, or per-notebook context size |
 | `hardware` | RAM and GPUs (`nvidia-smi`) |
 | `notes`, `notebooks`, `files`, `modules`, `module_changed` | Project index updates |
+| `memory` | `runs, findings`, after any change (broadcast) |
+| `papers` | `papers`, after any change (broadcast) |
+| `paper_added`, `paper_error` | `req, …`: the reply to `paper_upload` / `paper_arxiv` |
 | `open` | `path, req`: open this notebook if your tab is visible |
 | `chat_tabs` | `active, tabs` |
 
@@ -215,7 +238,7 @@ Per notebook (with `nb`):
 | `notice` | A message to show |
 | `module_event` | A `.py` write by the agent, for the module card |
 | `checkpoints`, `checkpoint_data` | The timeline, or a checkpoint to restore |
-| `audit_result`, `exported`, `forked`, `cell_imports_result`, `module_extracted`, `modules_reverted` | Replies |
+| `audit_result`, `exported`, `forked`, `cell_imports_result`, `module_extracted`, `modules_reverted`, `flow` | Replies (`flow` carries `stale: {cell id: {kind, names, by, files?}}`) |
 
 Per chat (with `chat`): `chat_history`, `chat_text`, `chat_thought`, `chat_activity`, `chat_done`, `chat_notice`, `chat_rewound_edit`, `chat_promoted`.
 
@@ -290,14 +313,16 @@ stop(); close(); alive(); session_id
 
 `index.ts` activates the plugin. It loads settings, creates the shared `Connection`, registers commands and shortcuts, adds the status bar item, the Drawer and the chat panel, and creates a `NotebookAgent` for every notebook panel.
 
-`NotebookAgent` (`agent.ts`) owns everything about one notebook:
+`NotebookAgent` (`agent.ts`) owns everything about one notebook. The work is split across classes that get the agent in their constructor (`ToolRunner`, `Timeline`, `Snapshots`, `PyModules`, `KernelState`, `Pinboard`, `Decorations`, `Dataflow`, `ProjectMemory`); the agent keeps thin delegating methods for the ones other modules call. Together they handle:
 
 - **Decorations:** request cells, margin threads and beads, the turn footers (Collapse, N steps, Verify, Rewind here, Fork, Retry, Undo, Delete), helper signature bars, fix bars under tracebacks, telemetry pills, stale-module warnings and module cards. Cell classes (`mate-request`, `mate-agent`, `mate-state-*`) drive the CSS.
 - **The ask line and the inline ask line** (`askline.ts`), with the request queue, image attachments, history and `@`/`/` autocomplete (`mentions.ts`).
 - **Turns:** a `Turn` object tracks `created`, `edits`, `deleted`, `moved`, `modules`, approvals, activity and the text of the note currently being written. At `done` it is written into the request cell's metadata.
-- **Tool execution** (`runTool`): insertion position (`cursorId`), approval bars, in-editor merge diffs (`mergediff.ts`, CodeMirror's unified merge view), choice chips, and kernel execution through `CodeCell.execute` (for `run_cell`/`edit_cell`) or a silent `requestExecute` (for `peek`).
+- **Tool execution** (`ToolRunner.runTool` in `tools.ts`): insertion position (`cursorId`), approval bars, in-editor merge diffs (`mergediff.ts`, CodeMirror's unified merge view), choice chips, and kernel execution through `CodeCell.execute` (for `run_cell`/`edit_cell`) or a silent `requestExecute` (for `peek`).
 - **Waiting on the researcher:** each open approval bar or question is recorded on the turn (`Turn.approvals`: cancel function → status text, cell id, bar). The live status line and the request footer show the latest one's text ("Waiting for your OK to run a cell", "…review a change", "…your answer") with a **Show** link. `revealWait()` expands a collapsed turn or folded helper that hides the cell, scrolls with `Notebook.scrollToItem` (which works when the cell is windowed out of the DOM, and doesn't move the active cell), then scrolls the bar itself into view. Stopping the turn calls every cancel function.
 - **Context gathering**, the variable listing (`VARS_CODE` in `util.ts`), telemetry, desktop notifications and tab badges.
+- **Out of date** (`flow.ts`): after each execution the browser sends the cell's id and source in a `flow` message; the server's `dataflow.Tracker` keeps, per cell, the names it defined and used and the files it read (with their mtimes and sizes) at the time it ran, and answers with the cells that are now stale. The browser renders the tags and puts them in the next turn's context.
+- **Evidence checks** (`memory.ts`): after cells run or change, `ProjectMemory` recomputes `outputHash` for the cells this notebook's findings cite and sends `finding_status` when one differs or is gone.
 
 The Drawer (`drawer.ts`), Research Chat (`chat.ts`), inspector (`inspector.ts`), figure comparator (`comparator.ts`), selection/crop-to-ask (`selection.ts`) and usage popover (`usage.ts`) are separate widgets that talk to the active `NotebookAgent` and the `Connection`.
 
@@ -322,7 +347,7 @@ The Drawer (`drawer.ts`), Research Chat (`chat.ts`), inspector (`inspector.ts`),
 
 ## Research Chat
 
-A `ChatSession` is a notebook-less conversation with its own agents and MCP token. Its tools are `CHAT_TOOLS` (`peek`, `read_notebook`). They're executed by the active notebook's window, through that notebook's session, with `chat_ro: true`, and the browser runs them with `runReadOnlyChatTool`.
+A `ChatSession` is a notebook-less conversation with its own agents and MCP token. Its tools are `CHAT_TOOLS` (`peek`, `read_notebook`, `search_project`). `search_project` runs on the server; the other two are executed by the active notebook's window, through that notebook's session, with `chat_ro: true`, and the browser runs them with `runReadOnlyChatTool`.
 
 Chats are persisted (title, session ids, last 60 messages) in `chats.json`. After a rewind or a restart with surviving history, the next turn starts a new conversation seeded with a `<prior_chat_transcript>` of up to the last 20 kept messages (2,500 characters each). Removed messages never reach the new conversation.
 
@@ -358,6 +383,9 @@ The `Hub` runs these while windows are connected:
 | Server registry, logs, created/opening lists, model cache | `$XDG_STATE_HOME/cellmate/` | `cm`, server |
 | Chats, checkpoints | `$XDG_STATE_HOME/cellmate/projects/<name>-<hash>/` | Server (`state.py`) |
 | Lab notes | `RESEARCH.md` or `.cellmate/notes.md` in the project | Server |
+| Runs, findings | `.cellmate/runs.jsonl`, `.cellmate/findings.jsonl` in the project | Server (`memory.py`) |
+| Papers | `papers/*.pdf` and `.cellmate/papers.json` in the project | Server (`papers.py`) |
+| Plans and their outcomes | The request cell's metadata (`cellmate.plan`) | Browser |
 | Agent conversations | The CLIs' own stores | The CLIs |
 
 JSON state files are written atomically (temp file + rename). The full list is in [Configuration → Files and directories](configuration.md#files-and-directories).

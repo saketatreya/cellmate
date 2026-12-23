@@ -6,7 +6,7 @@
     cm --check [NB] check reproducibility & hidden-state traps across notebooks
     cm --export FMT distill a notebook to a clean Markdown report (`md`) or script (`py`)
     cm --list       list notebooks in this project with summaries
-    cm --search Q   search requests, notes, code and outputs across notebooks
+    cm --search Q   search findings, runs, notes, requests, code and outputs across the project
     cm --port PORT  run (or reuse) this project's server on a fixed port
     cm --status     running notebook servers
     cm --usage      subscription quota usage (Antigravity & Claude)
@@ -572,6 +572,24 @@ def _search_project(root: Path, cwd: Path, query: str):
                 print(os.path.relpath(np, cwd))
                 for lineno, text in hits[:8]:
                     print(f"  line {lineno}: {text[:120]}")
+    from .server import memory
+
+    mem_hits = []
+    for f in memory.findings(str(root)):
+        if needle in f.get("note", "").lower():
+            where = f" ({f['notebook']})" if f.get("notebook") else ""
+            flag = f" [{f['status']}]" if f.get("status", "current") != "current" else ""
+            mem_hits.append(f"  [finding · {f.get('kind', 'result')}{flag}] {f['note'][:120]}{where}")
+    for r in memory.runs(str(root)):
+        if needle in json.dumps(r, ensure_ascii=False).lower():
+            metrics = ", ".join(f"{k}={v}" for k, v in list((r.get("metrics") or {}).items())[:4])
+            where = f" ({r['notebook']})" if r.get("notebook") else ""
+            mem_hits.append(f"  [run] {r.get('name', '')}: {metrics}{where}")
+    if mem_hits:
+        total_hits += len(mem_hits)
+        print(".cellmate/ (findings and runs)")
+        for h in mem_hits[:12]:
+            print(h)
     for _, p in _iter_project_notebooks(root):
         try:
             data = json.loads(p.read_text(encoding="utf-8"))

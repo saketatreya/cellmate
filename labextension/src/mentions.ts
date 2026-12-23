@@ -14,7 +14,10 @@ export interface IMentionCandidate {
   label: string;
   detail: string;
   cellId?: string;
-  /** For slash commands that execute immediately when picked without arguments. */
+  /**
+   * Run as soon as it is picked from the menu. Only for commands without arguments: one that
+   * takes arguments goes into the line for you to finish, and Enter runs it.
+   */
   immediate?: boolean;
 }
 
@@ -42,9 +45,14 @@ export const SLASH_COMMANDS: ISlashCommand[] = [
     summary: 'Cross-agent peer review of shapes, leakage, NaNs, and assumptions via peek()'
   },
   {
+    name: 'plan',
+    args: '<request>',
+    summary: 'Have the agent propose a plan with a prediction and wait for your Go before running anything'
+  },
+  {
     name: 'paper',
-    args: '<equation or section>',
-    summary: 'Reproduce a paper spec/equation step-by-step with shape assertions & toy checks'
+    args: '[arXiv id] <equation or section>',
+    summary: 'Reproduce a paper spec/equation step by step (an arXiv id or URL fetches the PDF into papers/)'
   },
   {
     name: 'ablate',
@@ -54,8 +62,7 @@ export const SLASH_COMMANDS: ISlashCommand[] = [
   {
     name: 'clean',
     args: '[instructions]',
-    summary: 'Tidy the notebook: drop dead ends, scratch and requests, add headings, run top to bottom (one Undo)',
-    immediate: true
+    summary: 'Tidy the notebook: drop dead ends, scratch and requests, add headings, run top to bottom (one Undo)'
   },
   {
     name: 'distill',
@@ -65,14 +72,12 @@ export const SLASH_COMMANDS: ISlashCommand[] = [
   {
     name: 'extract',
     args: '[module.py]',
-    summary: 'Extract functions/classes from active cell(s) to a companion or src/ .py module',
-    immediate: true
+    summary: 'Extract functions/classes from active cell(s) to a companion or src/ .py module'
   },
   {
     name: 'modularize',
     args: '[pkg-dir]',
-    summary: 'Extract reusable code into src/*.py and open a clean <name>-driver.ipynb (keeps original intact)',
-    immediate: true
+    summary: 'Extract reusable code into src/*.py and open a clean <name>-driver.ipynb (keeps original intact)'
   },
   {
     name: 'fork',
@@ -82,8 +87,7 @@ export const SLASH_COMMANDS: ISlashCommand[] = [
   {
     name: 'checkpoint',
     args: '[label]',
-    summary: 'Save a restorable notebook snapshot to the Checkpoint Timeline',
-    immediate: true
+    summary: 'Save a restorable notebook snapshot to the Checkpoint Timeline'
   },
   {
     name: 'export',
@@ -93,8 +97,7 @@ export const SLASH_COMMANDS: ISlashCommand[] = [
   {
     name: 'chat',
     args: '[question]',
-    summary: 'Open the General Research Chat panel (or send a question there without adding cells)',
-    immediate: true
+    summary: 'Open the General Research Chat panel (or send a question there without adding cells)'
   },
   {
     name: 'drawer',
@@ -104,8 +107,7 @@ export const SLASH_COMMANDS: ISlashCommand[] = [
   {
     name: 'rewind',
     args: '[N|here]',
-    summary: 'Delete the last turn (or last N turns / below active cell) and purge polluted agent context',
-    immediate: true
+    summary: 'Delete the last turn (or last N turns / below active cell) and purge polluted agent context'
   },
   {
     name: 'reset',
@@ -326,4 +328,10 @@ export class MentionPopup {
       this.node.append(row);
     });
   }
+}
+
+/** An arXiv id or URL in text (`1706.03762`, `arxiv.org/abs/2401.01234v2`, `arxiv:hep-th/9901001`). */
+export function arxivIdIn(text: string): { id: string; match: string } | null {
+  const m = /(?:https?:\/\/)?(?:www\.)?(?:arxiv\.org\/(?:abs|pdf)\/|arxiv:)?(\d{4}\.\d{4,5}(?:v\d+)?|[a-z-]+(?:\.[A-Z]{2})?\/\d{7}(?:v\d+)?)(?:\.pdf)?/i.exec(text || '');
+  return m ? { id: m[1], match: m[0] } : null;
 }

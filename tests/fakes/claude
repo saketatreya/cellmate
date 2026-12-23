@@ -101,6 +101,23 @@ def handle_prompt(prompt: str, n_images: int = 0):
         text(f"SYN_BLOCKED={bad_syn['isError']}\nCREATED={created['content'][0]['text']!r}\n"
              f"EDITED={edited['content'][0]['text']!r}\n"
              f"SYM_INJECTED={'<referenced_symbol' in prompt and 'def scale_vec' in prompt}\n")
+    elif "MEMORY_FLOW" in request:
+        run = mcp("tools/call", {"name": "log_run", "arguments": {
+            "name": "resnet18 lr=3e-4", "metrics": {"val_acc": 0.912, "val_loss": 0.31},
+            "config": {"lr": 3e-4, "opt": {"name": "adamw"}}}})
+        bad = mcp("tools/call", {"name": "log_run", "arguments": {"name": "x", "metrics": {}}})
+        fnd = mcp("tools/call", {"name": "log_finding", "arguments": {
+            "note": "AdamW beats SGD by 3 points", "evidence_cell_ids": ["ev111111", "nope0000"]}})
+        ro = mcp("tools/call", {"name": "log_finding", "arguments": {
+            "note": "Label smoothing does not help", "kind": "ruled_out"}})
+        srch = mcp("tools/call", {"name": "search_project", "arguments": {"query": "adamw"}})
+        text(f"RUN={run['content'][0]['text']!r}\nBAD={bad['isError']}\n"
+             f"FOUND={fnd['content'][0]['text']!r}\nRO={ro['content'][0]['text']!r}\n"
+             f"SEARCH={srch['content'][0]['text']!r}\n")
+    elif "MEMORY_ECHO" in request:
+        text(f"MEMORY={'<project_memory>' in prompt}\nBEST={'resnet18 lr=3e-4 = 0.912' in prompt}\n"
+             f"RULED={'Label smoothing does not help' in prompt}\n"
+             f"FLAG={'evidence has changed since' in prompt}\n")
     elif "WORKBENCH" in request:
         q = mcp("tools/call", {"name": "ask_researcher", "arguments": {
             "question": "Which lr schedule?", "options": ["cosine", "constant"]}})

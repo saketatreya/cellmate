@@ -105,6 +105,21 @@ The notebook's kernel was shut down or never started. Choose a kernel from the t
 **"Claude: Waiting for your OK…" but nothing is asking**
 The approval bar is on a cell somewhere else in the notebook, often an early cell the agent is editing during `/clean`. Click **Show** in the status line above the ask line, or in the request's footer, to scroll to it. Cells in a collapsed turn and folded helper cells are opened automatically so the bar and its diff can be seen.
 
+**The turn stopped when I closed the tab (or the laptop slept)**
+That's expected: the agent's tools run in the page, which inserts and runs its cells, so a turn can't continue without the notebook's tab. Switching tabs or minimising is fine; closing, reloading or sleeping stops the turn. A cell that was already running keeps running in the kernel. Reopen the notebook and click **Retry** on the request, or send a follow-up; the conversation is still there.
+
+**A cell says "Out of date" but I think it's fine**
+The tag means a cell above it redefined or changed a name this cell uses (including in-place changes such as `df["x"] = …`), or a file it read changed on disk, after this cell ran. The output may still happen to be right, but it was computed from the old value. **Re-run** clears the tag. Restarting the kernel clears all tags.
+
+**A finding says "evidence changed"**
+A cell the finding cites produced different output from when it was recorded: re-running with another seed, new data, or an edit. Look at the cell (click the finding in the Drawer) and decide whether the finding still holds. If it doesn't, delete it with **×** or ask the agent to record a corrected one. **Evidence gone** means the cell was deleted. Evidence is checked when cells run in that notebook, so a finding from a notebook that isn't open keeps its last status.
+
+**`/paper 1706.03762` says it couldn't fetch the paper**
+The server needs to reach `arxiv.org` and `export.arxiv.org`. Check the id, and your network or proxy. You can always download the PDF yourself and drop it on the ask line.
+
+**The agent doesn't get the text of a paper's page**
+Page text needs `pdftotext` (poppler: `apt install poppler-utils`, `brew install poppler`) or the `pypdf` package in the server's environment. Without them, the agent is still told which paper and page you mean and reads the PDF itself. Scanned PDFs without a text layer have no text to extract.
+
 **Variables from deleted cells are still there**
 Deleting cells doesn't un-run them. After a delete or rewind, click **Restart & Run** in the toast. It restarts the kernel and re-runs the remaining cells. **Check** in the Drawer flags cells that depend on such ghost variables.
 
@@ -128,7 +143,7 @@ It appears once, after the first answer in a *dated* notebook (`2026-12-22.ipynb
 ## Research Chat, the Drawer and the status bar
 
 **The chat can't see my notebook**
-The **+ notebook** pill in the chat header must be on, and the notebook must be open in this window. Only then does the chat get `<notebook_context>` and its read-only `peek`/`read_notebook` tools.
+The **+ notebook** pill in the chat header must be on, and the notebook must be open in this window. Only then does the chat get `<notebook_context>` and its read-only `peek`/`read_notebook` tools. `search_project` works either way.
 
 **Claude usage doesn't show in the status bar**
 Claude Code only reports its rate-limit windows during a turn, so they appear after the first Claude turn since the server started. Antigravity's quota is read with `agy usage --json` at startup, after Antigravity turns, and on **Refresh**.
@@ -166,7 +181,7 @@ Yes. They're standard `.ipynb` files with a stock `python3` kernelspec. Request 
 Yes. Each notebook has its own agent process and conversation. Within one notebook, turns run one at a time, and later requests queue.
 
 **Does the agent see my whole notebook?**
-On the first turn of a conversation it gets a one-line-per-cell outline. On every turn it gets the cells you ran since its last turn and the variables in the kernel. It can call `read_notebook` for full cells. See [What the agent sees](agent-tools.md#what-the-agent-sees-each-turn).
+On the first turn of a conversation it gets a one-line-per-cell outline, the lab notes and the project's findings and runs. On every turn it gets the cells you ran since its last turn, the out-of-date cells and the variables in the kernel. It can call `read_notebook` for full cells, and `search_project` to search every notebook in the project. See [What the agent sees](agent-tools.md#what-the-agent-sees-each-turn).
 
 **How do I make the agent forget a dead end?**
 Delete the turn, **Rewind here**, or `/rewind`. The conversation is reset, and the next turn starts from the cells that are left. See [Going back](usage.md#going-back-undo-retry-delete-and-rewind).
@@ -177,8 +192,14 @@ Only `.py` files, only inside the project, and only through `write_module`/`edit
 **Can I use it in VS Code or terminal IPython?**
 The legacy magics still work there: `%load_ext cellmate`, then `%%claude` or `%%agy` (with `-m MODEL`, `-e EFFORT`, `-c` to copy the code into a new cell, and `--ask` to confirm each block), plus `%claude_reset` and `%claude_code`. They don't have the notebook features (cells as turns, approvals UI, undo, Drawer, chat).
 
+**Does it support R, Julia or other kernels?**
+No. cellmate is Python-only: the variable listing, the reproducibility check, out-of-date tracking and module extraction all read Python, and there are no plans for other languages.
+
+**Do I have to keep the tab open while the agent works?**
+Yes, the notebook's tab. Other tabs and windows are fine. See *The turn stopped when I closed the tab* above.
+
 **Does it work offline?**
-The notebook and kernel do. The agents need their providers. New `.venv`s are seeded from uv's cache first (`--offline`), so they can be created offline if the packages are cached.
+The notebook and kernel do. The agents need their providers, and `/paper` with an arXiv id needs the network. New `.venv`s are seeded from uv's cache first (`--offline`), so they can be created offline if the packages are cached.
 
 **Which JupyterLab versions?**
 JupyterLab 4.2 or later, below 5 (installed with cellmate).

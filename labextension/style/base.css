@@ -2667,3 +2667,375 @@
 .mate-chat-msg.mate-chat-user:focus-within .mate-chat-user-actions {
   opacity: 1;
 }
+
+/* ---- plans and predictions (propose_plan / resolve_prediction) ---- */
+.mate-bar-plan {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 7px 10px;
+  border-left-color: var(--jp-brand-color1);
+  background: color-mix(in srgb, var(--jp-brand-color1) 7%, transparent);
+}
+
+.mate-plan-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-family: var(--jp-ui-font-family);
+  font-size: var(--jp-ui-font-size1);
+  color: var(--jp-ui-font-color1);
+  line-height: 1.45;
+}
+
+.mate-plan-title {
+  font-weight: 500;
+  color: var(--jp-ui-font-color0);
+}
+
+.mate-plan-steps {
+  margin: 2px 0 4px;
+  padding-left: 22px;
+}
+
+.mate-plan-steps li {
+  margin: 1px 0;
+}
+
+.mate-plan-row {
+  display: flex;
+  gap: 8px;
+}
+
+.mate-plan-label {
+  flex: none;
+  min-width: 76px;
+  color: var(--jp-ui-font-color2);
+}
+
+.mate-plan-prediction > span:last-child {
+  font-weight: 500;
+  color: var(--jp-ui-font-color0);
+}
+
+.mate-plan {
+  margin: 0 0 2px var(--mate-gutter);
+}
+
+.mate-plan > .mate-plan-body {
+  margin: 4px 0 6px;
+  padding: 6px 10px;
+  border-left: 2px solid var(--jp-border-color1);
+}
+
+.mate-plan-line {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--jp-ui-font-color2);
+  font-family: var(--jp-ui-font-family);
+  font-size: var(--jp-ui-font-size0);
+  text-align: left;
+  cursor: pointer;
+}
+
+.mate-plan-line .mate-plan-label {
+  min-width: 0;
+}
+
+.mate-plan-pred {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.mate-verdict {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 8px;
+  font-weight: 500;
+}
+
+.mate-verdict-held {
+  color: var(--jp-success-color1);
+  background: color-mix(in srgb, var(--jp-success-color1) 12%, transparent);
+}
+
+.mate-verdict-failed {
+  color: var(--jp-error-color1);
+  background: color-mix(in srgb, var(--jp-error-color1) 12%, transparent);
+}
+
+.mate-verdict-inconclusive,
+.mate-verdict-open {
+  color: var(--jp-ui-font-color2);
+  background: color-mix(in srgb, var(--jp-ui-font-color2) 10%, transparent);
+}
+
+.mate-plan-row.mate-verdict-held,
+.mate-plan-row.mate-verdict-failed,
+.mate-plan-row.mate-verdict-inconclusive {
+  background: none;
+  padding: 0;
+  border-radius: 0;
+  font-weight: normal;
+}
+
+.mate-plan-row.mate-verdict-held .mate-plan-label {
+  color: var(--jp-success-color1);
+}
+
+.mate-plan-row.mate-verdict-failed .mate-plan-label {
+  color: var(--jp-error-color1);
+}
+
+/* ---- project memory: findings and runs in the Drawer ---- */
+.mate-drawer-badge.mate-warn {
+  color: var(--jp-warn-color1);
+}
+
+.mate-finding {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border-left: 2px solid var(--jp-border-color1);
+  margin-bottom: 4px;
+}
+
+.mate-finding-changed {
+  border-left-color: var(--jp-warn-color1);
+}
+
+.mate-finding-gone {
+  border-left-color: var(--jp-error-color1);
+}
+
+.mate-finding-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--jp-ui-font-size0);
+}
+
+.mate-finding-top > .mate-link {
+  margin-left: auto;
+  opacity: 0;
+}
+
+.mate-finding:hover .mate-finding-top > .mate-link {
+  opacity: 1;
+}
+
+.mate-finding-kind {
+  color: var(--jp-ui-font-color2);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-size: calc(var(--jp-ui-font-size0) * 0.92);
+}
+
+.mate-kind-ruled_out {
+  color: var(--jp-ui-font-color3);
+}
+
+.mate-kind-open_question {
+  color: var(--jp-brand-color1);
+}
+
+.mate-finding-flag {
+  color: var(--jp-warn-color1);
+  font-weight: 500;
+}
+
+.mate-finding-flag.mate-gone {
+  color: var(--jp-error-color1);
+}
+
+.mate-finding-note {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--jp-ui-font-color0);
+  font-family: var(--jp-ui-font-family);
+  font-size: var(--jp-ui-font-size1);
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+}
+
+.mate-finding-note:hover {
+  color: var(--jp-brand-color1);
+}
+
+.mate-finding-meta {
+  color: var(--jp-ui-font-color3);
+  font-size: var(--jp-ui-font-size0);
+}
+
+.mate-runs-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+  font-size: var(--jp-ui-font-size0);
+}
+
+.mate-runs-metric {
+  font-size: var(--jp-ui-font-size0);
+  background: var(--jp-layout-color1);
+  color: var(--jp-ui-font-color1);
+  border: 1px solid var(--jp-border-color1);
+  border-radius: 2px;
+}
+
+.mate-runs-hint {
+  color: var(--jp-ui-font-color3);
+}
+
+.mate-run {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) 70px auto auto;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+  font-size: var(--jp-ui-font-size1);
+}
+
+.mate-run-selected {
+  background: color-mix(in srgb, var(--jp-brand-color1) 8%, transparent);
+}
+
+.mate-run-check {
+  margin: 0;
+}
+
+.mate-run-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--jp-ui-font-color1);
+  font-family: var(--jp-ui-font-family);
+  font-size: var(--jp-ui-font-size1);
+  text-align: left;
+  cursor: pointer;
+}
+
+.mate-run-name:hover {
+  color: var(--jp-brand-color1);
+}
+
+.mate-run-bar {
+  height: 6px;
+  background: var(--jp-layout-color2);
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.mate-run-fill {
+  display: block;
+  height: 100%;
+  background: var(--jp-brand-color2);
+}
+
+.mate-run-val {
+  min-width: 48px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--jp-ui-font-color1);
+}
+
+.mate-run-best {
+  font-weight: 600;
+  color: var(--jp-success-color1);
+}
+
+.mate-run > .mate-link {
+  opacity: 0;
+}
+
+.mate-run:hover > .mate-link {
+  opacity: 1;
+}
+
+.mate-runs-compare {
+  margin-top: 8px;
+  overflow-x: auto;
+}
+
+.mate-compare-table {
+  border-collapse: collapse;
+  font-size: var(--jp-ui-font-size0);
+  font-variant-numeric: tabular-nums;
+}
+
+.mate-compare-table th,
+.mate-compare-table td {
+  padding: 2px 8px;
+  text-align: right;
+  border-bottom: 1px solid var(--jp-border-color2);
+  white-space: nowrap;
+}
+
+.mate-compare-table th {
+  color: var(--jp-ui-font-color1);
+  font-weight: 500;
+}
+
+.mate-compare-table .mate-compare-key {
+  text-align: left;
+  color: var(--jp-ui-font-color2);
+}
+
+.mate-compare-section td {
+  text-align: left;
+  padding-top: 6px;
+  color: var(--jp-ui-font-color3);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  border-bottom: 0;
+}
+
+/* ---- papers in the Drawer ---- */
+.mate-papers-add {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.mate-papers-input {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 6px;
+  border: 1px solid var(--jp-border-color1);
+  border-radius: 2px;
+  background: var(--jp-layout-color1);
+  color: var(--jp-ui-font-color1);
+  font-size: var(--jp-ui-font-size1);
+}
+
+.mate-paper {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+}
+
+.mate-paper .mate-outline-col {
+  flex: 1;
+  min-width: 0;
+}
+
+.mate-paper-actions {
+  display: flex;
+  gap: 8px;
+  flex: none;
+}

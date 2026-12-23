@@ -37,10 +37,13 @@ Other pages go deeper on particular subjects:
 - [Writing request cells yourself](#writing-request-cells-yourself)
 - [Choosing the agent, model and effort](#choosing-the-agent-model-and-effort)
 - [Giving the agent context](#giving-the-agent-context)
+- [Papers as sources](#papers-as-sources)
 - [Reviewing and approving changes](#reviewing-and-approving-changes)
 - [Answering the agent's questions](#answering-the-agents-questions)
 - [While the agent works](#while-the-agent-works)
 - [After a turn](#after-a-turn)
+- [Plans and predictions](#plans-and-predictions)
+- [Experiment memory: runs, findings and search](#experiment-memory-runs-findings-and-search)
 - [Slash commands](#slash-commands)
 
 **Part 3: Keeping the notebook healthy**
@@ -106,6 +109,10 @@ A handful of terms come up throughout this guide.
 
 **The notebook is the record.** Whenever turns are removed from the notebook (by undo, delete, rewind, restoring a checkpoint or cleaning up), cellmate resets the agent's conversation. The next turn starts a fresh conversation from the cells that remain, plus a note saying what happened. A dead end you removed therefore can't keep steering the agent.
 
+**A turn runs in your browser tab.** The agent's tools act through the page: the notebook's tab inserts the agent's cells, runs them in the kernel and sends the results back. So a turn needs the notebook open in a browser tab until it finishes. Switching to another tab or window, or minimising the browser, is fine (see [Working in other tabs](#working-in-other-tabs)). **Closing or reloading the tab, or letting the computer sleep, stops the turn.** A cell that was already running keeps running in the kernel. When you open the notebook again, the conversation is still there: click **Retry** on the request or send a follow-up.
+
+**Python only.** cellmate works with Python kernels. Everything it reads from your code (the live variables, the reproducibility check, out-of-date tracking, module extraction) assumes Python, and other languages such as R or Julia aren't supported.
+
 **What the agent can do.** The agent acts on the notebook only through a fixed set of tools:
 
 - run a new code cell;
@@ -114,8 +121,11 @@ A handful of terms come up throughout this guide.
 - add a markdown cell;
 - read the notebook;
 - ask you a multiple-choice question;
+- propose a plan and wait for your go-ahead, then record whether its prediction held;
 - check reproducibility;
-- record a finding in the lab notes;
+- log an experiment run (its config and metrics) to the project's run registry;
+- record a finding, tied to the cells whose output supports it;
+- search the whole project: notebooks, findings, runs and lab notes;
 - write or edit project `.py` modules.
 
 Claude Code also has its read-only built-in tools, for reading and searching files. Neither agent can create, change or delete files any other way. Code that runs shell commands, installs packages, or deletes or overwrites files waits for your OK. So do edits to cells you wrote. See [Reviewing and approving changes](#reviewing-and-approving-changes), and [Agent tools & context](agent-tools.md) for the full tool list.
@@ -245,9 +255,9 @@ cellmate adds the following to JupyterLab:
 - **The ask line.** The box at the bottom of every notebook, where JupyterLab normally shows "Click to add a cell". You type requests here. It shows the active agent and model on a chip at its right end.
 - **Request cells and answer cells.** These are joined by the margin thread, with a bead on each request.
 - **The request footer.** A line under each request with the model, time taken and number of cells, plus buttons (Collapse, Steps, Verify, Rewind here, Fork, Retry, Undo, Delete). The buttons appear when you hover over the request.
-- **Output actions.** A line under code cells. It shows the run time and, when relevant, **Edited since [N]**, **Fold as helper**, **Extract to .py**, **Pin**, **Crop & Ask** and **Ask about output**. It also appears on hover.
+- **Output actions.** A line under code cells. It shows the run time and, when relevant, **Edited since [N]**, **Out of date**, **Fold as helper**, **Extract to .py**, **Pin**, **Crop & Ask** and **Ask about output**. It also appears on hover.
 - **Fix bar.** Under a cell whose output is an error: **Fix with Claude** and **Ask about it**.
-- **The Research Drawer.** A side panel for the turn outline, checkpoints, live variables, pinned figures, lab notes, project modules and notebooks. Open it with Ctrl/Cmd+Shift+L or the thread icon in the right sidebar.
+- **The Research Drawer.** A side panel for the turn outline, checkpoints, live variables, pinned figures, findings, runs, papers, lab notes, project modules and notebooks. Open it with Ctrl/Cmd+Shift+L or the thread icon in the right sidebar.
 - **Research Chat.** A side conversation that never adds cells. Open it with Ctrl/Cmd+Shift+I or the chat-bubble icon in the right sidebar.
 - **The status bar item.** Bottom left: GPU or RAM use, and Claude and Antigravity quota. Click it for details.
 - **The browser tab title.** While you're looking at another tab, the title gets a prefix: ● while the agent works, ? when it's waiting for you, ✓ when it finished, ! when it stopped with an error.
@@ -297,6 +307,8 @@ If you press Enter with only images attached and no text, the request becomes *A
 6. When it finishes, the bead turns grey and the footer shows a summary such as *Opus 5.5, 42 s, 3 cells*. See [After a turn](#after-a-turn).
 
 Each request needs a connection to the server. If you see *Not connected to the notebook server*, the server has stopped. Run `cm` again in the project folder and the page reconnects.
+
+Keep the notebook's tab open until the turn finishes. Closing or reloading it stops the turn (see [Core ideas](#core-ideas)).
 
 ### Writing good requests
 
@@ -406,10 +418,14 @@ At the start of every turn, cellmate sends a `<notebook_context>` block ahead of
 - a note if the kernel is **busy** (for example, you're running a long cell);
 - **cells you ran since its last turn**, with their code and outputs. This means the agent knows what you did by hand;
 - **cells you edited but haven't re-run**, so it knows their outputs are out of date;
+- **cells that are out of date** because something they depend on changed after they ran, and why (see [Out of date](#out-of-date));
 - any cells you **attached** (the cell you asked about, selected cells, `@[N]` mentions) in full;
+- **papers you mention**, with the text of the pages you point at (see [Papers as sources](#papers-as-sources));
+- a note asking for a **plan first**, or saying none is needed, when `/plan` or the `planFirst` setting calls for it (see [Plans and predictions](#plans-and-predictions));
 - on the first turn of a conversation:
   - the **outline** of the notebook: every cell's id, type, first line and output summary (later turns can call `read_notebook` for it);
-  - the project's **lab notes**;
+  - the project's **lab notes**. Notes longer than about 4,000 characters keep their beginning and their most recent part, and the agent is told how much was left out and where the full file is, so it reads it when older entries matter;
+  - the project's **memory**: findings (marked when their evidence has changed), the best runs for the main metrics, and the latest runs (see [Experiment memory](#experiment-memory-runs-findings-and-search));
   - where the notebook was **forked from**, if it was;
   - a note if the notebook was just **rewound** or **cleaned up**.
 
@@ -428,6 +444,7 @@ Type `@` at the start of the line, or after a space or an opening bracket or quo
 | `sym` | `@src/model.py:RotaryAttention` | The source of that function or class from a project module. |
 | `nb` | `@2026-12-20-baseline.ipynb` | A digest of another notebook: its requests, notes, and an outline of its code and outputs. |
 | `file` | `@data/sales.csv`, `@src/train.py` | The exact project-relative path, so the agent reads the right file without searching. |
+| `file` (PDF) | `@papers/attention.pdf`, `@papers/attention.pdf#p5` | The paper's title, authors and page count, and the text of the page you point at (`#p5`, or `#p5-7` for a range) or of its opening pages. See [Papers as sources](#papers-as-sources). |
 
 How `@[N]` finds its cell: `N` is first matched against execution counts (the `[4]` beside a code cell that has run). If no cell ran with that count, it is the Nth cell from the top. Request cells aren't offered in the menu.
 
@@ -445,6 +462,8 @@ You can attach images to a request in three ways:
 - Each appears as a thumbnail pill above the text. **×** removes it.
 - When sent, the images are stored in the request cell as standard notebook attachments, so the notebook keeps them. They also go to the agent as images it can see.
 - If the clipboard holds both text and an image (as some apps put there), both are pasted.
+
+Drop or paste a **PDF** instead and it is saved in the project's `papers/` folder and mentioned in the request; see [Papers as sources](#papers-as-sources).
 
 ### Highlight to ask
 
@@ -472,7 +491,39 @@ Each project has one shared notes file:
 - `RESEARCH.md` at the project root if that file exists;
 - `.cellmate/notes.md` otherwise.
 
-Use it for hypotheses, settings that worked, and ideas you've ruled out. The agent gets it at the start of every new conversation, in any notebook of the project. Edit it in the Drawer's **Project** tab. The agent appends to it when it records a finding (see [Summaries, findings and lab notes](#summaries-findings-and-lab-notes)).
+Use it for hypotheses, settings that worked, and ideas you've ruled out. The agent gets it at the start of every new conversation, in any notebook of the project. When the file grows past about 4,000 characters, the agent gets its beginning and its most recent part, plus the path, and is told to read the whole file when older entries could matter. Edit it in the Drawer's **Project** tab. The agent appends to it when it records a finding (see [Experiment memory](#experiment-memory-runs-findings-and-search)).
+
+---
+
+## Papers as sources
+
+Keep the papers you work from in the project's `papers/` folder, and point the agent at the exact page you mean.
+
+### Adding a paper
+
+- **From arXiv.** Start a request with `/paper` and an arXiv id or link: `/paper 1706.03762 eq. 1, scaled dot-product attention`. The id can also be written `arxiv:1706.03762`, or as an `arxiv.org/abs/…` or `arxiv.org/pdf/…` link, and old-style ids such as `hep-th/9901001` work too. cellmate downloads the PDF to `papers/1706.03762-attention-is-all-you-need.pdf`, reads the title, authors and year from the arXiv API, and replaces the id in your request with a mention of the file. A paper that's already in `papers/` isn't downloaded again.
+- **From the Drawer.** Paste an id or link into the box in the **Papers** section of the Drawer's Project tab and click **Add** (or press Enter).
+- **A PDF file.** Drag it onto the ask line, or paste it. It is saved in `papers/` under a tidied version of its name (a number is added if the name is taken), and `@papers/name.pdf` is inserted at the cursor.
+- **By hand.** Any PDF you copy into `papers/` (subfolders included) is listed and can be mentioned.
+
+What cellmate knows about each paper is kept in `.cellmate/papers.json`. Files over 60 MB are refused.
+
+### Pointing at a page
+
+`@papers/attention.pdf` mentions the paper; add `#p5` for page 5, or `#p5-7` for a range. For each mentioned paper (up to three per request), the agent gets:
+
+- the title, authors, year and page count;
+- the text of the pages you pointed at, or of the first four pages if you didn't name any, up to 12,000 characters;
+- a note to read the PDF with its own file tools when it needs more;
+- how to cite it.
+
+The page text comes from `pdftotext` (part of poppler: `apt install poppler-utils`, `brew install poppler`) or the `pypdf` Python package, whichever is installed. Without either, the agent still gets the path, the title and the page you meant, and reads the file itself.
+
+### Citations and references
+
+When a note relies on a paper, the agent cites the page as a link, such as `[Attention, p. 5](papers/attention.pdf#page=5)`. Clicking the link opens the PDF. The exported Markdown report ends with a **References** section that lists every paper the notebook cites or mentions, with authors, title, year and the arXiv link (or the file's path). See [Exporting](#exporting-a-report-or-a-script).
+
+The Drawer's **Papers** section lists the project's papers with their authors, year and page count. **Mention** puts `@papers/….pdf ` into the ask line (add `#p5` after it for a page), and **Open** opens the PDF in a tab.
 
 ---
 
@@ -608,7 +659,7 @@ Requests from a cell's ask line (Ctrl/Cmd+K) and `/verify` queue the same way. S
 
 ### Working in other tabs
 
-While a turn runs, you can read a paper in another tab:
+While a turn runs, you can read a paper in another tab. Leave the notebook's own tab open, though: closing or reloading it stops the turn.
 
 - **The tab title** shows **●** while the agent works and **?** when it's waiting for you. When it finishes, it shows **✓**, or **!** if it stopped with an error. The prefix clears when you come back.
 - **Desktop notifications**: if a turn or a cell you ran takes longer than `notifyLongRunsSeconds` (default 20 seconds) and finishes while the JupyterLab window is in the background, you get a system notification. Examples are *Claude finished* and *Cell [12] finished (4 min 3 s)*. Clicking it focuses the window and scrolls to the cell. The browser asks for permission the first time a cell runs. Set the threshold to `0` to turn notifications off.
@@ -664,9 +715,101 @@ Checking a result with a second model catches mistakes that one model makes and 
    - `model.eval()`, `torch.no_grad()` and device consistency;
    - seeds;
    - fidelity to any equation or spec.
+
+   Then it checks the statistics behind each claim:
+   - whether a difference is larger than run-to-run noise (several seeds or folds, or else the difference is called unestablished);
+   - whether metrics come with standard errors or confidence intervals, and whether n is large enough for the precision claimed;
+   - whether the test set was used for model selection, early stopping, thresholds or tuning;
+   - whether baselines got the same data, budget and tuning effort;
+   - whether the best of many variants was reported without correction;
+   - for a turn with a plan, whether its prediction was resolved fairly.
 3. It writes one evidence-backed verdict note, and adds code cells only if you ask it to fix something.
 
 `/verify some focus` reviews the whole notebook with that focus, for example `/verify check for leakage across user_id`. Verification turns can be undone, retried and deleted like any other turn.
+
+---
+
+## Plans and predictions
+
+For work that costs real time (a training run, a sweep, a large download, a GPU job, or a request that needs more than a few steps or changes direction), the agent first proposes a plan and says what it expects to happen. Nothing runs until you approve.
+
+### The plan card
+
+The plan appears under the request:
+
+- the **goal**;
+- numbered **steps**;
+- an **estimate** of time and compute;
+- **Predicts:** the outcome it expects, stated so the results could prove it wrong, such as *validation accuracy improves 2–5 points over the 0.912 baseline* rather than *we will learn more*.
+
+The turn waits, with the status *Waiting for you to approve the plan*, an amber bead and a **Show** link.
+
+- **Go** approves it. Anything you type in the box first goes to the agent with the approval, such as *use three seeds, not one*.
+- **Change** sends what you typed back as what should change. The agent revises the plan and proposes it again.
+- **Stop** cancels the turn.
+
+### The outcome
+
+Once the results are in, the agent records whether the prediction **held**, **failed** or was **inconclusive**, citing the numbers. It can do this only for a plan you approved. The outcome shows:
+
+- on the request, as a line such as *Plan · 4 steps · Predicts: validation accuracy improves… · Prediction held* (click it to see the whole plan);
+- next to the turn in the Drawer's **Turns & Outline**;
+- in the exported report, after the request.
+
+A failed prediction is worth keeping: it records where your picture of the problem was wrong.
+
+### When the agent plans
+
+The `planFirst` setting decides:
+
+| Value | The agent |
+|---|---|
+| `auto` (default) | plans before expensive or open-ended work, and skips it for quick, cheap steps |
+| `always` | plans before every request |
+| `never` | doesn't plan unless you ask |
+
+`/plan <request>` asks for a plan on that one request, whatever the setting. Verification and clean-up turns never plan.
+
+---
+
+## Experiment memory: runs, findings and search
+
+Lab notes are free text. cellmate also keeps two structured records for the whole project, so today's results can be compared with last week's notebook, and so each finding knows which output supports it. Both are plain files in the project: `.cellmate/runs.jsonl` and `.cellmate/findings.jsonl`.
+
+### Runs
+
+When the agent finishes an experiment run (training, an evaluation, one point of a sweep), it logs it with a name, its metrics (`val_acc`, `loss`, …), the config that matters (`lr`, `seed`, …) and an optional note. cellmate adds the notebook, the cell that produced the numbers, the time, and the git commit, marked when there were uncommitted changes. You can also ask: *log this run*.
+
+The **Runs** section of the Drawer's Project tab shows them, newest first:
+
+- pick the metric to show at the top. **↑** means higher is better and **↓** lower is better: names containing `loss`, `err`, `rmse`, `mse`, `mae`, `perplexity`, `ppl`, `wer`, `cer`, `fid`, `time` or `latency` count as lower-is-better;
+- each run has a bar and its value, and the best value is in green;
+- click a run's name to jump to the cell that produced it, opening its notebook if needed;
+- tick two or more runs to **compare** them: a table of the config values that differ between them, and every metric, with the best of each highlighted;
+- **×** deletes a run, after asking;
+- the latest 15 are shown; **Show all** lists the rest.
+
+### Findings
+
+A finding is a takeaway the agent records, as one of three kinds: a **result**, an idea **ruled out**, or an **open question**. It's recorded when you ask (*log this as a finding*), after `/ablate`, or when the agent establishes something worth keeping. The agent names the cells whose output supports it, and cellmate stores a fingerprint of those outputs.
+
+Each finding goes to `.cellmate/findings.jsonl`, and a line goes into the lab notes saying where the evidence is:
+
+```
+- Smaller learning rate helps: val_acc 0.94 (evidence: sweep.ipynb [3])  *[2026-12-23 14:33]*
+```
+
+If the evidence changes later, because you re-ran that cell and got different output or deleted it, the finding is flagged **evidence changed** or **evidence gone**. The finding itself isn't changed or deleted; the flag tells you to look at it again. The check runs whenever cells run in the evidence's notebook.
+
+The **Findings** section of the Drawer's Project tab lists them with their kind, any flag, the note, and the notebook, cell and date. The badge counts flagged findings (*3 · 1 to re-check*). Click a finding to jump to its evidence, and **×** to delete it (its line in the lab notes stays).
+
+### What the agent knows
+
+At the start of every new conversation, in any notebook of the project, the agent gets a summary of this memory: the findings by kind (flagged ones marked), the best runs for the main metrics, and the latest runs. A notebook you start tomorrow begins from what you've already learned.
+
+### Searching the project
+
+The agent can search the project, in a turn or in Research Chat: findings, runs, lab notes, and every notebook's cells and outputs. Every word must match, and undone turns are skipped. Ask things like *what have we tried for the learning rate?* or *where did we compute the calibration error?* In a terminal, `cm --search QUERY` searches the same places.
 
 ---
 
@@ -678,16 +821,18 @@ Type `/` at the very start of the notebook's ask line to open the command menu.
 
 - Keep typing to filter it. It shows nine commands at a time.
 - **↑**/**↓** move through it; **Enter** or **Tab** picks a command.
-- Commands that take no required argument run **as soon as you pick them** from the menu.
-- Others insert `/command ` for you to complete.
-- To pass an argument to a command that runs on pick, type the whole line yourself, such as `/clean keep the EDA plots`, and press Enter. The menu closes as soon as you type a space.
+- Picking a command that takes arguments puts `/command ` in the line for you to finish. Add instructions, or press **Enter** again to run it as it is.
+- Commands without arguments (`/distill`, `/drawer`, `/reset`) run as soon as you pick them.
+- A command whose whole name you typed yourself, such as `/clean` followed by **Enter**, runs.
+- To give `/distill` a focus, type the line yourself, such as `/distill only the ablations`. The menu closes as soon as you type a space.
 
 Slash commands work only in the ask line at the end of the notebook. An unknown command, such as `/foo bar`, is sent to the agent as ordinary text.
 
 | Command | What it does |
 |---|---|
 | `/verify [focus]` | Without text: verify the latest turn with the other agent. With text: peer-review the whole notebook with that focus. See [Verifying a turn](#verifying-a-turn-with-the-other-agent). |
-| `/paper <equation or section>` | Reproduce something from a paper. The agent first writes down the equations, tensor shapes and hyperparameters, and asks you (with choice chips) about anything ambiguous that affects results. Then it implements step by step, with shape and invariant assertions and a toy sanity check. Pair it with a pasted screenshot of the equation. |
+| `/plan <request>` | Ask for a plan with a prediction before anything runs, for this request only. See [Plans and predictions](#plans-and-predictions). |
+| `/paper [arXiv id] <equation or section>` | Reproduce something from a paper. With an arXiv id or link, the PDF is downloaded into `papers/` first and mentioned (see [Papers as sources](#papers-as-sources)). The agent first writes down the equations, tensor shapes and hyperparameters, and asks you (with choice chips) about anything ambiguous that affects results. Then it implements step by step, with shape and invariant assertions and a toy sanity check. Pair it with `@papers/x.pdf#p5` or a pasted screenshot of the equation. |
 | `/ablate <factor>` | Run a controlled ablation varying `<factor>` with every baseline setting held fixed. The agent compares against the baseline in a table or plot and records the takeaway in the lab notes. |
 | `/clean [instructions]` | Tidy the whole notebook in place: remove dead ends, scratch and request cells, add headings, order cells to run top to bottom. One Undo puts it back. See [Cleaning up a notebook](#cleaning-up-a-notebook-clean). |
 | `/distill [focus]` | Add one self-contained markdown summary cell: key setup, metrics and findings, caveats and next steps. |
@@ -829,11 +974,28 @@ The Notebook tab shows the number of checkpoints as a badge.
 
 ## Reproducibility
 
-A notebook that ran fine interactively can still fail from a fresh kernel. Cells may have run out of order, code may depend on a deleted cell's variable, or a cell may have been edited after it ran. cellmate watches for this in three ways.
+A notebook that ran fine interactively can still fail from a fresh kernel. Cells may have run out of order, code may depend on a deleted cell's variable, or a cell may have been edited after it ran. Even without a fresh kernel, re-running one cell can leave cells below it showing results computed from old values. cellmate watches for this in four ways.
 
 ### Edited since [N]
 
 When you change a code cell after running it, its output actions show **Edited since [N]**. The displayed output belongs to the older code. Running the cell clears the tag. The agent is told about such cells too.
+
+### Out of date
+
+When you re-run a cell that changes something other cells used, the cells below it still show results computed from the old value. cellmate keeps track of which names each cell defines and uses, and which data files it reads, and tags those cells in their output actions:
+
+- **Out of date: x changed by [5]**: a cell above redefined `x` after this cell ran;
+- **Out of date: uses y from [2]**: it reads `y` from a cell that is itself out of date;
+- **Out of date: data.csv changed on disk**: a file it read has changed since it ran.
+
+Changing an object in place counts as changing it: `df["col"] = …`, `model.fc = …`, `x += 1` and `del x` all change the name. Only cells *above* count, because a cell further down that redefines a name doesn't change what an earlier cell computed.
+
+- **Re-run** runs that cell; **Re-run all N** runs every out-of-date cell, top to bottom.
+- A cell you edited since it ran shows **Edited since [N]** instead.
+- Files are checked when a cell runs and when you come back to the window.
+- Restarting the kernel clears all tags, since nothing has run in the new kernel yet.
+
+The agent is told which cells are out of date and why, so it doesn't build on a stale result.
 
 ### Check (the reproducibility doctor)
 
@@ -1069,6 +1231,9 @@ The tab's badge shows **!** when a tensor or array contains NaN or Inf, and othe
 
 ### Project tab
 
+- **Findings**: the project's findings, with flags when their evidence changed. Click one to jump to its evidence. See [Findings](#findings).
+- **Runs**: the run registry, with a metric picker, bars and a comparison of the runs you tick. See [Runs](#runs).
+- **Papers**: the PDFs in `papers/`, a box to add one from arXiv, and **Mention** and **Open** on each. See [Papers as sources](#papers-as-sources).
 - **Project Lab Notes**: an editor for `RESEARCH.md` or `.cellmate/notes.md` (its path is shown). Changes save automatically half a second after you stop typing (*Saving…*, then *Saved*). They sync to other open windows, and the agent gets the notes at the start of every new conversation.
 - **Project Modules**: the project's Python modules, with their functions and classes.
   - **▸** expands a module.
@@ -1224,11 +1389,12 @@ Written next to the notebook, overwriting any earlier report of the same name. I
 
 - a title from the notebook's name;
 - markdown cells as they are, with images from attachments extracted;
-- **request cells as quotes**: `> **Request (Opus 5.5):** …`;
+- **request cells as quotes**: `> **Request (Opus 5.5):** …`, followed by the approved **plan** and its outcome when the turn had one;
 - code in `python` blocks, followed by text outputs in `text` blocks;
 - figures saved as files in `<notebook>-report_figures/` (`fig-1.png`, `fig-2.svg`, …) and linked;
 - for **collapsed turns**, only the request and the concluding note; the intermediate cells are left out;
-- **folded helper cells** moved to a collapsible *Appendix: Helper Definitions* at the end.
+- **folded helper cells** moved to a collapsible *Appendix: Helper Definitions* at the end;
+- a **References** section listing the papers the notebook cites or mentions ([Papers as sources](#papers-as-sources)).
 
 Collapse the exploratory turns before exporting, or run `/clean` first, to get a tighter report.
 
@@ -1245,9 +1411,10 @@ A runnable script in the `# %%` cell format, which VS Code, PyCharm and Jupytext
 ## Summaries, findings and lab notes
 
 - **`/distill [focus]`** asks the agent for one self-contained markdown cell summarising the notebook so far: setup, key metrics and findings, caveats and next steps. Add a focus to narrow it, such as `/distill only the ablations`.
-- **Findings.** When you ask ("log this as a finding"), or after `/ablate`, the agent records a confirmed takeaway or ruled-out hypothesis with its `log_finding` tool. It's appended to the lab notes as a bullet with a timestamp and the notebook's path, for example `- Weight decay above 0.1 hurts val loss  *[2026-12-23 14:02 (ablation.ipynb)]*`. The notes file is created (titled *Project Research Notes*) if it doesn't exist.
+- **Findings.** When you ask ("log this as a finding"), or after `/ablate`, the agent records a result, a ruled-out idea or an open question with its `log_finding` tool, tied to the cells that show it. It's saved in `.cellmate/findings.jsonl` and appended to the lab notes as a bullet with where its evidence is and a timestamp, for example `- Weight decay above 0.1 hurts val loss (evidence: ablation.ipynb [7])  *[2026-12-23 14:02]*`. The notes file is created (titled *Project Research Notes*) if it doesn't exist. See [Experiment memory](#experiment-memory-runs-findings-and-search).
+- **Runs.** Experiment runs, with their config and metrics, are kept in `.cellmate/runs.jsonl` and compared in the Drawer; see [Runs](#runs).
 - **The lab notes** are shared by every notebook in the project and included at the start of every new conversation, so findings carry over to tomorrow's notebook. Edit them in the Drawer's Project tab, or in any editor.
-- **Searching:** `cm --search QUERY` searches every notebook's requests, notes, code and text outputs, plus the lab notes.
+- **Searching:** `cm --search QUERY` searches findings, runs, the lab notes, and every notebook's requests, notes, code and text outputs. The agent can search the same places; see [Searching the project](#searching-the-project).
 
 ---
 
@@ -1270,6 +1437,7 @@ Open *Settings → Settings Editor → Cellmate*, or edit the JSON in the Advanc
 | `askBefore.overwrite` | `true` | Ask before overwriting existing files. |
 | `askBefore.editMyCells` | `true` | Show edits to your cells as diffs to accept, and ask before deleting them. |
 | `askBefore.editProjectFiles` | `true` | Show edits to existing project `.py` files as diffs to accept. |
+| `planFirst` | `"auto"` | When the agent proposes a plan before running anything: `"auto"` (before expensive or open-ended work), `"always"` or `"never"`. `/plan` asks for one on a single request. See [Plans and predictions](#plans-and-predictions). |
 | `suggestRename` | `true` | Offer a name for dated notebooks after the first answer. |
 | `notifyLongRunsSeconds` | `20` | Desktop notification for cells and turns longer than this that finish while the window is in the background. `0` turns notifications off. |
 
@@ -1367,6 +1535,8 @@ Toasts appear at the bottom right. Most close by themselves; the clean-up and re
 | *Checkpoint not found.* | The checkpoint was deleted, or the notebook was renamed (checkpoints belong to a path). |
 | *Kernel restart failed: …* | Restart & Run couldn't restart the kernel. Restart it from the Kernel menu. |
 | *Couldn't rename the notebook: …* | The suggested name exists, or the file can't be renamed. Use **Another name**. |
+| *Couldn't fetch the paper: …* | `/paper` or the Drawer's **Add** couldn't download from arXiv: no network, a wrong id, or arXiv didn't return a PDF. Check the id, or download the PDF yourself and drop it on the ask line. |
+| *Couldn't add x.pdf: that file isn't a PDF* | The dropped file doesn't start like a PDF. Files over 60 MB are refused too. |
 
 More, including messages `cm` prints, are in [Troubleshooting & FAQ](troubleshooting.md).
 

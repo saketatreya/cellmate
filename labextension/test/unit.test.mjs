@@ -234,9 +234,31 @@ test('clean-up: plainCellMeta keeps helper folding and telemetry, drops turn boo
   assert.deepEqual(plainCellMeta({ helper_folded: true }), null);
 });
 
-test('clean-up: /clean is an immediate slash command that takes optional instructions', () => {
+test('slash menu: commands that take arguments wait for them; /clean takes optional instructions', () => {
   const clean = slashCandidates().find(c => c.token === 'clean');
-  assert.ok(clean && clean.immediate);
+  assert.ok(clean && !clean.immediate, 'picking /clean puts it in the line instead of running it');
+  for (const c of slashCandidates()) {
+    assert.ok(!(c.immediate && c.label.includes(' ')), `${c.label} runs on pick but takes arguments`);
+  }
+  assert.ok(slashCandidates().find(c => c.token === 'reset').immediate);
   assert.equal(clean.label, '/clean [instructions]');
   assert.deepEqual(parseSlashSubmission('/clean keep the EDA plots'), { cmd: 'clean', rest: 'keep the EDA plots' });
+});
+
+test('project memory: output fingerprints ignore execution counts; metrics and config diffs', async () => {
+  const { outputHash } = await import('../lib/util.js');
+  const { numericMetrics, differingKeys, lowerIsBetter } = await import('../lib/util.js');
+  const a = [{ output_type: 'execute_result', execution_count: 3, data: { 'text/plain': ['0.91'] }, metadata: {} }];
+  const b = [{ output_type: 'execute_result', execution_count: 9, data: { 'text/plain': '0.91' }, metadata: { x: 1 } }];
+  const c = [{ output_type: 'execute_result', execution_count: 9, data: { 'text/plain': '0.92' } }];
+  assert.equal(outputHash(a), outputHash(b));
+  assert.notEqual(outputHash(a), outputHash(c));
+  assert.match(outputHash([]), /^[0-9a-f]{8}$/);
+  const runs = [
+    { id: '1', at: '', name: 'a', metrics: { acc: 0.8, loss: 0.5, note: 'x' }, config: { lr: 0.1, seed: 0 } },
+    { id: '2', at: '', name: 'b', metrics: { acc: 0.9 }, config: { lr: 0.01, seed: 0 } }
+  ];
+  assert.deepEqual(numericMetrics(runs), ['acc', 'loss']);
+  assert.deepEqual(differingKeys(runs), ['lr']);
+  assert.ok(lowerIsBetter('val_loss') && !lowerIsBetter('val_acc'));
 });

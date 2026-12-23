@@ -20,14 +20,17 @@ import shutil
 import time
 
 from . import catalog
+from . import dataflow
 from . import doctor
 from . import export as nb_export
+from . import memory
+from . import papers
 from . import modules as proj_modules
 from . import outputs as out
 from . import risk
 from . import state as proj_state
 from .agents import agy, claude_code
-from .prompts import (AGY_EXTRA, CANCELLED, CHAT_SYSTEM, CHAT_TOOL_NAMES, CHAT_TOOLS, CLAUDE_EXTRA,
+from .prompts import (AGY_EXTRA, CANCELLED, CHAT_SYSTEM, CHAT_TOOL_NAMES, CHAT_TOOLS, CLAUDE_EXTRA, NO_PLAN_NOTE, PLAN_NOTE,
                       CLEAN_NOTE, CLOSED, INTERRUPTED, SYSTEM, TARGET_NOTE, TOOL_NAMES, VERIFY_NOTE)
 
 log = logging.getLogger("cellmate")
@@ -55,6 +58,8 @@ class NotebookSession:
         self._resetting = asyncio.Lock()
         self.calls: dict = {}       # call id -> Future of the window's tool_result
         self.created_files: set = set()
+        self.flow = dataflow.Tracker()  # live staleness: the cell runs this session saw
+        self.last_cell = ""  # the cell the agent ran last (log_run links to it)
         self._reaper = None
 
     # ---- plumbing ---------------------------------------------------------------
@@ -150,6 +155,11 @@ class NotebookSession:
                 text += CLEAN_NOTE
             elif target:
                 text += TARGET_NOTE.format(id=str(target)[:8])
+            if not msg.get("verify") and not msg.get("cleanup"):
+                if msg.get("plan") == "always":
+                    text += PLAN_NOTE
+                elif msg.get("plan") == "never":
+                    text += NO_PLAN_NOTE
             images = []
             for img in (msg.get("images") or [])[:6]:
                 if isinstance(img, dict) and isinstance(img.get("data"), str) and img["data"]:
@@ -244,14 +254,8 @@ class NotebookSession:
             return _text(CLOSED, True)
         if self.turn is None or self.turn["stopping"]:
             return _text(CANCELLED, True)
-        if name == "log_finding":
-            note = args.get("note")
-            if not isinstance(note, str) or not note.strip():
-                return _text("`note` must be a non-empty string", True)
-            saved = self.hub.append_finding(note.strip(), self.path)
-            self.send({"type": "activity", "turn": self.turn["id"], "agent": self.turn["agent"],
-                       "title": f"logged finding in {saved['path']}"})
-            return _text(f"Recorded finding in {saved['path']}.")
+        if name in ("log_finding", "log_run", "search_project"):
+            return await self._call_memory_tool(name, args)
         if name in ("write_module", "edit_module"):
             return await self._call_module_tool(name, args)
         risks, new_files = [], []
@@ -273,6 +277,18 @@ class NotebookSession:
             md = args.get("markdown")
             if not isinstance(md, str) or not md.strip():
                 return _text("`markdown` must be a non-empty string", True)
+        if name == "propose_plan":
+            steps, pred = args.get("steps"), args.get("prediction")
+            if (not isinstance(steps, list) or not steps or len(steps) > 12
+                    or not all(isinstance(x, str) and x.strip() for x in steps)):
+                return _text("`steps` must be a list of 1-12 non-empty strings", True)
+            if not isinstance(pred, str) or not pred.strip():
+                return _text("`prediction` must be a non-empty string", True)
+        if name == "resolve_prediction":
+            if args.get("outcome") not in ("held", "failed", "inconclusive"):
+                return _text("`outcome` must be one of held, failed, inconclusive", True)
+            if not isinstance(args.get("evidence"), str) or not args["evidence"].strip():
+                return _text("`evidence` must be a non-empty string", True)
         if name == "ask_researcher":
             q, opts = args.get("question"), args.get("options")
             if not isinstance(q, str) or not q.strip() or not isinstance(opts, list) or not opts:
@@ -288,8 +304,74 @@ class NotebookSession:
             self.calls.pop(cid, None)
         if res.get("status") in ("ok", "error"):
             self.created_files.update(p for p in new_files if os.path.exists(p))
+        if name in ("run_cell", "edit_cell") and res.get("cell_id"):
+            self.last_cell = str(res["cell_id"])
         res = self._to_mcp(name, args, res)
         return res
+
+    async def _ask_window(self, name: str, args: dict) -> dict:
+        """A round trip to the browser for something only it knows (a pseudo-tool)."""
+        cid = secrets.token_hex(6)
+        fut = asyncio.get_running_loop().create_future()
+        self.calls[cid] = fut
+        self.send({"type": "tool", "turn": self.turn["id"], "call": cid, "name": name, "args": args, "risk": []})
+        try:
+            return await fut
+        finally:
+            self.calls.pop(cid, None)
+
+    def _activity(self, title: str):
+        self.send({"type": "activity", "turn": self.turn["id"], "agent": self.turn["agent"], "title": title})
+
+    async def _call_memory_tool(self, name: str, args: dict) -> dict:
+        root = self.hub.root
+        if name == "search_project":
+            q = args.get("query")
+            if not isinstance(q, str) or not q.strip():
+                return _text("`query` must be a non-empty string", True)
+            self._activity(f"searched the project for {q.strip()[:40]!r}")
+            return _text(memory.search_text(root, q))
+        if name == "log_run":
+            rname, metrics, config = args.get("name"), args.get("metrics"), args.get("config")
+            if not isinstance(rname, str) or not rname.strip():
+                return _text("`name` must be a non-empty string", True)
+            if not isinstance(metrics, dict) or not metrics:
+                return _text("`metrics` must be a non-empty object, e.g. {\"val_acc\": 0.91}", True)
+            if config is not None and not isinstance(config, dict):
+                return _text("`config` must be an object", True)
+            cell = args.get("cell_id") if isinstance(args.get("cell_id"), str) else self.last_cell
+            rec = memory.add_run(root, name=rname, metrics=metrics, config=config,
+                                 notes=str(args.get("notes") or ""), notebook=self.path, cell_id=cell,
+                                 agent=self.turn["agent"])
+            self._activity(f"logged run {rec['name']!r}")
+            self.hub.broadcast_memory()
+            return _text(f"Logged run {rec['id']} ({rec['name']}) in {memory.RUNS}.")
+        # log_finding
+        note, kind = args.get("note"), args.get("kind") or "result"
+        if not isinstance(note, str) or not note.strip():
+            return _text("`note` must be a non-empty string", True)
+        if kind not in memory.KINDS:
+            return _text(f"`kind` must be one of {', '.join(memory.KINDS)}", True)
+        ids = args.get("evidence_cell_ids") or []
+        if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+            return _text("`evidence_cell_ids` must be a list of cell ids", True)
+        evidence, missing = [], []
+        if ids:
+            res = await self._ask_window("finding_evidence", {"cell_ids": ids[:10]})
+            evidence = res.get("evidence") or []
+            missing = res.get("missing") or []
+        rec = memory.add_finding(root, note=note, kind=kind, notebook=self.path, evidence=evidence,
+                                 agent=self.turn["agent"])
+        _, cur = out.read_notes(root)
+        bullet = memory.finding_bullet(rec)
+        saved = self.hub.save_notes(f"# Project Research Notes\n\n{bullet}\n" if not cur.strip()
+                                    else cur.rstrip() + f"\n{bullet}\n")
+        self._activity(f"logged finding in {saved['path']}")
+        self.hub.broadcast_memory()
+        msg = f"Recorded finding {rec['id']} in {memory.FINDINGS} and {saved['path']}."
+        if missing:
+            msg += f" No cell with id {', '.join(missing)}: those weren't linked as evidence."
+        return _text(msg)
 
     async def _call_module_tool(self, name: str, args: dict) -> dict:
         try:
@@ -400,6 +482,9 @@ class NotebookSession:
             return _text(note or "The tool failed.", True)
         if status == "missing":
             return _text(f"No cell with id {args.get('cell_id')!r}; call read_notebook for ids.", True)
+        if status == "declined" and name == "propose_plan":
+            return _text("The researcher wants a different plan" + (f": {note}" if note else ".")
+                         + " Revise it and propose again, or ask what they want.", True)
         if status == "declined":
             return _text("The researcher declined this" + (f": {note}" if note else ".")
                          + " Don't retry it as is.", True)
@@ -423,6 +508,12 @@ class NotebookSession:
             return _text("\n".join(lines))
         if name == "ask_researcher":
             return _text(f"Researcher answered: {res.get('answer', '')}")
+        if name == "propose_plan":
+            return _text("The researcher approved the plan. Go ahead"
+                         + (f"; they added: {note}" if note else ".")
+                         + " When the results are in, call resolve_prediction.")
+        if name == "resolve_prediction":
+            return _text(f"Recorded: the prediction {args.get('outcome')}.")
         if name == "insert_markdown":
             cid = str(res.get("cell_id") or "")[:8]
             return _text(f"[cell {cid}] Markdown cell inserted.")
@@ -753,6 +844,13 @@ class ChatSession:
             return _text(f"tool {name!r} is not available in general chat (read-only)", True)
         if self.window is None or self.turn is None or self.turn["stopping"]:
             return _text(CANCELLED, True)
+        if name == "search_project":
+            q = args.get("query")
+            if not isinstance(q, str) or not q.strip():
+                return _text("`query` must be a non-empty string", True)
+            self.send({"type": "chat_activity", "turn": self.turn["id"], "agent": self.turn["agent"],
+                       "title": f"searched the project for {q.strip()[:40]!r}"})
+            return _text(memory.search_text(self.hub.root, q))
         nbid = self.turn.get("nb")
         nb_sess = self.hub.sessions.get(nbid) if nbid else None
         if nb_sess is None or nb_sess.window is None:
@@ -1032,17 +1130,13 @@ class Hub:
         self.broadcast({"type": "notes", **payload})
         return payload
 
-    def append_finding(self, note: str, nb_path: str = "") -> dict:
-        _, cur = out.read_notes(self.root)
-        stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
-        where = f" ({nb_path})" if nb_path else ""
-        bullet = note if note.lstrip().startswith(("-", "*")) else f"- {note}"
-        entry = f"{bullet}  *[{stamp}{where}]*"
-        if not cur.strip():
-            next_text = f"# Project Research Notes\n\n{entry}\n"
-        else:
-            next_text = cur.rstrip() + f"\n{entry}\n"
-        return self.save_notes(next_text)
+    def memory_payload(self) -> dict:
+        return {"type": "memory", "runs": memory.runs(self.root), "findings": memory.findings(self.root),
+                "runs_path": memory.RUNS, "findings_path": memory.FINDINGS}
+
+    def broadcast_memory(self):
+        self.broadcast(self.memory_payload())
+
 
     # ---- hardware telemetry, export & fork --------------------------------------
 
@@ -1168,6 +1262,10 @@ class Hub:
         else:
             dest = folder / f"{stem}-report.md"
             res = nb_export.export_markdown(nb_data, dest, title=stem)
+            refs = papers.references_markdown(nb_data, self.root)
+            if refs:
+                with open(dest, "a", encoding="utf-8") as f:
+                    f.write(f"\n\n{refs}\n")
         rel = dest.resolve().relative_to(real_root).as_posix()
         return {"format": fmt, "rel_path": rel, **{k: v for k, v in res.items() if k != "path"}}
 
@@ -1289,6 +1387,45 @@ class Hub:
                 "modules": mods,
                 "default_pkg": proj_modules.detect_default_package_dir(self.root),
             })
+        elif t == "papers_get":
+            w.send({"type": "papers", "papers": papers.listing(self.root)})
+        elif t in ("paper_upload", "paper_arxiv"):
+            req = msg.get("req")
+            try:
+                if t == "paper_upload":
+                    import base64
+                    data = base64.b64decode(str(msg.get("data") or "").split(",", 1)[-1])
+                    rec = papers.add_pdf(self.root, str(msg.get("name") or "paper.pdf"), data)
+                else:
+                    rec = await asyncio.to_thread(papers.add_arxiv, self.root, str(msg.get("text") or ""))
+            except Exception as e:  # noqa: BLE001 - network, bad file: tell the window
+                log.info("adding a paper failed: %s", e)
+                w.send({"type": "paper_error", "req": req, "error": str(e) or type(e).__name__})
+            else:
+                w.send({"type": "paper_added", "req": req, **rec})
+                self.broadcast({"type": "papers", "papers": papers.listing(self.root)})
+        elif t == "memory_get":
+            w.send(self.memory_payload())
+        elif t == "run_delete":
+            if memory.delete_run(self.root, str(msg.get("id") or "")):
+                self.broadcast_memory()
+        elif t == "finding_delete":
+            if memory.delete_finding(self.root, str(msg.get("id") or "")):
+                self.broadcast_memory()
+        elif t == "finding_status":
+            ups = msg.get("updates")
+            if isinstance(ups, dict) and memory.set_finding_status(self.root, ups):
+                self.broadcast_memory()
+        elif t == "flow" and s is not None:
+            # live staleness: record a run (or a kernel restart), reply with the stale cells
+            if msg.get("reset"):
+                s.flow.reset()
+            ran = msg.get("ran")
+            if isinstance(ran, dict) and isinstance(ran.get("id"), str):
+                s.flow.ran(ran["id"], str(ran.get("source") or ""), s.kernel_cwd)
+            cells = [c for c in (msg.get("cells") or [])
+                     if isinstance(c, dict) and isinstance(c.get("id"), str)]
+            s.send({"type": "flow", "stale": s.flow.stale(cells, self.root)})
         elif t == "cell_imports" and s is not None:
             deps: dict[str, list[str]] = {}
             for item in (msg.get("cells") or []):

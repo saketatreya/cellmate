@@ -83,7 +83,7 @@ def test_turn_round_trip(server):
     seen = asyncio.run(run_turn(info))
     assert seen["done"]["status"] == "ok", seen["done"]
     assert seen["session"] == "fake-session-1"
-    assert "TOOLS=ask_researcher,check_reproducibility,delete_cell,edit_cell,edit_module,insert_markdown,log_finding,move_cell,peek,read_notebook,run_cell,write_module" in seen["text"]
+    assert "TOOLS=ask_researcher,check_reproducibility,delete_cell,edit_cell,edit_module,insert_markdown,log_finding,log_run,move_cell,peek,propose_plan,read_notebook,resolve_prediction,run_cell,search_project,write_module" in seen["text"]
     assert "RESULT='[cell c0ffee00]\\n2'" in seen["text"]
     assert "researcher declined this: not now" in seen["text"]
     assert "PEEK_REFUSED=True" in seen["text"]
@@ -392,7 +392,7 @@ def test_workbench_multimodal_thoughts_tools_notes_and_verify(server):
         assert "Markdown cell inserted" in text
         assert "Cell moved" in text
         assert "Cell deleted" in text
-        assert "Recorded finding in .cellmate/notes.md" in text
+        assert "Recorded finding" in text and ".cellmate/notes.md" in text
         assert "ghost variable `ghost_x`" in text
         assert "VERIFY=True" in text
         assert notes_broadcast is not None and "Cosine schedule converged 2x faster" in notes_broadcast["text"]
@@ -828,6 +828,74 @@ def test_rewind_purges_agent_context_in_chat_and_notebook(server):
         ws.write_message(json.dumps({"type": "reset", "nb": "nbCl"}))
         reply = await nb_turn("nbCl", "t2", context={"cleaned": True})
         assert "CLEANED=True" in reply and "REWOUND=False" in reply and "CLEANUP_REQ=False" in reply
+        ws.close()
+
+    asyncio.run(flow())
+
+
+def test_project_memory_runs_findings_search_and_digest(server):
+    info, proj = server
+
+    async def flow():
+        ws = await websocket_connect(f"ws://127.0.0.1:{info['port']}/cellmate/ws?token={info['token']}")
+        json.loads(await ws.read_message())  # hello
+
+        async def turn(tid, text_in, evidence_reply=None):
+            ws.write_message(json.dumps({"type": "prompt", "nb": "mem1", "turn": tid, "agent": "claude",
+                                         "text": text_in, "context": {}}))
+            text, asked = "", []
+            while True:
+                m = json.loads(await asyncio.wait_for(ws.read_message(), 30))
+                if m["type"] == "text":
+                    text += m["text"]
+                elif m["type"] == "tool":
+                    asked.append(m)
+                    reply = {"status": "ok", "cell_id": "ab12cd34"}
+                    if m["name"] == "finding_evidence":
+                        reply = evidence_reply
+                    ws.write_message(json.dumps({"type": "tool_result", "nb": "mem1", "call": m["call"], **reply}))
+                elif m["type"] == "done":
+                    assert m["status"] == "ok", m
+                    return text, asked
+
+        ws.write_message(json.dumps({"type": "attach", "nb": "mem1", "path": "exp.ipynb", "sessions": {}}))
+        text, asked = await turn("m1", "MEMORY_FLOW", {
+            "status": "ok", "evidence": [{"cell_id": "ev111111", "count": 7, "hash": "h1", "num": 3}],
+            "missing": ["nope0000"]})
+        assert "Logged run" in text and "BAD=True" in text
+        ev = [m for m in asked if m["name"] == "finding_evidence"]
+        assert ev and ev[0]["args"]["cell_ids"] == ["ev111111", "nope0000"]
+        assert "No cell with id nope0000" in text
+        assert "SEARCH=" in text and "[finding]" in text and "[run]" in text
+
+        runs = [json.loads(l) for l in (proj / ".cellmate" / "runs.jsonl").read_text().splitlines()]
+        assert runs[0]["config"] == {"lr": 3e-4, "opt.name": "adamw"}
+        assert runs[0]["cell_id"] == "" and runs[0]["notebook"] == "exp.ipynb"
+        finds = [json.loads(l) for l in (proj / ".cellmate" / "findings.jsonl").read_text().splitlines()]
+        assert finds[0]["evidence"][0]["count"] == 7 and finds[1]["kind"] == "ruled_out"
+        notes = (proj / ".cellmate" / "notes.md").read_text()
+        assert "AdamW beats SGD by 3 points (evidence: exp.ipynb [7])" in notes
+        assert "Ruled out: Label smoothing does not help" in notes
+
+        # the Drawer's view, and the browser reporting that the evidence changed
+        ws.write_message(json.dumps({"type": "memory_get"}))
+        while True:
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 10))
+            if m["type"] == "memory":
+                break
+        assert len(m["runs"]) == 1 and len(m["findings"]) == 2
+        ws.write_message(json.dumps({"type": "finding_status", "updates": {finds[0]["id"]: "changed"}}))
+        while True:
+            m = json.loads(await asyncio.wait_for(ws.read_message(), 10))
+            if m["type"] == "memory":
+                break
+        assert m["findings"][0]["status"] == "changed"
+
+        # a new conversation starts with the digest
+        ws.write_message(json.dumps({"type": "reset", "nb": "mem1"}))
+        await asyncio.sleep(0.3)
+        text, _ = await turn("m2", "MEMORY_ECHO")
+        assert "MEMORY=True" in text and "BEST=True" in text and "RULED=True" in text and "FLAG=True" in text
         ws.close()
 
     asyncio.run(flow())

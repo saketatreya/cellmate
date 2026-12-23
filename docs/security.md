@@ -23,6 +23,8 @@ cellmate gives an AI agent your live kernel. Whatever code the agent runs, runs 
 | Editing or deleting your cells | Shown as a diff / confirmation; you accept or reject |
 | Editing an existing project `.py` file | Shown as a diff; you accept or reject |
 | `peek()` with anything risky or any file write | Refused on the server |
+| Logging runs and findings (`.cellmate/runs.jsonl`, `.cellmate/findings.jsonl`, a line in the lab notes) | Runs immediately; these are the only files the agent writes outside `.py` modules |
+| A plan before expensive work | Waits for **Go** (by default only for expensive or open-ended work; see `planFirst`) |
 | The agent editing or deleting your request cells | Refused |
 | `.py` writes outside the project, or into `.git`, `.venv`, … | Refused |
 | Claude Code's shell, edit and write tools | Not available |
@@ -119,7 +121,7 @@ These don't depend on settings:
 - **`peek` that changes anything.** Any risk, or a write or append to any file, including a new one. The agent is told to use `run_cell`.
 - **Chat `peek` that changes anything**, by the same rule. Research Chat has no other way to touch the kernel.
 - **Editing or deleting request cells.**
-- **Unknown tools**, and in Research Chat, any tool except `peek` and `read_notebook`.
+- **Unknown tools**, and in Research Chat, any tool except `peek`, `read_notebook` and `search_project`.
 - **Bad module paths:** empty, `..`, absolute paths escaping the project, paths through `.git`, `.venv`, `venv`, `env`, `node_modules`, `__pycache__`, `.cellmate`, `dist`, `build`, `target` or the cache folders, and code that doesn't parse.
 - **Tool calls after a turn ends or the tab closes.** Pending calls get "Not run: the researcher stopped this turn." or "Not run: the notebook was closed."
 
@@ -141,10 +143,11 @@ Both agents are told to do all work through the notebook tools.
 
 ## What leaves your machine
 
-cellmate's own code talks only to `localhost`: the browser, the kernel and the agent CLIs. The agent CLIs send things to their providers (Anthropic for Claude Code, Google for Antigravity) under your subscription's terms. That includes:
+cellmate's own code talks only to `localhost` (the browser, the kernel and the agent CLIs), with one exception: when you use `/paper` with an arXiv id, or **Add** in the Drawer's Papers section, the server downloads that paper from `arxiv.org` and its metadata from `export.arxiv.org`. Those requests carry only the paper's id, with a generic user agent. (`CELLMATE_ARXIV_URL` and `CELLMATE_ARXIV_API` change the hosts.) The agent CLIs send things to their providers (Anthropic for Claude Code, Google for Antigravity) under your subscription's terms. That includes:
 
 - your requests and attached images;
-- the `<notebook_context>`: variable names, types, shapes, column names, the code and outputs of cells you ran since the last turn, the notebook outline, the lab notes, and digests of `@`-mentioned notebooks and source of `@`-mentioned symbols (see [What the agent sees](agent-tools.md#what-the-agent-sees-each-turn));
+- the `<notebook_context>`: variable names, types, shapes, column names, the code and outputs of cells you ran since the last turn, the notebook outline, the lab notes, the project's findings and runs, digests of `@`-mentioned notebooks, source of `@`-mentioned symbols, and the text of `@`-mentioned papers (see [What the agent sees](agent-tools.md#what-the-agent-sees-each-turn));
+- `search_project` results: snippets from any notebook, finding, run or note in the project that matches what the agent searched for;
 - tool results: cell output text and up to 4 figures per cell;
 - anything the agent reads with its file tools or fetches from the web.
 

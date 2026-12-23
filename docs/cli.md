@@ -59,7 +59,7 @@ The middle part describes the kernel environment. Examples: `sales-study/.venv (
 | `--port PORT` | Start this project's server on `PORT`. Fails if the port is in use. If the server is already running on another port, `cm` says so and reuses it (`cm --stop` first to move it). |
 | `--no-open` | Don't open a browser. Just print the URL. |
 | `-l`, `--list` | List the project's notebooks. |
-| `-s`, `--search QUERY` | Search notebooks and lab notes. |
+| `-s`, `--search QUERY` | Search findings, runs, lab notes and notebooks. |
 | `--check [NOTEBOOK]` | Run the reproducibility doctor on one notebook, or on all of them. |
 | `--export md\|py` | Export the notebook given as `NAME` to a Markdown report or a Python script. |
 | `-o`, `--output PATH` | With `--export`: the output file. |
@@ -177,11 +177,15 @@ Lists every notebook in the project, newest first, skipping `.git`, virtualenvs,
 Case-insensitive substring search across:
 
 - `RESEARCH.md` and `.cellmate/notes.md`: up to 8 matching lines per file, with line numbers;
+- findings and runs in `.cellmate/findings.jsonl` and `.cellmate/runs.jsonl` (a run matches on its name, notes, config or metrics), up to 12, with a flag on findings whose evidence changed;
 - every notebook: one hit per cell source and one per cell output, up to 10 per notebook, labelled by cell number and kind (`request`, `note`, `code`, `markdown` or `output`).
 
 ```text
 RESEARCH.md
-  line 14: - weight_decay 0.05 beats 0.1 on the 350M run  *[2026-12-20 16:02 (abl.ipynb)]*
+  line 14: - weight_decay 0.05 beats 0.1 on the 350M run (evidence: abl.ipynb [5])  *[2026-12-20 16:02]*
+.cellmate/ (findings and runs)
+  [finding · result] weight_decay 0.05 beats 0.1 on the 350M run (abl.ipynb)
+  [run] wd=0.05: val_loss=2.913 (abl.ipynb)
 abl.ipynb
   [4 · code] opt = AdamW(model.parameters(), lr=3e-4, weight_decay=0.05)
   [5 · output] weight_decay=0.05: val loss 2.913

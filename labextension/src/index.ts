@@ -97,6 +97,24 @@ const plugin: JupyterFrontEndPlugin<void> = {
         }
       });
     };
+    /** Open a notebook (if needed) and scroll to one of its cells. */
+    const jumpTo = (path: string, cellId?: string) => {
+      openDoc(path);
+      if (!cellId) {
+        return;
+      }
+      let tries = 0;
+      const attempt = () => {
+        const panel = tracker.find(p => p.context.path === path);
+        const a = panel ? agents.get(panel) : undefined;
+        if (panel && a && panel.context.isReady) {
+          window.setTimeout(() => a.jumpToCell(cellId), 250);
+        } else if (tries++ < 40) {
+          window.setTimeout(attempt, 150);
+        }
+      };
+      attempt();
+    };
     const toggleDrawer = () => {
       void app.commands.execute('cellmate:drawer');
     };
@@ -150,7 +168,7 @@ const plugin: JupyterFrontEndPlugin<void> = {
       });
       labShell.add(chatPanel, 'right', { rank: 100 });
 
-      drawer = new ResearchDrawer(conn, openDoc);
+      drawer = new ResearchDrawer(conn, openDoc, jumpTo);
       labShell.add(drawer, 'right', { rank: 200 });
       if (wasRightCollapsed) {
         labShell.collapseRight();
@@ -229,8 +247,16 @@ const plugin: JupyterFrontEndPlugin<void> = {
       if (m.type === 'usage' || m.type === 'hello' || m.type === 'hardware') {
         usage?.setUsage(conn.usageFor(current()?.nbid), conn.hardware);
       }
-      if (m.type === 'hello' || m.type === 'notes' || m.type === 'notebooks' || m.type === 'modules') {
+      if (m.type === 'hello') {
+        conn.send({ type: 'memory_get' });
+        conn.send({ type: 'papers_get' });
+      }
+      const drawerData = ['hello', 'notes', 'notebooks', 'modules', 'memory', 'papers'];
+      if (drawerData.includes(m.type)) {
         drawer?.refresh();
+      }
+      if (m.type === 'memory') {
+        tracker.forEach(p => agents.get(p)?.projectMemory.check());
       }
       if (m.type === 'open') {
         const visible = document.visibilityState === 'visible';

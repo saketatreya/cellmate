@@ -10,6 +10,24 @@ import re
 from . import outputs as out
 
 
+
+_VERDICT = {"held": "Prediction held", "failed": "Prediction failed", "inconclusive": "Inconclusive"}
+
+
+def plan_markdown(plan: dict) -> str:
+    """A request's approved plan, its prediction and (once resolved) the outcome, as markdown."""
+    lines = ["**Plan**" + (f": {plan['goal']}" if plan.get("goal") else "")]
+    lines += [f"{i}. {step}" for i, step in enumerate(plan.get("steps") or [], 1)]
+    if plan.get("estimate"):
+        lines.append(f"\n*Estimate:* {plan['estimate']}")
+    lines.append(f"\n*Prediction:* {plan.get('prediction', '')}")
+    v = plan.get("verdict")
+    if isinstance(v, dict) and v.get("outcome"):
+        lines.append(f"\n*{_VERDICT.get(v['outcome'], v['outcome'])}:* {v.get('evidence', '')}")
+    else:
+        lines.append("\n*Outcome:* not resolved")
+    return "\n".join(lines)
+
 def _join(x) -> str:
     return "".join(x) if isinstance(x, list) else (x or "")
 
@@ -72,6 +90,9 @@ def export_markdown(nb_data: dict, dest_md: Path, *, title: str | None = None,
                 who = cm.get("model") or cm.get("agent") or "agent"
                 q_lines = "\n".join(f"> {ln}" if ln else ">" for ln in rendered_src.splitlines())
                 sections.append(f"> **Request ({who}):**\n{q_lines}")
+                plan = cm.get("plan")
+                if isinstance(plan, dict) and plan.get("status") == "approved":
+                    sections.append(plan_markdown(plan))
             else:
                 sections.append(rendered_src)
             continue

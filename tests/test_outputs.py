@@ -151,3 +151,9 @@ def test_gpu_project_notes_and_referenced_notebook_digest(tmp_path):
     block2 = out.context_block(ctx, path="a.ipynb", kernel_cwd=str(tmp_path), root=str(tmp_path), first_turn=True)
     assert "<project_research_notes path='RESEARCH.md'>" in block2
     assert "FlashAttention-2" in block2
+
+
+def test_context_lists_out_of_date_cells():
+    ctx = {"out_of_date": ["[cell abcd1234] [5] read x, which [7] redefined after it ran"]}
+    block = out.context_block(ctx, path="a.ipynb", kernel_cwd="/p", root="/p", first_turn=False)
+    assert "Out of date" in block and "[7] redefined" in block

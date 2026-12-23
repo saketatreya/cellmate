@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Scripted `claude -p` stand-in for the browser end-to-end tests.
+
+Speaks just enough of the stream-json protocol for cellmate's adapter, and calls the
+notebook MCP server like the real agent would. What it does on each turn is decided by
+the scenario file named in $CELLMATE_E2E_SCENARIO: a Python module with
+
+    def handle(t):  # t: Turn below
+        t.tool("run_cell", code="1 + 1")
+        t.text("Two.")
+
+Every turn and tool call is appended to $CELLMATE_E2E_LOG as JSON lines.
+"""
+import importlib.util
+import json
+import os
+import re
+import secrets
+import sys
+import urllib.request
+
+LOG = os.environ.get("CELLMATE_E2E_LOG", os.devnull)
+args = sys.argv[1:]
+url = json.load(open(args[args.index("--mcp-config") + 1]))["mcpServers"]["notebook"]["url"]
+resume = args[args.index("--resume") + 1] if "--resume" in args else None
+session = resume or f"e2e-{secrets.token_hex(3)}"
+MODELS = [{"value": "default", "resolvedModel": "claude", "displayName": "Default",
+           "description": "", "supportedEffortLevels": ["low", "high"]}]
+CELL = re.compile(r"\[cell (\w+)\] (\w+)(?:, run \[\d+\])? \((.*?)\)\n```(?:python|markdown)?\n(.*?)\n```", re.S)
+
+
+def log(**kw):
+    with open(LOG, "a") as f:
+        f.write(json.dumps(kw) + "\n")
+
+
+def out(o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+
+
+def mcp(method, params, mid=[0]):
+    mid[0] += 1
+    req = urllib.request.Request(url, data=json.dumps({"jsonrpc": "2.0", "id": mid[0], "method": method,
+                                 "params": params}).encode(), headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=600) as r:
+        return json.loads(r.read())["result"]
+
+
+class Turn:
+    def __init__(self, prompt: str):
+        self.prompt = prompt
+        #: The researcher's words: everything after the notebook context, lowercased.
+        self.request = prompt.split("</notebook_context>")[-1].strip().lower()
+        self.pid = os.getpid()
+        self.resumed = resume
+
+    def tool(self, _tool, **arguments) -> str:
+        r = mcp("tools/call", {"name": _tool, "arguments": arguments})
+        body = "\n".join(c.get("text", "") for c in r["content"] if c.get("type") == "text")
+        log(tool=_tool, args=arguments, error=r.get("isError", False), result=body[:2000])
+        return body
+
+    def text(self, s: str):
+        out({"type": "stream_event", "event": {"type": "content_block_delta",
+                                               "delta": {"type": "text_delta", "text": s}}})
+
+    def brk(self, name="mcp__notebook__read_notebook"):
+        """A tool-use boundary: ends the current note, as the real CLI's stream does."""
+        out({"type": "stream_event", "event": {"type": "content_block_start",
+                                               "content_block": {"type": "tool_use", "name": name}}})
+
+    def cells(self) -> list[dict]:
+        found = CELL.findall(self.tool("read_notebook", include_outputs=False))
+        return [dict(id=m[0], type=m[1], who=m[2], src=m[3]) for m in found]
+
+    def find(self, needle: str) -> str:
+        """The id of the first cell whose source contains `needle`."""
+        return next(c["id"] for c in self.cells() if needle in c["src"])
+
+
+def load_scenario():
+    path = os.environ.get("CELLMATE_E2E_SCENARIO")
+    if not path:
+        return lambda t: t.text("No scenario.")
+    spec = importlib.util.spec_from_file_location("scenario", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.handle
+
+
+handle = load_scenario()
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("type") == "control_request":
+        sub = m["request"].get("subtype")
+        out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"],
+             "response": {"models": MODELS} if sub == "initialize" else {}}})
+        continue
+    content = m["message"]["content"]
+    prompt = "\n".join(b["text"] for b in content if b.get("type") == "text")
+    out({"type": "system", "subtype": "init", "session_id": session, "model": "claude"})
+    mcp("initialize", {"protocolVersion": "2025-06-18"})
+    t = Turn(prompt)
+    log(turn=t.request[:200], pid=t.pid, resumed=resume, prompt=prompt,
+        images=sum(1 for b in content if b.get("type") == "image"),
+        documents=[b.get("source", {}).get("media_type") for b in content if b.get("type") == "document"])
+    try:
+        handle(t)
+    except Exception as e:  # surface scenario bugs in the notebook instead of hanging
+        log(scenario_error=repr(e))
+        t.text(f"SCENARIO ERROR {e!r}")
+    out({"type": "result", "subtype": "success", "is_error": False, "result": "ok", "session_id": session,
+         "usage": {"input_tokens": 10, "output_tokens": 5}})

@@ -7,8 +7,19 @@ import { URLExt } from '@jupyterlab/coreutils';
 import { ServerConnection } from '@jupyterlab/services';
 
 import { IAgentInfo } from './catalog';
+import type { IMemory } from './memory';
 
 export type Msg = { type: string; [key: string]: any };
+
+export interface IPaper {
+  path: string;
+  title: string;
+  authors?: string;
+  year?: string;
+  pages?: number;
+  arxiv?: string;
+  url?: string;
+}
 type Handler = (m: Msg) => void;
 
 export interface IProjectNotebook {
@@ -68,6 +79,10 @@ export class Connection {
   modules: IProjectModule[] = [];
   defaultPkg = 'src';
   notes: { path: string; text: string } = { path: '.cellmate/notes.md', text: '' };
+  /** The project's run registry and findings (server/memory.py). */
+  memory: IMemory = { runs: [], findings: [] };
+  /** PDFs under papers/ with what the index knows (server/papers.py). */
+  papers: IPaper[] = [];
   chatTabs: { active: string; tabs: IChatTabMeta[] } = { active: 'main', tabs: [] };
 
   constructor() {
@@ -85,6 +100,26 @@ export class Connection {
     }
     this.ws!.send(JSON.stringify(m));
     return true;
+  }
+
+  /** Send a message and wait for the server's reply carrying the same `req`. */
+  request(m: Msg, timeoutMs = 120000): Promise<Msg> {
+    const req = `r${++this.reqSeq}`;
+    return new Promise((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        this.replies.delete(req);
+        reject(new Error('the server did not answer'));
+      }, timeoutMs);
+      this.replies.set(req, r => {
+        window.clearTimeout(timer);
+        resolve(r);
+      });
+      if (!this.send({ ...m, req })) {
+        window.clearTimeout(timer);
+        this.replies.delete(req);
+        reject(new Error('not connected to the notebook server'));
+      }
+    });
   }
 
   /** Ask the server for project files (cached briefly for fast @-mentions). */
@@ -198,6 +233,10 @@ export class Connection {
         }
       } else if (m.type === 'notebooks') {
         this.notebooks = m.notebooks || [];
+      } else if (m.type === 'papers') {
+        this.papers = m.papers || [];
+      } else if (m.type === 'memory') {
+        this.memory = { runs: m.runs || [], findings: m.findings || [] };
       } else if (m.type === 'notes') {
         this.notes = { path: m.path || this.notes.path, text: m.text ?? '' };
       } else if (m.type === 'usage') {
@@ -217,6 +256,11 @@ export class Connection {
         }
       }
 
+      if (typeof m.req === 'string' && this.replies.has(m.req)) {
+        const done = this.replies.get(m.req)!;
+        this.replies.delete(m.req);
+        done(m);
+      }
       if (m.nb) {
         this.nbHandlers.get(m.nb)?.(m);
       } else if (m.chat || m.type === 'chat_tabs') {
@@ -257,6 +301,8 @@ export class Connection {
   }
 
   private ws: WebSocket | null = null;
+  private reqSeq = 0;
+  private replies = new Map<string, (m: Msg) => void>();
   private retry = 0;
   private filesAt = 0;
   private fileWaiters: ((files: string[]) => void)[] = [];

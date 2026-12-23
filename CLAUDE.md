@@ -17,6 +17,8 @@ ln -sfn "$PWD/src/cellmate/labextension" .venv/share/jupyter/labextensions/cellm
 cd labextension && jlpm run build        # dev build (source maps)
 cd labextension && jlpm run build:prod   # what gets committed and shipped
 cd labextension && jlpm test             # node --test test/unit.test.mjs
+cd labextension && jlpm test:e2e         # browser suites in e2e/ (needs Chromium: npx playwright-core install chromium)
+cd labextension && node --test e2e/memory.test.mjs   # one browser suite
 
 # python tests
 pytest -v
@@ -28,7 +30,8 @@ uv build
 uv tool install --force .
 ```
 
-- The Node unit tests import from the compiled `labextension/lib/`, not `src/`. Run `tsc` (via `jlpm run build`) before `jlpm test`. `tests/test_frontend.py` runs the same suite inside pytest (it is skipped when there is no `node`), so a stale `lib/` makes pytest fail too.
+- The Node unit tests import from the compiled `labextension/lib/`, not `src/`. Run `tsc` (via `jlpm run build`) before `jlpm test`. `tests/test_frontend.py` runs the same suite inside pytest (it is skipped when there is no `node`), so a stale `lib/` makes pytest fail too. Node can't resolve the extensionless sibling imports in `lib/`, so only modules with no local imports (`util`, `catalog`, `diff`, `mentions`, ...) are unit-testable; keep pure helpers there.
+- The browser suites load the dev build in `src/cellmate/labextension/` (whatever `jlpm run build` last wrote), so rebuild before running them.
 - There is no linter or formatter configured.
 
 ## Build output is committed
@@ -51,7 +54,7 @@ uv tool install --force .
 6. The frontend (`NotebookAgent.runTool` in `labextension/src/agent.ts`) runs the tool against the live notebook and kernel: it inserts or edits cells, shows diffs and approval bars, and runs code. It replies with `{"type":"tool_result", call, status, ...}`.
 7. `tool_result` resolves the Future, and `_to_mcp` formats the result (text plus PNG images) for the agent.
 
-Some tools never reach the browser for execution: `log_finding` and `write_module`/`edit_module`. The module tools write project `.py` files on the server (`server/modules.py`). When the file already existed, they first make a round trip with an `approve_module` pseudo-tool so the user can review the change.
+Some tools never reach the browser for execution: `log_finding`, `log_run`, `search_project` (`server/memory.py`) and `write_module`/`edit_module` (`server/modules.py`). A server-side tool that still needs something from the browser makes a round trip with a pseudo-tool through `NotebookSession._ask_window`: `approve_module` (review an edit to an existing `.py` file) and `finding_evidence` (fingerprint the outputs of the cells a finding cites).
 
 ### Adding or changing an agent tool
 
@@ -59,13 +62,24 @@ A tool touches four places:
 - **Schema**: `server/prompts.py` `TOOLS`. `TOOL_NAMES` comes from it, and Claude's `--allowedTools` is built from it as `mcp__notebook__<name>`.
 - **Validation and risk gating**: `NotebookSession.call_tool` in `hub.py`.
 - **Result formatting**: `NotebookSession._to_mcp`.
-- **Execution in the browser**: `runTool` in `agent.ts`.
+- **Execution in the browser**: `runTool` in `tools.ts`.
 
 The system prompts (`SYSTEM`, `CLAUDE_EXTRA`, `AGY_EXTRA`, `CHAT_SYSTEM`) are also in `prompts.py`.
 
+### Frontend layout
+
+`index.ts` is the plugin: it creates one `Connection`, the Research Drawer (`drawer.ts`) and Research Chat (`chat.ts`), and a `NotebookAgent` (`agent.ts`) per notebook panel. `NotebookAgent` owns the turn loop, the ask lines and the queue; feature groups are separate classes that get the agent in their constructor and reach shared state through it: `ToolRunner` (`tools.ts`), `Timeline` (turn grouping, collapse, rewind), `Snapshots` (checkpoints, undo), `PyModules`, `KernelState`, `Pinboard`, `Decorations` (request and output chrome), `Dataflow` (`flow.ts`, staleness) and `ProjectMemory` (`memory.ts`, runs and findings). Shared types and settings are in `turn.ts`.
+
+### Research features on the server
+
+- `dataflow.py`: per-notebook staleness. The frontend reports each executed cell's source; `Tracker.stale` flags cells whose upstream names were redefined by a cell above, whose read files changed on disk, or that read from a stale cell. It reuses the doctor's scope analysis.
+- `memory.py`: the project's experiment memory in `.cellmate/runs.jsonl` and `.cellmate/findings.jsonl`. Findings carry evidence (cell id plus an output fingerprint from `util.outputHash`); the frontend flags them `changed`/`gone` when that cell's output changes. `digest()` goes into the first turn's context as `<project_memory>`; `search()` covers findings, runs, notes and every notebook's cells and outputs.
+- `papers.py`: PDFs under `papers/`, indexed in `.cellmate/papers.json`, fetched from arXiv (`CELLMATE_ARXIV_URL`/`CELLMATE_ARXIV_API` override the endpoints for tests) or uploaded from the ask line. `@papers/x.pdf#p5` mentions add a `<paper>` block with the page text (via `pdftotext` or `pypdf`, when present). Exported reports get a References section.
+- Plans: `propose_plan`/`resolve_prediction` run in the browser (an approval like an edit review); the approved plan and its verdict live in the request cell's metadata (`meta.plan`). `PLAN_NOTE`/`NO_PLAN_NOTE` in `prompts.py` follow the `planFirst` setting or `/plan`.
+
 ### Research Chat
 
-`ChatSession` (`hub.py`, frontend in `chat.ts`) is a side-panel conversation that never adds cells. It sees only `CHAT_TOOLS` (`peek`, `read_notebook`). It forwards those calls through the active notebook's window with `chat_ro: true`, and the frontend handles them in `runReadOnlyChatTool`.
+`ChatSession` (`hub.py`, frontend in `chat.ts`) is a side-panel conversation that never adds cells. It sees only `CHAT_TOOLS` (`peek`, `read_notebook`, `search_project`). `search_project` runs on the server; the other two are forwarded through the active notebook's window with `chat_ro: true`, and the frontend handles them in `runReadOnlyChatTool`.
 
 ### Risk model
 
@@ -77,6 +91,7 @@ The system prompts (`SYSTEM`, `CLAUDE_EXTRA`, `AGY_EXTRA`, `CHAT_SYSTEM`) are al
 - **`$XDG_STATE_HOME/cellmate/`**: the server registry (`servers/<slug>.json`), logs (`logs/<slug>.log`), and the created/opening lists used for auto-cleanup of untouched dated notebooks. Per-project chat tabs and checkpoints live under `projects/<slug>/` (`server/state.py`), kept out of the git tree on purpose.
 - **`$XDG_DATA_HOME/cellmate/projects/<slug>/`**: the per-project kernelspec and the optional ipykernel overlay venv. This directory is added to `JUPYTER_PATH` when the server starts.
 - **Lab notes**: `RESEARCH.md` or `.cellmate/notes.md` in the project.
+- **Project memory and papers**, plain files in the project tree that can be committed with it: `.cellmate/runs.jsonl`, `.cellmate/findings.jsonl`, `.cellmate/papers.json` and the PDFs in `papers/`.
 
 ### `cm` CLI and the server lifecycle
 
@@ -89,5 +104,6 @@ The system prompts (`SYSTEM`, `CLAUDE_EXTRA`, `AGY_EXTRA`, `CHAT_SYSTEM`) are al
 ## Testing approach
 
 - `tests/test_server.py` runs end to end with no real agents. The `server` fixture points `XDG_*` at tmp dirs, puts `tests/fakes/` (fake `claude` and `agy` scripts) first on `PATH`, and starts a real JupyterLab via `cli._start_server`. The test then plays the browser over the WebSocket and answers `tool` messages itself. Any new CLI flag, stream event, or JSON-RPC method that an adapter relies on must also be implemented in `tests/fakes/claude` or `tests/fakes/agy`.
+- `labextension/e2e/` drives a real JupyterLab in headless Chromium (`playwright-core`). `harness.mjs` `start({scenario, notebook, files, env})` makes a tmp project (its `.venv` is a symlink to the repo's, so the kernel needs pandas and matplotlib there), isolates XDG and Jupyter config, hides any real `claude`/`agy` from `PATH`, and runs `cm`. The fake `e2e/fakes/claude` loads the Python scenario in `e2e/scenarios/` and calls its `handle(t)` for each turn; `t.tool(...)` makes real MCP calls, and everything is logged for the test to read (`h.turns()`, `h.callsSince()`). `CELLMATE_E2E_KEEP=1` keeps the tmp dir, `CELLMATE_E2E_SHOTS=<dir>` saves `h.shot()` screenshots.
 - In `tests/test_cli.py`, the `cli` fixture stubs out `cm`'s first-run `.venv` creation unless a test is marked `@pytest.mark.auto_venv`. Pytest's tmp dir is often on a different filesystem from uv's cache, where each real venv costs ~150 MB, and `/tmp` here is a small tmpfs.
 - `agents.child_env()` strips the `CLAUDECODE`/`CLAUDE_CODE_*` session variables. This matters when a cellmate server is started from inside a Claude Code session, as during development here.

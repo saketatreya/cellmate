@@ -25,8 +25,12 @@ The agents act on your notebook only through a set of **notebook tools**. cellma
 | `move_cell(cell_id, after_cell_id)` | reorders cells | the browser | never (Undo moves it back) |
 | `read_notebook(cell_ids?, include_outputs?)` | nothing | the browser | never |
 | `ask_researcher(question, options, allow_multiple?)` | nothing (choice chips) | the browser | always: it *is* a question |
+| `propose_plan(steps, prediction, goal?, estimate?)` | nothing (a plan card) | the browser | always: it waits for **Go** |
+| `resolve_prediction(outcome, evidence)` | records the plan's outcome on the request | the browser | never |
 | `check_reproducibility()` | nothing | browser + server | never |
-| `log_finding(note)` | appends to lab notes | the server | never |
+| `log_run(name, metrics, config?, notes?, cell_id?)` | appends to `.cellmate/runs.jsonl` | the server | never |
+| `log_finding(note, kind?, evidence_cell_ids?)` | appends to `.cellmate/findings.jsonl` and the lab notes | the server (the browser fingerprints the evidence) | never |
+| `search_project(query)` | nothing | the server | never |
 | `write_module(path, code, summary?)` | creates or replaces a project `.py` | the server | the file already existed and the agent didn't create it (shown as a diff) |
 | `edit_module(path, old_string, new_string, summary?)` | edits a project `.py` | the server | same as `write_module` |
 
@@ -128,17 +132,75 @@ Returns each cell's id, number, type, author (request, agent, or you) and source
 
 Shows clickable **choice chips** on the request cell, with keyboard shortcuts `1`–`6` and a box for a custom answer. The turn pauses (the tab title shows `?`) until you answer, then continues with "Researcher answered: …". Use it when an unspecified paper detail or a methodological choice would change the result. The alternative is the agent guessing, or ending its turn with a question in prose.
 
+### `propose_plan`
+
+| Argument | Type | Notes |
+|---|---|---|
+| `steps` | string[], required | 2 to 8 short steps, in order. |
+| `prediction` | string, required | What the results should show, specific enough to be wrong. |
+| `goal` | string | One sentence: what the work should establish. |
+| `estimate` | string | Rough time and compute, such as `~10 min on 1 GPU, 2 GB download`. |
+
+Shows a plan card on the request with **Go** and **Change** and a notes box, and the turn waits (status *Waiting for you to approve the plan*). The approved plan is stored in the request cell's metadata (`cellmate.plan`).
+
+**Result:** "The researcher approved the plan. Go ahead…", with your notes when you typed any. **Change** returns "The researcher wants a different plan: *your text*. Revise it and propose again…". If the turn is stopped, it gets the usual stopped message.
+
+The agents are told to call it before expensive or open-ended work: training, anything likely to take more than a couple of minutes, large downloads, GPU jobs, or a request that needs more than about four steps or a new direction. The `planFirst` setting and `/plan` change that per request (see [What the agent sees each turn](#what-the-agent-sees-each-turn)).
+
+### `resolve_prediction`
+
+| Argument | Type | Notes |
+|---|---|---|
+| `outcome` | string, required | `held`, `failed` or `inconclusive`. |
+| `evidence` | string, required | One or two sentences citing the results. |
+
+Records the outcome on the turn's approved plan: the request's plan line, the Drawer's outline and the exported report show it. Refused when the turn has no approved plan. **Result:** "Recorded: the prediction held." (or failed, or was inconclusive).
+
 ### `check_reproducibility`
 
 No arguments. The browser collects the cells, the names in the live kernel, and which cells were edited since they last ran. The server's doctor then audits them. The agent gets a summary line and one line per issue, such as `[ERROR] [cell 1a2b3c4d] Cell 5 depends on ghost variable …`. The checks are described in the [user manual](usage.md#what-the-reproducibility-doctor-checks).
 
+### `log_run`
+
+| Argument | Type | Notes |
+|---|---|---|
+| `name` | string, required | Short and distinguishing, such as `resnet18 lr=3e-4 aug`. |
+| `metrics` | object, required | Final metrics, such as `{"val_acc": 0.912, "val_loss": 0.31}`. |
+| `config` | object | The settings that distinguish this run: hyperparameters, data, seed. |
+| `notes` | string | Anything else worth knowing. |
+| `cell_id` | string | The cell that produced it. Defaults to the agent's last `run_cell` or `edit_cell`. |
+
+Appends a record to `.cellmate/runs.jsonl` with the notebook, the cell, the time, the agent, and the git commit (with `dirty` when there were uncommitted changes). Nested config and metrics are flattened (`optim.lr`). Every open Drawer's **Runs** list updates. **Result:** "Logged run 3fa2c1d0 (resnet18 lr=3e-4 aug) in .cellmate/runs.jsonl."
+
 ### `log_finding`
+
+| Argument | Type | Notes |
+|---|---|---|
+| `note` | string, required | One or two sentences, with the key numbers. |
+| `kind` | string | `result` (default), `ruled_out` or `open_question`. |
+| `evidence_cell_ids` | string[] | Cells in this notebook whose outputs support it. |
+
+When there are evidence cells, the server asks the browser for a fingerprint of each cell's outputs (a hash of the output text and images, ignoring execution counts). The finding goes to `.cellmate/findings.jsonl`, and a bullet goes into the lab notes: `RESEARCH.md` if it exists at the root, otherwise `.cellmate/notes.md`, created with a `# Project Research Notes` heading. The bullet names the evidence and the time: `- weight decay 0.05 beats 0.1 (evidence: abl.ipynb [7])  *[2026-12-22 14:03]*`. Ruled-out ideas and open questions are prefixed *Ruled out:* and *Open question:*.
+
+Later, when a cited cell's output fingerprint changes or the cell is deleted, the browser marks the finding `changed` or `gone`. The Drawer flags it, and the agent's project memory lists it as needing a re-check.
+
+**Result:** "Recorded finding 8c1e02aa in .cellmate/findings.jsonl and .cellmate/notes.md.", plus a note about any cell id that didn't exist. The agents are told to call it when you ask to save a takeaway, after `/ablate`, and for results worth keeping.
+
+### `search_project`
 
 | Argument | Type |
 |---|---|
-| `note` | string, required |
+| `query` | string, required |
 
-Appends a bullet to the project's lab notes. That's `RESEARCH.md` if it exists at the root; otherwise `.cellmate/notes.md`, which is created with a `# Project Research Notes` heading. The bullet is stamped with the time and notebook: `- weight decay 0.05 beats 0.1  *[2026-12-22 14:03 (abl.ipynb)]*`. Every open Drawer updates. The agents are told to call it only when you ask them to save a takeaway. `/ablate` asks for it.
+Searches findings, runs, the lab notes, and every notebook's request cells, notes, code and outputs (undone turns are skipped). Every word of the query must appear. Up to 20 hits come back, each with a snippet around the match, ranked by how often the words occur. Findings weigh most, then runs, notes, request cells and agent notes, then code and outputs:
+
+```
+- [finding] finding 3da786e9 (sweep.ipynb): A smaller learning rate helps: val_acc 0.94
+- [run] run 1b7f0c2e (sweep.ipynb): lr=0.01 lr=0.01 seed=0 val_acc=0.94 val_loss=0.06
+- [request] sweep.ipynb cell 4 [id 9f3c01ab]: experiment lr 0.01
+```
+
+Also available in Research Chat.
 
 ### `write_module`
 
@@ -177,7 +239,7 @@ The agents are told to keep notebooks self-contained by default. They should rea
 
 ## Tools in Research Chat
 
-The Research Chat agent gets **only `peek` and `read_notebook`**. The server leaves the other tools out of its tool list and refuses them if called anyway. Both run against the notebook that was active when you sent the message, and only if **+ Notebook** is on. `peek` follows the same rule as in notebooks: refused if the code has any risk or writes any file. Chat never adds or changes cells. Use the **Insert cell**, **Run in notebook** and **Insert as note** buttons for that.
+The Research Chat agent gets **only `peek`, `read_notebook` and `search_project`**. The server leaves the other tools out of its tool list and refuses them if called anyway. `peek` and `read_notebook` run against the notebook that was active when you sent the message, and only if **+ Notebook** is on. `search_project` runs on the server and works without a notebook. `peek` follows the same rule as in notebooks: refused if the code has any risk or writes any file. Chat never adds or changes cells. Use the **Insert cell**, **Run in notebook** and **Insert as note** buttons for that.
 
 ---
 
@@ -207,6 +269,8 @@ cellmate appends its instructions to each CLI's own system prompt (`--append-sys
 - **Your things:** it doesn't overwrite or delete your variables or files unless asked. It expects shell commands, deletions, overwrites and installs to need approval and possibly be declined, and adapts if they are. It asks before anything slow or expensive.
 - **No side channels:** all work goes through the notebook tools. It doesn't create, edit or delete files any other way.
 - **Interrupts:** if a run is interrupted, it stops and waits for you.
+- **Plans and memory:** it proposes a plan with a falsifiable prediction before expensive or open-ended work, and resolves the prediction when results are in. It logs experiment runs with `log_run`, records findings with their evidence cells, and searches the project before repeating work that may have been done.
+- **Papers:** it uses the papers you mention, reads the PDF with its file tools for more, and cites pages as `[Short title, p. N](papers/x.pdf#page=N)`.
 
 Claude is also told it can read project files and search the web. Antigravity is told it may read and search, but never edit files or run terminal commands with its own tools.
 
@@ -228,11 +292,14 @@ Each request starts with a `<notebook_context>` block that the browser and serve
 | "The researcher cleaned up this notebook…" (dead ends, scratch and requests were removed; the cells now in the notebook are the record) | First turn after `/clean` |
 | "The kernel was restarted since your last turn…" | After a restart |
 | Cells edited since they last ran | When there are any |
+| "Out of date: these cells ran before something they depend on changed…", one line per cell with the reason (`x` redefined by `[5]`, reads from an out-of-date cell, `data.csv` changed on disk) | When there are any |
 | **Variables in the kernel**: name, type, shape, dtype, device, `requires_grad`, `[HAS NaN!]`/`[HAS Inf!]` for float tensors and arrays up to 1M elements; DataFrame shapes and columns; `nn.Module` parameter counts, device and train/eval mode | When the kernel is idle. When it's busy, a note says so and that the agent's code will queue behind the running cell. |
-| `<project_research_notes>` (first 4,000 characters of `RESEARCH.md` / `.cellmate/notes.md`) | First turn of a conversation |
+| `<project_research_notes>`: `RESEARCH.md` / `.cellmate/notes.md`. Over 4,000 characters, the first 40% and the last 60% of that budget are kept, with "[... N characters of older notes omitted here. The full notes are in *path*: read that file when earlier entries could matter.]" between them | First turn of a conversation |
+| `<project_memory>`: findings by kind, newest first (up to 8 of each kind, flagged "[evidence has changed since: re-check]" or "[evidence cell was deleted]"); the best three runs for each of the first three metrics; the 5 latest runs. Up to 3,500 characters, then "use search_project" | First turn of a conversation, when the project has findings or runs |
 | Notebook outline: one line per cell (number, kind, first line, first error line) | First turn of a conversation |
 | `<referenced_notebook>`: a digest of each `@other.ipynb` you mention (requests, notes, code outline with short outputs; up to 6,000 characters) | When mentioned |
 | `<referenced_symbol>`: the source of each `@path.py:Symbol` you mention (up to 5, 6,000 characters each) | When mentioned |
+| `<paper>`: for each `@papers/x.pdf` (or `#p5`, `#p5-7`) you mention, up to 3: title, authors, year, page count, which page you mean, how to cite it, and the text of those pages or of the first four (up to 12,000 characters, when `pdftotext` or `pypdf` is installed) | When mentioned |
 | "Since your last turn the researcher ran:" the code and outputs of up to the last 12 cells you ran yourself (24,000 characters in total; the rest are listed by number) | When you ran cells between turns |
 | The cell(s) you asked about with `Ctrl/Cmd+K` or `@[N]` (8,000 characters for one cell, 6,000 each for several) | When attached |
 
@@ -242,6 +309,7 @@ Then:
 - **A `Ctrl/Cmd+K` request** adds a note that "this", "it" and "here" mean the target cell. It also tells the agent to change that cell with `edit_cell` (you'll see a diff) rather than add a corrected copy, and to add follow-up steps right below it.
 - **A verification turn** adds the peer-review instructions (see below).
 - **A clean-up turn** (`/clean`) adds the clean-up instructions (see below).
+- **Plan first:** `/plan`, or the `planFirst` setting at `always`, adds "(Plan first: before running anything, call propose_plan with your steps, an estimate and a prediction the results could prove wrong, and wait for the researcher's go-ahead. Once results are in, call resolve_prediction.)". At `never` it adds "(No plan needed for this request: don't call propose_plan; just do it.)". Verification and clean-up turns get neither.
 
 The variable listing runs a small snippet in your kernel that doesn't store history and doesn't import `torch` unless your notebook already has.
 
@@ -256,11 +324,12 @@ Some slash commands act directly: `/chat`, `/checkpoint`, `/extract`, `/drawer`,
 | `/verify` (no text, after a turn) | Same as **Verify with …** on the last turn (below). |
 | `/verify <focus>` | "Peer-review this notebook (*focus*): verify shapes, leakage, NaNs, eval/seeds, and equations via peek()." Sent to the *other* agent, as a verification turn. |
 | `/distill [focus]` | "Distill the experiments and results in this notebook so far into a concise, self-contained markdown summary cell (key setup, metrics/findings, and caveats/next steps)." |
-| `/paper <spec>` | "Reproduce from paper specification: *spec*. First state the equations, tensor shapes, and hyperparameters; call ask_researcher for any ambiguity that affects results; then implement step by step with explicit shape/invariant assertions and a toy sanity check." |
+| `/plan <request>` | Your request as is, with the plan-first note above. |
+| `/paper [arXiv id] <spec>` | With an arXiv id or link, the PDF is first downloaded into `papers/` and the id is replaced by `@papers/<file>.pdf`, so the paper's text comes with the request. Then: "Reproduce from paper specification: *spec*. First state the equations, tensor shapes, and hyperparameters; call ask_researcher for any ambiguity that affects results; then implement step by step with explicit shape/invariant assertions and a toy sanity check." |
 | `/ablate <factor>` | "Run a controlled ablation varying: *factor*. Keep all baseline settings fixed, compare against the baseline in a concise table/plot, and record the takeaway with log_finding." |
 | `/modularize [pkg]` | First forks the notebook into `<name>-driver.ipynb` and opens it. Then, in the driver: "Modularize this branched driver notebook into `pkg/`: extract reusable data loaders, model/math components, metrics, and plotting utilities into clean `pkg/*.py` modules using `write_module`, replace the bulky cells in this driver notebook with concise imports + experiment driver steps (removing dead-end scratch cells via `delete_cell`), and execute the driver cells top to bottom to verify reproduction." `pkg` defaults to the project's package folder (`src/<pkg>` if there's exactly one, otherwise `src`). |
 
-**Verify with Claude / Antigravity** (or `/verify` with no text) sends "Verify *Agent*'s turn (“*request*”): check shapes, leakage, NaNs, eval/seed invariants, and assumptions." to the other agent. The turn's request, created cells and edited cells are attached, and the reply is placed right after the turn. The server adds: audit like a rigorous reviewer; don't rely on prose claims; run `peek` checks for shapes and silent broadcasting, leakage, NaNs and silent row drops, `eval()`/`no_grad()`/device consistency, seeds and equation fidelity; don't add cells unless asked to fix something; write one concise, evidence-backed verdict.
+**Verify with Claude / Antigravity** (or `/verify` with no text) sends "Verify *Agent*'s turn (“*request*”): check shapes, leakage, NaNs, eval/seed invariants, and assumptions." to the other agent. The turn's request, created cells and edited cells are attached, and the reply is placed right after the turn. The server adds: audit like a rigorous reviewer; don't rely on prose claims; run `peek` checks for shapes and silent broadcasting, leakage, NaNs and silent row drops, `eval()`/`no_grad()`/device consistency, seeds and equation fidelity; don't add cells unless asked to fix something; check the statistics behind each claim (run-to-run noise across seeds or folds, standard errors or confidence intervals, test-set reuse for model selection, fair baselines, uncorrected multiple comparisons, and a fair resolution of any plan's prediction); write one concise, evidence-backed verdict.
 
 **`/clean [instructions]`** (also **Clean up** in the Drawer and *Clean up notebook* in the command palette) sends "Clean up this notebook." plus your instructions as a clean-up turn. The server adds instructions to:
 

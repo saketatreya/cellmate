@@ -29,6 +29,7 @@ Open **Settings → Settings Editor → Cellmate**. Use the form, or switch to t
 | `askBefore.overwrite` | boolean | `true` | Pause before code that overwrites an existing file the agent didn't create, or writes to a path that can't be worked out statically. |
 | `askBefore.editMyCells` | boolean | `true` | Show edits to *your* cells (cells the current turn didn't create) as a diff to accept or reject, and ask before deleting them. |
 | `askBefore.editProjectFiles` | boolean | `true` | Show edits to existing project `.py` files (that the agent didn't create in this session) as a diff to accept or reject. |
+| `planFirst` | `"auto"` \| `"always"` \| `"never"` | `"auto"` | When the agent proposes a plan with a prediction and waits for your go-ahead: before expensive or open-ended work (`auto`), before every request (`always`), or only when you ask with `/plan` (`never`). |
 | `suggestRename` | boolean | `true` | After the first answer in a dated notebook, offer a descriptive name. |
 | `notifyLongRunsSeconds` | number | `20` | A cell or agent turn that runs at least this many seconds and finishes while the JupyterLab tab is in the background sends a desktop notification. `0` turns this off. |
 
@@ -160,13 +161,17 @@ Details are in [Agent tools & context](agent-tools.md) and [Security](security.m
 | `*.ipynb` | you, `cm`, Fork, `Open as notebook` | Notebooks. See [Notebook format](notebook-format.md). |
 | `.venv/` | `cm`, first run only | The project's kernel environment, if there wasn't one. Contains its own `.gitignore`. |
 | `RESEARCH.md` or `.cellmate/notes.md` | Lab notes in the Drawer, the agent's `log_finding` | Shared research notes. `RESEARCH.md` is used if it exists at the root; otherwise `.cellmate/notes.md`. |
+| `.cellmate/runs.jsonl` | the agent's `log_run`; **×** in the Drawer's Runs | The run registry: one JSON record per line with name, metrics, config, notebook, cell, time, agent and git commit. |
+| `.cellmate/findings.jsonl` | the agent's `log_finding`; evidence checks; **×** in the Drawer's Findings | Findings: note, kind, notebook, evidence (cell id and output fingerprint) and status (`current`, `changed`, `gone`). |
+| `papers/*.pdf` | `/paper <arXiv id>`, **Add** in the Drawer, PDFs dropped on the ask line, you | Papers you can `@`-mention. |
+| `.cellmate/papers.json` | the same | What cellmate knows about each paper: title, authors, year, pages, arXiv id and link. |
 | `helpers/<notebook>_helpers.py` | Extract to .py | Companion module (for example `helpers/nb_2026_12_22_helpers.py` for `2026-12-22.ipynb`). |
 | `src/…/*.py`, other `.py` | the agent (`write_module`/`edit_module`), Extract, `/modularize` | Project modules. |
 | `<stem>-report.md`, `<stem>-report_figures/` | Export Markdown | Report and its figures. |
 | `<stem>.py` | Export Python | `# %%` script. |
 | `<name>-driver.ipynb` | `/modularize` | The clean driver notebook. |
 
-cellmate keeps everything else (chats, checkpoints, the model list, server state) **outside** the project, so it never shows up in `git status`.
+The files under `.cellmate/` and `papers/` are plain text and PDFs, meant to travel with the project: commit them if you want your findings, runs and papers shared, or add them to `.gitignore`. cellmate keeps everything else (chats, checkpoints, the model list, server state) **outside** the project, so it never shows up in `git status`.
 
 ### State: `$XDG_STATE_HOME/cellmate/` (default `~/.local/state/cellmate/`)
 
@@ -211,6 +216,7 @@ Each Claude Code process gets a private temp directory `cellmate-*` containing `
 | `SSH_CONNECTION`, `SSH_CLIENT` | `cm` | SSH mode: no browser, stable port, tunnel hint. |
 | `CELLMATE_ROOT` | server | Set by `cm`: the project root. |
 | `MCP_TOOL_TIMEOUT` | agent CLIs | Set by cellmate to 7 days for agent processes. |
+| `CELLMATE_ARXIV_URL`, `CELLMATE_ARXIV_API` | server | Where `/paper` downloads PDFs (default `https://arxiv.org`) and reads metadata (default `https://export.arxiv.org/api/query`). Point them at a mirror, or at a local stand-in for tests. |
 
 ---
 

@@ -7,6 +7,9 @@ import json
 import os
 import re
 
+from . import memory
+from . import papers
+
 MAX_TEXT = 20_000     # chars of one cell's output sent to the agent
 MAX_IMAGES = 4        # figures sent per tool result
 MAX_CONTEXT = 24_000  # chars of the since-last-turn digest
@@ -254,6 +257,22 @@ def notes_path(root: str) -> str:
     return os.path.join(root, ".cellmate", "notes.md")
 
 
+NOTES_LIMIT = 4000
+
+
+def notes_excerpt(text: str, rel: str, limit: int = NOTES_LIMIT) -> str:
+    """Long lab notes: the start (usually what the project is) and the end (the latest entries),
+    with a pointer to the full file instead of a silent cut."""
+    if len(text) <= limit:
+        return text
+    head, tail = text[: limit * 2 // 5], text[-(limit * 3 // 5):]
+    head = head.rsplit("\n", 1)[0]
+    tail = tail.split("\n", 1)[-1]
+    omitted = len(text) - len(head) - len(tail)
+    return (f"{head}\n\n[... {omitted} characters of older notes omitted here. The full notes are in "
+            f"{rel}: read that file when earlier entries could matter.]\n\n{tail}")
+
+
 def read_notes(root: str) -> tuple[str, str]:
     full = notes_path(root)
     rel = os.path.relpath(full, root).replace(os.sep, "/")
@@ -350,6 +369,11 @@ def context_block(ctx: dict, *, path: str, kernel_cwd: str, root: str, first_tur
     if ctx.get("stale"):
         parts.append("Note: these cells were edited after their last run (their displayed outputs "
                      "and kernel variables reflect the older code): " + ", ".join(ctx["stale"]))
+    if ctx.get("out_of_date"):
+        parts.append("Out of date: these cells ran before something they depend on changed, so their "
+                     "outputs and the variables they made may not match the notebook. Re-run them (or "
+                     "say so) before relying on their results:\n"
+                     + "\n".join(f"- {line}" for line in ctx["out_of_date"][:20]))
     if ctx.get("variables") is not None:
         parts.append("Variables in the kernel:\n" + (ctx["variables"].strip() or "(none)"))
     elif ctx.get("busy"):
@@ -359,7 +383,13 @@ def context_block(ctx: dict, *, path: str, kernel_cwd: str, root: str, first_tur
         rel_notes, notes_text = read_notes(root)
         if notes_text.strip():
             parts.append(f"<project_research_notes path={rel_notes!r}>\n"
-                         f"{clean_text(notes_text.strip(), 4000)}\n</project_research_notes>")
+                         f"{notes_excerpt(notes_text.strip(), rel_notes)}\n</project_research_notes>")
+        mem = memory.digest(root)
+        if mem:
+            parts.append("<project_memory>\nWhat this project has established so far (findings and "
+                         "logged runs, from .cellmate/; search_project finds more):\n"
+                         f"{mem}\n</project_memory>")
+    parts.extend(papers.context_for(prompt_text, root))
     cells = ctx.get("cells") or []
     if first_turn and cells:
         parts.append("Notebook outline (read_notebook for full cells):\n" + outline(cells))

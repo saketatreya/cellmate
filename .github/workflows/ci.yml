@@ -34,7 +34,26 @@ jobs:
           ln -sfn "$PWD/src/cellmate/labextension" .venv/share/jupyter/labextensions/cellmate
 
       - name: Run pytest suite
-        run: .venv/bin/pytest -v
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends poppler-utils
+          .venv/bin/pytest -v
+
+      - name: Browser end-to-end tests
+        env:
+          CELLMATE_E2E_SHOTS: ${{ runner.temp }}/e2e-shots
+        run: |
+          uv pip install pandas matplotlib
+          cd labextension
+          npx playwright-core install --with-deps chromium
+          jlpm test:e2e
+
+      - name: Keep E2E screenshots when they fail
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-screenshots
+          path: ${{ runner.temp }}/e2e-shots
+          if-no-files-found: ignore
 
       - name: Verify wheel and sdist packaging
         run: uv build

@@ -27,9 +27,12 @@ export interface IAskHandlers {
   leave(how: 'escape' | 'up'): void;
   /** Candidates for `@` autocomplete (kernel variables, cells, project files). */
   mentions?(): Promise<IMentionCandidate[]> | IMentionCandidate[];
+  /** A PDF was dropped or pasted: store it under papers/ and mention it. */
+  addPdf?(file: File): void;
 }
 
 const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const isPdf = (f: File) => f.type === 'application/pdf' || /\.pdf$/i.test(f.name);
 
 export class AskLine extends Widget {
   constructor(private h: IAskHandlers, readonly where: 'end' | 'cell' | 'chat', private history: string[] = []) {
@@ -102,10 +105,12 @@ export class AskLine extends Widget {
       const files = e.dataTransfer?.files;
       if (files && files.length) {
         const imgs = Array.from(files).filter(f => ALLOWED_IMAGE_TYPES.has(f.type));
-        if (imgs.length) {
+        const pdfs = Array.from(files).filter(f => isPdf(f));
+        if (imgs.length || (pdfs.length && this.h.addPdf)) {
           e.preventDefault();
           e.stopPropagation();
           imgs.forEach(f => this.addImageFile(f));
+          pdfs.forEach(f => this.h.addPdf?.(f));
         }
       }
     });
@@ -195,6 +200,19 @@ export class AskLine extends Widget {
     this.autosize();
   }
 
+  /** Insert text at the cursor (with a space before it if needed) and focus the line. */
+  insertText(text: string): void {
+    const v = this.input.value;
+    const at = this.input.selectionStart ?? v.length;
+    const before = v.slice(0, at);
+    const pad = before && !/\s$/.test(before) ? ' ' : '';
+    this.input.value = before + pad + text + v.slice(at);
+    const pos = (before + pad + text).length;
+    this.input.focus();
+    this.input.setSelectionRange(pos, pos);
+    this.autosize();
+  }
+
   get images(): IImageAttachment[] {
     return [...this.attachedImages];
   }
@@ -246,6 +264,12 @@ export class AskLine extends Widget {
         const f = it.getAsFile();
         if (f) {
           this.addImageFile(f);
+          handledImage = true;
+        }
+      } else if (it.kind === 'file' && it.type === 'application/pdf' && this.h.addPdf) {
+        const f = it.getAsFile();
+        if (f) {
+          this.h.addPdf(f);
           handledImage = true;
         }
       }
@@ -311,7 +335,9 @@ export class AskLine extends Widget {
     }
     if (item.kind === 'cmd') {
       this.mentionQuery = null;
-      if (item.immediate) {
+      // Typed in full (`/clean` then Enter): run it. Picked from a partial (`/cl`): put it in the
+      // line to finish, unless it takes no arguments.
+      if (item.immediate || this.input.value.trim() === `/${item.token}`) {
         this.input.value = '';
         this.autosize();
         this.h.submit(`/${item.token}`, this.images);
