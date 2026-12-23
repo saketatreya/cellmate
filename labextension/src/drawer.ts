@@ -58,6 +58,7 @@ export interface IDrawerNotebook {
   auditReport(): IAuditReport | null;
   runAudit(): void;
   fixReproducibility(): void;
+  cleanUp(): void;
   exportNotebook(fmt: 'md' | 'py'): void;
   forkHere(cellId?: string, name?: string): void;
   hasFoldableTurns(): { any: boolean; allFolded: boolean };
@@ -164,6 +165,11 @@ export class ResearchDrawer extends Widget {
     };
     this.actionsRow.append(
       mkBtn('Check', 'Audit top-to-bottom reproducibility, ghost variables, and stale cells', () => this.active?.runAudit()),
+      mkBtn(
+        'Clean up',
+        'Have the agent remove dead ends and scratch, add headings, and order cells to run top to bottom; request cells are removed (one-click Undo)',
+        () => this.active?.cleanUp()
+      ),
       mkBtn('Fork', 'Branch this notebook from the active cell into a new tab', () => this.active?.forkHere()),
       mkBtn('+ Snapshot', 'Save a restorable checkpoint snapshot of this notebook', () => {
         this.activateTab('notebook');

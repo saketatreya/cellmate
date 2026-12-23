@@ -49,7 +49,11 @@ export class AskLine extends Widget {
     this.stopBtn = el('button', 'mate-stop', 'Stop');
     this.stopBtn.type = 'button';
     this.stopBtn.title = 'Stop the agent and interrupt its running cell';
-    this.liveRow.append(this.liveDot, this.working, this.stopBtn);
+    this.actionBtn = el('button', 'mate-link mate-link-strong mate-live-action');
+    this.actionBtn.type = 'button';
+    this.actionBtn.hidden = true;
+    this.actionBtn.addEventListener('click', () => this.liveAction?.());
+    this.liveRow.append(this.liveDot, this.working, this.actionBtn, this.stopBtn);
 
     this.queueBox = el('div', 'mate-queue');
     this.queueBox.hidden = true;
@@ -122,12 +126,24 @@ export class AskLine extends Widget {
   /**
    * While a turn runs, a slim live bar above the input shows status + Stop,
    * while the input stays editable so the researcher can queue follow-up steps.
+   * `action` adds a link before Stop (e.g. Show, to scroll to a waiting approval).
    */
-  setRunning(running: boolean, status = ''): void {
+  setRunning(
+    running: boolean,
+    status = '',
+    action: { label: string; title: string; run: () => void } | null = null
+  ): void {
     this.running = running;
     this.node.classList.toggle('mate-running', running);
     this.liveRow.hidden = !running;
     this.working.textContent = running ? status : '';
+    const act = running ? action : null;
+    this.liveAction = act ? act.run : null;
+    this.actionBtn.hidden = !act;
+    if (act) {
+      this.actionBtn.textContent = act.label;
+      this.actionBtn.title = act.title;
+    }
     this.updatePlaceholder();
   }
 
@@ -400,6 +416,8 @@ export class AskLine extends Widget {
   private chipText: HTMLSpanElement;
   private chipEffort: HTMLSpanElement;
   private stopBtn: HTMLButtonElement;
+  private actionBtn: HTMLButtonElement;
+  private liveAction: (() => void) | null = null;
   private working: HTMLSpanElement;
 }
 

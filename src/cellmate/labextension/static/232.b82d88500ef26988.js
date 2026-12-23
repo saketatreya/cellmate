@@ -401,6 +401,31 @@
   border-color: var(--jp-ui-font-color3);
 }
 
+/* "Show" in the live bar: scroll to the approval or question the turn is waiting on */
+.mate-live-action {
+  flex: none;
+}
+
+.mate-live-action[hidden] {
+  display: none !important;
+}
+
+/* briefly highlight an approval bar or question that was scrolled into view */
+@media (prefers-reduced-motion: no-preference) {
+  .mate-bar.mate-flash {
+    animation: mate-flash 1.2s ease-out 1;
+  }
+}
+
+@keyframes mate-flash {
+  0% {
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--jp-warn-color1) 55%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
 /* ---- @-mention autocomplete popover ----------------------------------------- */
 
 .mate-mentions {

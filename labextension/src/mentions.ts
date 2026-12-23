@@ -53,7 +53,8 @@ export const SLASH_COMMANDS: ISlashCommand[] = [
   },
   {
     name: 'clean',
-    summary: 'Audit with check_reproducibility() and fix out-of-order or ghost-variable cells',
+    args: '[instructions]',
+    summary: 'Tidy the notebook: drop dead ends, scratch and requests, add headings, run top to bottom (one Undo)',
     immediate: true
   },
   {

@@ -28,7 +28,7 @@ from . import risk
 from . import state as proj_state
 from .agents import agy, claude_code
 from .prompts import (AGY_EXTRA, CANCELLED, CHAT_SYSTEM, CHAT_TOOL_NAMES, CHAT_TOOLS, CLAUDE_EXTRA,
-                      CLOSED, INTERRUPTED, SYSTEM, TARGET_NOTE, TOOL_NAMES, VERIFY_NOTE)
+                      CLEAN_NOTE, CLOSED, INTERRUPTED, SYSTEM, TARGET_NOTE, TOOL_NAMES, VERIFY_NOTE)
 
 log = logging.getLogger("cellmate")
 DETACHED_GRACE = 600  # keep a notebook's agents this long after its window goes away
@@ -50,6 +50,9 @@ class NotebookSession:
         self.agents: dict = {}
         self.usage: dict = {}
         self.turn = None            # {"id", "agent", "stopping"}
+        # Held while reset() closes the agents: the socket dispatches messages concurrently, and
+        # a prompt sent right after a reset (Retry, a queued request) must start a new conversation.
+        self._resetting = asyncio.Lock()
         self.calls: dict = {}       # call id -> Future of the window's tool_result
         self.created_files: set = set()
         self._reaper = None
@@ -123,6 +126,9 @@ class NotebookSession:
 
     async def run_turn(self, msg: dict):
         tid, name = msg.get("turn"), msg.get("agent") or "claude"
+        if self._resetting.locked():
+            async with self._resetting:
+                pass
         if self.turn is not None:
             return self.send({"type": "done", "turn": tid, "status": "error",
                               "error": "the agent is still working on the previous request"})
@@ -140,6 +146,8 @@ class NotebookSession:
             target = msg.get("target")
             if msg.get("verify"):
                 text += VERIFY_NOTE
+            elif msg.get("cleanup"):
+                text += CLEAN_NOTE
             elif target:
                 text += TARGET_NOTE.format(id=str(target)[:8])
             images = []
@@ -194,6 +202,10 @@ class NotebookSession:
 
     async def reset(self, agent_name: str | None = None):
         """Forget this notebook's conversation(s) while keeping cells and kernel state."""
+        async with self._resetting:
+            await self._reset(agent_name)
+
+    async def _reset(self, agent_name: str | None):
         targets = (agent_name,) if agent_name in ("claude", "agy") else ("claude", "agy")
         if self.turn and self.turn["agent"] in targets:
             await self.stop(self.turn["id"])

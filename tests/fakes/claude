@@ -66,6 +66,8 @@ def handle_prompt(prompt: str, n_images: int = 0):
         text(f"MAGIC_RESULT={r['content'][0]['text']!r}\n")
     elif "REWIND_ECHO" in request:
         text(f"REWOUND={'rewound the notebook to here' in prompt}\n"
+             f"CLEANED={'cleaned up this notebook' in prompt}\n"
+             f"CLEANUP_REQ={'Clean-up request' in prompt}\n"
              f"PRIOR={'<prior_chat_transcript' in prompt}\n"
              f"KEPT={'KEEP_ME' in prompt}\nDROPPED={'DROP_ME' in prompt}\n")
     elif "SLOW" in request:

@@ -23,6 +23,7 @@ import {
   meta,
   outputsText,
   parseVarsOutput,
+  plainCellMeta,
   setMeta,
   slugify
 } from '../lib/util.js';
@@ -219,4 +220,23 @@ test('modularization helpers: signature stubs, companion paths, /extract & /modu
   // Colon in @src/model.py:RotaryAttention stays inside activeMentionQuery!
   const symQ = activeMentionQuery('Refactor @src/model.py:Rotary', 29);
   assert.deepEqual(symQ, { mode: 'mention', start: 9, end: 29, query: 'src/model.py:Rotary' });
+});
+
+test('clean-up: plainCellMeta keeps helper folding and telemetry, drops turn bookkeeping', () => {
+  assert.equal(plainCellMeta({ role: 'agent', agent: 'claude', turn: 't1', note: true }), null);
+  assert.equal(plainCellMeta({}), null);
+  assert.deepEqual(plainCellMeta({ role: 'agent', turn: 't1', helper: true, helper_folded: false }), {
+    helper: true,
+    helper_folded: false
+  });
+  const telemetry = { duration_ms: 1200, peak_vram_gb: 3.5 };
+  assert.deepEqual(plainCellMeta({ role: 'agent', telemetry }), { telemetry });
+  assert.deepEqual(plainCellMeta({ helper_folded: true }), null);
+});
+
+test('clean-up: /clean is an immediate slash command that takes optional instructions', () => {
+  const clean = slashCandidates().find(c => c.token === 'clean');
+  assert.ok(clean && clean.immediate);
+  assert.equal(clean.label, '/clean [instructions]');
+  assert.deepEqual(parseSlashSubmission('/clean keep the EDA plots'), { cmd: 'clean', rest: 'keep the EDA plots' });
 });

@@ -7,7 +7,7 @@
  * runs execute; completed turns can be folded or cross-verified by the other
  * agent; figures/tables can be pinned into the toggleable Research Drawer.
  */
-import { InputDialog, Notification } from '@jupyterlab/apputils';
+import { Dialog, InputDialog, Notification, showDialog } from '@jupyterlab/apputils';
 import { Cell, CodeCell, MarkdownCell } from '@jupyterlab/cells';
 import { NotebookActions, NotebookPanel } from '@jupyterlab/notebook';
 import { Kernel, KernelMessage } from '@jupyterlab/services';
@@ -48,6 +48,7 @@ import {
   meta,
   outputsText,
   parseVarsOutput,
+  plainCellMeta,
   setMeta,
   slugify
 } from './util';
@@ -135,6 +136,16 @@ interface IAskOpts {
   agentOverride?: string;
   afterCellId?: string;
   verify?: boolean;
+  /** /clean: tidy the notebook in place, then drop request cells (see cleanUp). */
+  cleanup?: boolean;
+}
+
+/** Something the turn is waiting on the researcher for: an approval bar or a question. */
+interface IWait {
+  /** Status line text, e.g. "Waiting for your OK to run a cell". */
+  what: string;
+  cellId: string;
+  bar: HTMLElement;
 }
 
 interface IQueuedPrompt {
@@ -179,8 +190,16 @@ class Turn {
   executing = false;
   waiting = false;
   autoCheckpointed = false;
-  approvals = new Set<() => void>();
+  /** Open approvals and questions: cancel function -> what it is and where its bar is. */
+  approvals = new Map<() => void, IWait>();
   tools: Promise<void> = Promise.resolve();
+  /** A clean-up turn: no per-cell confirmations, no note cells, flattened when done. */
+  cleanup = false;
+  /** Clean-up: the agent's last words, shown in the closing toast instead of a note cell. */
+  summary = '';
+  /** Clean-up: puts back the exact notebook from before it. */
+  undoCleanup: (() => void) | null = null;
+  cellsBefore = 0;
 }
 
 function secs(ms: number): string {
@@ -560,6 +579,65 @@ export class NotebookAgent implements IDrawerNotebook {
     this.scrollTo(cell);
   }
 
+  /**
+   * Make a cell visible: expand the collapsed turn it's hidden in, and unfold it if it's a
+   * folded helper (so its code, or a diff in it, can be read before approving).
+   */
+  private revealCell(cell: Cell): void {
+    if (cell.hasClass('mate-folded-cell')) {
+      const turn = meta(cell).turn;
+      const req = this.nb.widgets.find(w => meta(w).role === 'prompt' && meta(w).turn === turn && meta(w).folded);
+      if (req) {
+        this.toggleFold(req);
+      }
+    }
+    if (cell.model.type === 'code' && meta(cell).helper && meta(cell).helper_folded !== false) {
+      setMeta(cell, { helper_folded: false });
+      this.renderHelperStub(cell as CodeCell);
+    }
+  }
+
+  /**
+   * Bring an approval bar or question into view, even if its cell is far up the notebook
+   * (windowed out of the DOM) or hidden in a collapsed turn. Doesn't move the active cell.
+   */
+  private revealWait(cell: Cell, bar: HTMLElement, focus = false): void {
+    this.revealCell(cell);
+    const i = this.nb.widgets.indexOf(cell);
+    const settle = () =>
+      requestAnimationFrame(() => {
+        if (bar.isConnected) {
+          bar.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+          if (focus) {
+            (bar.querySelector('button') as HTMLButtonElement | null)?.focus({ preventScroll: true });
+          }
+          bar.classList.remove('mate-flash');
+          void bar.offsetWidth;
+          bar.classList.add('mate-flash');
+        }
+      });
+    if (i >= 0) {
+      void this.nb.scrollToItem(i, 'center').then(settle, settle);
+    } else {
+      settle();
+    }
+  }
+
+  private currentWait(t: Turn): IWait | null {
+    const all = [...t.approvals.values()];
+    return all.length ? all[all.length - 1] : null;
+  }
+
+  /** "Show": scroll to what the running turn is waiting for. */
+  showWaiting(): void {
+    const t = this.turn;
+    const w = t && this.currentWait(t);
+    const cell = w && this.cellById(w.cellId);
+    if (w && cell) {
+      this.revealWait(cell, w.bar, true);
+    }
+  }
+
   /** Back to the notebook in command mode (Escape, or ArrowUp from an empty line). */
   private toNotebook(index?: number): void {
     if (index !== undefined) {
@@ -742,7 +820,7 @@ export class NotebookAgent implements IDrawerNotebook {
     this.setNbMeta({ sessions: undefined });
     this.ranSince.clear();
     this.restarted = false;
-    this.rewound = false;
+    this.rewound = '';
     Notification.info('Started a new conversation. Cells and kernel variables are unchanged.', { autoClose: 4000 });
   }
 
@@ -940,6 +1018,10 @@ export class NotebookAgent implements IDrawerNotebook {
       this.startModularizeDriver(rest || undefined);
       return true;
     }
+    if (cmd === 'clean') {
+      this.cleanUp(rest || undefined);
+      return true;
+    }
     if (cmd === 'drawer') {
       this.hooks.toggleDrawer?.();
       return true;
@@ -979,14 +1061,6 @@ export class NotebookAgent implements IDrawerNotebook {
           ? `Peer-review this notebook (${rest}): verify shapes, leakage, NaNs, eval/seeds, and equations via peek().`
           : 'Peer-review the analysis in this notebook: verify shapes, leakage, NaNs, eval/seeds, and assumptions via peek().',
         opts: { agentOverride: rev.id, verify: true }
-      };
-    }
-    if (cmd === 'clean') {
-      return {
-        text:
-          'Call check_reproducibility() on this notebook and fix any ghost variables, out-of-order cells, ' +
-          'stale edits, or missing random seeds so it runs cleanly top to bottom.' +
-          (rest ? ` Additional instructions: ${rest}` : '')
       };
     }
     if (cmd === 'distill') {
@@ -1088,6 +1162,7 @@ export class NotebookAgent implements IDrawerNotebook {
     const c = this.choice(opts.agentOverride);
     const tid = UUID.uuid4().slice(0, 8);
     let target = opts.target ?? null;
+    const cleanupSnap = opts.cleanup ? this.undoSnapshot('Before clean up') : null;
     const images =
       opts.images && opts.images.length
         ? opts.images
@@ -1145,6 +1220,13 @@ export class NotebookAgent implements IDrawerNotebook {
       this.history.push(text);
     }
     const t = new Turn(tid, c.agent, text, target, prompt ? prompt.model.id : null, images, !!opts.verify);
+    if (opts.cleanup) {
+      t.cleanup = true;
+      t.autoCheckpointed = true;
+      t.cellsBefore = this.contentCellCount(prompt?.model.id);
+      // snapshot before the request cell was added, so Undo leaves no trace of the clean-up
+      t.undoCleanup = cleanupSnap;
+    }
     this.turn = t;
     this.closeInline(false);
     this.setTabBadge('working');
@@ -1166,7 +1248,7 @@ export class NotebookAgent implements IDrawerNotebook {
     }
     this.ranSince.clear();
     this.restarted = false;
-    this.rewound = false;
+    this.rewound = '';
     const known = modelOf(this.conn.agents, c);
     const effort = !known || (known.efforts || []).includes(c.effort) ? c.effort : '';
     const ok = this.conn.send({
@@ -1180,7 +1262,8 @@ export class NotebookAgent implements IDrawerNotebook {
       images,
       context,
       target: target ?? undefined,
-      verify: opts.verify || undefined
+      verify: opts.verify || undefined,
+      cleanup: opts.cleanup || undefined
     });
     if (!ok) {
       this.finish({ type: 'done', turn: tid, status: 'error', error: 'not connected to the notebook server' });
@@ -1204,7 +1287,8 @@ export class NotebookAgent implements IDrawerNotebook {
     const ctx: any = {
       kernel: sc.kernelDisplayName,
       restarted: this.restarted,
-      rewound: this.rewound || undefined,
+      rewound: this.rewound === 'rewound' || undefined,
+      cleaned: this.rewound === 'cleaned' || undefined,
       forked_from: this.nbMeta().forked_from
     };
     if (this.staleCells.size) {
@@ -1450,6 +1534,10 @@ export class NotebookAgent implements IDrawerNotebook {
     if (this.hasUndoableChanges(m)) {
       this.undo(cell, true);
     }
+    if (m.sent !== undefined) {
+      // re-asking an edited request: the old answer is gone, so the agent forgets it too
+      this.purgeAgentContext();
+    }
     void this.ask(cell.model.sharedModel.getSource().trim(), {
       fromCell: cell,
       target: m.target,
@@ -1497,6 +1585,10 @@ export class NotebookAgent implements IDrawerNotebook {
   }
 
   private addText(t: Turn, text: string): void {
+    if (t.cleanup) {
+      t.noteText += text;
+      return;
+    }
     if (!t.promptId) {
       t.pending += text;
       return;
@@ -1537,6 +1629,13 @@ export class NotebookAgent implements IDrawerNotebook {
   }
 
   private closeNote(t: Turn): void {
+    if (t.cleanup) {
+      if (t.noteText.trim()) {
+        t.summary = t.noteText.trim();
+      }
+      t.noteText = '';
+      return;
+    }
     if (t.noteTimer !== null) {
       window.clearTimeout(t.noteTimer);
       t.noteTimer = null;
@@ -1768,7 +1867,7 @@ export class NotebookAgent implements IDrawerNotebook {
       this.saveCheckpoint(`Before: ${t.text.slice(0, 36)}`, 'auto');
     }
     const needs = this.needsOk(risks);
-    const review = (!mine && this.settings().askBefore.editMyCells !== false) || needs.length > 0;
+    const review = (!mine && !t.cleanup && this.settings().askBefore.editMyCells !== false) || needs.length > 0;
     const firstEdit = !mine && !(cid in t.edits);
     if (firstEdit) {
       t.edits[cid] = before;
@@ -1779,6 +1878,8 @@ export class NotebookAgent implements IDrawerNotebook {
     }
     cell.model.sharedModel.setSource(code);
     if (review) {
+      // the diff must be visible: open a collapsed turn or folded helper that hides this cell
+      this.revealCell(cell);
       if (cell.model.type === 'markdown') {
         (cell as MarkdownCell).rendered = false;
         await new Promise(r => requestAnimationFrame(() => r(undefined)));
@@ -1857,11 +1958,11 @@ export class NotebookAgent implements IDrawerNotebook {
         this.saveCheckpoint(`Before: ${t.text.slice(0, 36)}`, 'auto');
       }
       this.ensureRequest(t);
-      if (this.settings().askBefore.editMyCells !== false) {
+      if (!t.cleanup && this.settings().askBefore.editMyCells !== false) {
         const who = agentLabel(this.conn.agents, t.agent);
         const bar = el('div', 'mate-bar mate-bar-review');
         bar.append(el('span', 'mate-bar-text', `${who} wants to delete this cell.`));
-        const d = await this.decide(t, cell, 'header', bar, 'Delete cell', 'Keep');
+        const d = await this.decide(t, cell, 'header', bar, 'Delete cell', 'Keep', 'Waiting for your OK to delete a cell');
         if (!d.ok) {
           return { status: 'declined', note: d.reason || 'they kept the cell' };
         }
@@ -1962,7 +2063,7 @@ export class NotebookAgent implements IDrawerNotebook {
         resolve(res);
       };
       const cancel = () => done({ status: 'failed', note: 'Not answered: the researcher stopped the turn.' });
-      t.approvals.add(cancel);
+      t.approvals.set(cancel, { what: 'Waiting for your answer', cellId: hostCell.model.id, bar });
       t.waiting = true;
       hostCell.addClass('mate-waiting');
       this.setTabBadge('waiting');
@@ -2051,7 +2152,7 @@ export class NotebookAgent implements IDrawerNotebook {
         host.append(bar);
       }
       this.renderLive();
-      this.scrollTo(hostCell);
+      this.revealWait(hostCell, bar);
     });
   }
 
@@ -2101,7 +2202,8 @@ export class NotebookAgent implements IDrawerNotebook {
     where: 'header' | 'footer',
     bar: HTMLElement,
     yes: string,
-    no: string
+    no: string,
+    what: string
   ): Promise<IDecision> {
     await cell.ready;
     return new Promise(resolve => {
@@ -2135,7 +2237,7 @@ export class NotebookAgent implements IDrawerNotebook {
         resolve(d);
       };
       const cancel = () => done({ ok: false, reason: 'the researcher stopped the turn' });
-      t.approvals.add(cancel);
+      t.approvals.set(cancel, { what, cellId: cell.model.id, bar });
       t.waiting = true;
       cell.addClass('mate-waiting');
       this.setTabBadge('waiting');
@@ -2157,7 +2259,7 @@ export class NotebookAgent implements IDrawerNotebook {
         host.append(bar);
       }
       this.renderLive();
-      this.scrollTo(cell);
+      this.revealWait(cell, bar);
     });
   }
 
@@ -2165,7 +2267,7 @@ export class NotebookAgent implements IDrawerNotebook {
     const bar = el('div', 'mate-bar mate-bar-wait');
     const why = risks.map(r => `${RISK[r.kind] || r.kind} (${r.detail})`).join('; ');
     bar.append(el('span', 'mate-bar-text', `Runs only with your OK: it ${why}. You can edit the code first.`));
-    return this.decide(t, cell, 'footer', bar, 'Run', 'Skip');
+    return this.decide(t, cell, 'footer', bar, 'Run', 'Skip', 'Waiting for your OK to run a cell');
   }
 
   private approveEdit(
@@ -2196,7 +2298,15 @@ export class NotebookAgent implements IDrawerNotebook {
     }
     t.explanation = '';
     const runs = run && cell.model.type === 'code';
-    return this.decide(t, cell, 'header', bar, runs ? 'Accept and run' : 'Accept', 'Reject');
+    return this.decide(
+      t,
+      cell,
+      'header',
+      bar,
+      runs ? 'Accept and run' : 'Accept',
+      'Reject',
+      risks.length ? 'Waiting for your OK on a change' : 'Waiting for you to review a change'
+    );
   }
 
   // ---- stop, finish, undo, verify ----------------------------------------------
@@ -2207,7 +2317,7 @@ export class NotebookAgent implements IDrawerNotebook {
       return;
     }
     t.stopping = true;
-    for (const cancel of [...t.approvals]) {
+    for (const cancel of [...t.approvals.keys()]) {
       cancel();
     }
     if (t.executing) {
@@ -2232,7 +2342,7 @@ export class NotebookAgent implements IDrawerNotebook {
       return;
     }
     this.closeNote(t);
-    for (const cancel of [...t.approvals]) {
+    for (const cancel of [...t.approvals.keys()]) {
       cancel();
     }
     if (t.pending.trim()) {
@@ -2289,7 +2399,9 @@ export class NotebookAgent implements IDrawerNotebook {
     }
     this.askLine.setRunning(false);
     const who = agentLabel(this.conn.agents, t.agent);
-    if (m.status === 'error') {
+    if (t.cleanup) {
+      this.finishCleanup(t, m);
+    } else if (m.status === 'error') {
       Notification.error(`${who} stopped: ${m.error}`, { autoClose: 12000 });
     } else if (m.note) {
       Notification.warning(`${who}: ${m.note}`, { autoClose: 8000 });
@@ -2298,7 +2410,7 @@ export class NotebookAgent implements IDrawerNotebook {
     }
     this.decorateAll();
     this.onChanged();
-    if (prompt && m.status === 'ok') {
+    if (prompt && m.status === 'ok' && !t.cleanup) {
       this.offerRename(meta(prompt).sent || '');
     }
 
@@ -2457,10 +2569,10 @@ export class NotebookAgent implements IDrawerNotebook {
     this.onChanged();
   }
 
-  private purgeAgentContext(): void {
+  private purgeAgentContext(why: 'rewound' | 'cleaned' = 'rewound'): void {
     this.conn.send({ type: 'reset', nb: this.nbid });
     this.setNbMeta({ sessions: undefined });
-    this.rewound = true;
+    this.rewound = why;
   }
 
   /**
@@ -2794,6 +2906,8 @@ export class NotebookAgent implements IDrawerNotebook {
     const m = meta(prompt);
     const text = m.sent || prompt.model.sharedModel.getSource().trim();
     this.undo(prompt, true);
+    // like Undo: the first attempt leaves the conversation, so it can't steer the retry
+    this.purgeAgentContext();
     void this.ask(text, {
       fromCell: prompt,
       target: m.target,
@@ -2844,8 +2958,114 @@ export class NotebookAgent implements IDrawerNotebook {
     });
   }
 
+  /**
+   * /clean: the agent tidies the notebook in place (dead ends, scratch, setup cell, headings,
+   * top-to-bottom order) without confirming each cell. When it finishes, the request cells are
+   * removed so the notebook reads as a document, and the agent starts a fresh context. One Undo
+   * puts back the notebook exactly as it was.
+   */
+  cleanUp(extra?: string): void {
+    const hasCode = this.nb.widgets.some(
+      w => w.model.type === 'code' && w.model.sharedModel.getSource().trim()
+    );
+    if (!hasCode) {
+      Notification.info('Nothing to clean up yet: this notebook has no code.', { autoClose: 3500 });
+      return;
+    }
+    void this.ask(extra ? `Clean up this notebook. ${extra}` : 'Clean up this notebook.', { cleanup: true });
+  }
+
+  /** Code and markdown cells that aren't requests or blank (optionally ignoring one cell). */
+  private contentCellCount(except?: string): number {
+    return this.nb.widgets.filter(
+      w => w.model.id !== except && meta(w).role !== 'prompt' && !this.isBlank(w)
+    ).length;
+  }
+
+  private finishCleanup(t: Turn, m: Msg): void {
+    const undo = t.undoCleanup;
+    if (m.status !== 'ok') {
+      const who = agentLabel(this.conn.agents, t.agent);
+      const why = m.status === 'error' ? `${who} stopped: ${m.error}` : 'Clean-up stopped';
+      Notification.warning(`${why}. The notebook is only partly cleaned up.`, {
+        autoClose: false,
+        actions: undo ? [{ label: 'Undo clean-up', callback: undo }] : []
+      });
+      return;
+    }
+    this.flattenTurns();
+    this.purgeAgentContext('cleaned');
+    const after = this.contentCellCount();
+    const head = `Cleaned up: ${t.cellsBefore} → ${after} cells.`;
+    const summary = t.summary.trim();
+    const actions: { label: string; callback: (e: MouseEvent) => void }[] = [];
+    if (summary) {
+      // toasts cut messages at 140 characters: show the agent's whole summary on request
+      actions.push({
+        label: 'What changed',
+        callback: e => {
+          e.preventDefault();
+          const body = el('div', 'mate-cleanup-summary', `${head}\n\n${summary}`);
+          body.style.whiteSpace = 'pre-wrap';
+          void showDialog({ title: 'Clean-up', body: new Widget({ node: body }), buttons: [Dialog.okButton({ label: 'Close' })] });
+        }
+      });
+    }
+    actions.push({ label: 'Restart & Run all', callback: () => void this.restartAndRunRemaining() });
+    if (undo) {
+      actions.push({ label: 'Undo', callback: undo });
+    }
+    const message = summary ? `${head} ${summary.replace(/\s+/g, ' ')}` : head;
+    Notification.success(message, { autoClose: false, actions });
+  }
+
+  /**
+   * Make the notebook a plain document: remove every request cell and blank cell, and strip
+   * turn bookkeeping and agent attribution from the rest (helper folding and telemetry stay).
+   */
+  private flattenTurns(): void {
+    const sm = this.nb.model!.sharedModel;
+    this.suppressTurnCascade = true;
+    try {
+      const drop: number[] = [];
+      this.nb.widgets.forEach((w, i) => {
+        const m = meta(w);
+        const empty =
+          !w.model.sharedModel.getSource().trim() &&
+          (w.model.type !== 'code' || (w as CodeCell).model.outputs.length === 0);
+        if (m.role === 'prompt' || empty) {
+          drop.push(i);
+          return;
+        }
+        if (w.model.getMetadata(KEY) === undefined) {
+          return;
+        }
+        const kept = plainCellMeta(m);
+        if (kept) {
+          w.model.setMetadata(KEY, kept);
+        } else {
+          w.model.deleteMetadata(KEY);
+        }
+      });
+      sm.transact(() => {
+        if (drop.length >= sm.cells.length) {
+          sm.insertCell(sm.cells.length, { cell_type: 'code', source: '' });
+        }
+        for (const i of drop.reverse()) {
+          sm.deleteCell(i);
+        }
+      });
+      this.nb.activeCellIndex = Math.min(this.nb.activeCellIndex, Math.max(0, this.nb.widgets.length - 1));
+    } finally {
+      this.suppressTurnCascade = false;
+    }
+    this.changed.clear();
+    this.lastActivity.clear();
+    this.knownPromptTurns.clear();
+  }
+
   fixReproducibility(): void {
-    this.saveCheckpoint('Before /clean reproducibility fix', 'auto');
+    this.saveCheckpoint('Before reproducibility fix', 'auto');
     void this.ask(
       'Call check_reproducibility() and fix the reported reproducibility and hidden-state issues so this notebook runs cleanly top to bottom.'
     );
@@ -3233,7 +3453,15 @@ export class NotebookAgent implements IDrawerNotebook {
     }
     bar.append(pre);
 
-    const d = await this.decide(t, hostCell, 'footer', bar, 'Accept module edit', 'Reject');
+    const d = await this.decide(
+      t,
+      hostCell,
+      'footer',
+      bar,
+      'Accept module edit',
+      'Reject',
+      `Waiting for you to review ${args.path}`
+    );
     if (!d.ok) {
       return { status: 'declined', note: d.reason || 'they rejected the module edit' };
     }
@@ -3923,7 +4151,7 @@ finally:
     if (t.stopping) {
       what = 'Stopping';
     } else if (t.waiting) {
-      what = 'Waiting for your answer';
+      what = this.currentWait(t)?.what ?? 'Waiting for you';
     } else if (t.executing) {
       what = t.live.startsWith('Looking at') ? t.live : 'Running a cell';
     } else if (t.live) {
@@ -3943,7 +4171,11 @@ finally:
     }
     const [what, time] = this.liveStatus(t);
     const who = agentLabel(this.conn.agents, t.agent);
-    this.askLine.setRunning(true, `${who}: ${what}${time ? `  ${time}` : ''}`);
+    this.askLine.setRunning(
+      true,
+      `${who}: ${what}${time ? `  ${time}` : ''}`,
+      t.waiting ? { label: 'Show', title: 'Scroll to what is waiting for you', run: () => this.showWaiting() } : null
+    );
     if (t.promptId) {
       const p = this.cellById(t.promptId);
       if (p) {
@@ -4015,6 +4247,9 @@ finally:
     if (t) {
       const [what, time] = this.liveStatus(t);
       line.append(el('span', 'mate-meta-text', `${who}: ${what}`), el('span', 'mate-elapsed', time));
+      if (t.waiting) {
+        button('Show', 'Scroll to what is waiting for you', () => this.showWaiting(), 'mate-link mate-link-strong');
+      }
       button('Stop', 'Stop the agent and interrupt its running cell', () => this.stop());
     } else if (state === 'draft') {
       line.append(el('span', 'mate-meta-text', `A request for ${who}, not sent yet.`));
@@ -4392,7 +4627,8 @@ finally:
   private latestAudit: IAuditReport | null = null;
   private ranSince = new Set<string>();
   private restarted = false;
-  private rewound = false;
+  /** Why the agent's conversation was reset since its last turn, for the next turn's context. */
+  private rewound: '' | 'rewound' | 'cleaned' = '';
   private suppressTurnCascade = false;
   private knownPromptTurns = new Map<string, { turn: string; modules?: IModuleEditRecord[] }>();
   private decoratePending = false;

@@ -256,4 +256,33 @@ silent row drops, `model.eval()` / `torch.no_grad()` / device consistency, seed 
 to any equation or spec. Do not add new code cells unless asked to fix an issue: write one concise, \
 evidence-backed markdown verdict stating what you checked with `peek` and any concrete defects or risks.)"""
 
+CLEAN_NOTE = """
+
+(Clean-up request: tidy this notebook in place so it reads as a clear, self-contained analysis \
+that runs top to bottom on a fresh kernel. You won't be asked to confirm each deletion or edit \
+this time: the researcher can undo the whole clean-up in one click.
+
+Start with read_notebook. Then:
+- Remove dead ends: failed or abandoned attempts, cells that errored and were fixed later, and \
+versions superseded by a later cell. Remove scratch the story doesn't need (quick looks like \
+df.head(), .shape or printing a value; duplicates; empty cells) and notes that narrate debugging \
+or are out of date.
+- Merge cells that belong to one logical step. Gather imports, constants and random seeds into \
+one setup cell near the top (edit the first code cell rather than adding one at the bottom).
+- Order cells so they run top to bottom: move_cell, and edit_cell to fix references. When you \
+only change comments, names or layout in a slow cell (training, large downloads), pass \
+run=false. Finish with check_reproducibility() and fix what it reports.
+- Add a title and a short intro (the question and the data), section headings, and a line \
+under each key result saying what it shows; tighten wordy notes. Use insert_markdown with \
+after_cell_id to put them in place.
+- Keep every result that matters (final figures, tables and metrics, and the cells they \
+depend on) and the findings and caveats in the notes. Don't change what is computed, don't add \
+new analysis, and don't touch .py files.
+
+The researcher's request cells are removed automatically when you finish, so don't delete \
+them; read them to understand what each part was for and carry anything worth keeping into a \
+heading or note. Text you write outside tool calls is NOT added to the notebook this time: end \
+with one to three short sentences on what you removed and reorganized, which the researcher sees \
+after the clean-up.)"""
+
 CLOSED = "Not run: the notebook was closed."

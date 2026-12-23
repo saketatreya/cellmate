@@ -211,6 +211,25 @@ export function setMeta(c: Cell, patch: Partial<ICCMeta>): void {
   c.model.setMetadata(KEY, next);
 }
 
+/**
+ * What a cell keeps of its cellmate metadata once a clean-up turns the notebook into a plain
+ * document: helper folding and run telemetry, but no request/turn bookkeeping or agent
+ * attribution. Returns null when nothing is left, so the key can be dropped.
+ */
+export function plainCellMeta(m: ICCMeta): ICCMeta | null {
+  const kept: ICCMeta = {};
+  if (m.helper) {
+    kept.helper = true;
+    if (m.helper_folded !== undefined) {
+      kept.helper_folded = m.helper_folded;
+    }
+  }
+  if (m.telemetry) {
+    kept.telemetry = m.telemetry;
+  }
+  return Object.keys(kept).length ? kept : null;
+}
+
 export function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
   cls = '',

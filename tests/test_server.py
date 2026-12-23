@@ -806,7 +806,28 @@ def test_rewind_purges_agent_context_in_chat_and_notebook(server):
             else:
                 assert m["status"] == "ok", m
                 break
-        assert "REWOUND=True" in reply
+        assert "REWOUND=True" in reply and "CLEANED=False" in reply and "CLEANUP_REQ=False" in reply
+
+        async def nb_turn(nb, turn, **extra):
+            ws.write_message(json.dumps({"type": "prompt", "nb": nb, "turn": turn, "agent": "claude",
+                                         "text": "REWIND_ECHO notebook", **extra}))
+            out = ""
+            while True:
+                m = await until(lambda m: m.get("nb") == nb and m.get("type") in ("text", "done"))
+                if m["type"] == "text":
+                    out += m["text"]
+                else:
+                    assert m["status"] == "ok", m
+                    return out
+
+        # /clean: the clean-up instructions ride along with the request...
+        ws.write_message(json.dumps({"type": "attach", "nb": "nbCl", "path": "cl.ipynb", "sessions": {}}))
+        reply = await nb_turn("nbCl", "t1", cleanup=True)
+        assert "CLEANUP_REQ=True" in reply and "CLEANED=False" in reply
+        # ...and afterwards the fresh conversation is told the notebook was cleaned up.
+        ws.write_message(json.dumps({"type": "reset", "nb": "nbCl"}))
+        reply = await nb_turn("nbCl", "t2", context={"cleaned": True})
+        assert "CLEANED=True" in reply and "REWOUND=False" in reply and "CLEANUP_REQ=False" in reply
         ws.close()
 
     asyncio.run(flow())

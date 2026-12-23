@@ -338,6 +338,12 @@ def context_block(ctx: dict, *, path: str, kernel_cwd: str, root: str, first_tur
                      "context, and this is a fresh conversation. The cells now in the notebook are the "
                      "record. Variables made only by deleted cells may linger in the kernel until it "
                      "restarts; don't build on them.")
+    elif first_turn and ctx.get("cleaned"):
+        parts.append("The researcher cleaned up this notebook: dead ends, scratch cells and their "
+                     "requests were removed and the rest reorganized, and this is a fresh "
+                     "conversation. The cells now in the notebook are the record. Variables made "
+                     "only by removed cells may linger in the kernel until it restarts; don't build "
+                     "on them.")
     if ctx.get("restarted"):
         parts.append("The kernel was restarted since your last turn: variables from before are "
                      "gone (cells are still in the notebook; re-run what you need).")

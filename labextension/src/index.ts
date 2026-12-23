@@ -9,6 +9,7 @@
  * inspect the active notebook read-only without adding cells.
  */
 import { ILabShell, JupyterFrontEnd, JupyterFrontEndPlugin } from '@jupyterlab/application';
+import { ICommandPalette } from '@jupyterlab/apputils';
 import { INotebookTracker, NotebookPanel } from '@jupyterlab/notebook';
 import { IRenderMimeRegistry } from '@jupyterlab/rendermime';
 import { ISettingRegistry } from '@jupyterlab/settingregistry';
@@ -27,14 +28,15 @@ const plugin: JupyterFrontEndPlugin<void> = {
   description: 'Claude Code and Antigravity research agents that work in your notebooks.',
   autoStart: true,
   requires: [INotebookTracker],
-  optional: [ISettingRegistry, IStatusBar, ILabShell, IRenderMimeRegistry],
+  optional: [ISettingRegistry, IStatusBar, ILabShell, IRenderMimeRegistry, ICommandPalette],
   activate: (
     app: JupyterFrontEnd,
     tracker: INotebookTracker,
     registry: ISettingRegistry | null,
     statusBar: IStatusBar | null,
     labShell: ILabShell | null,
-    rendermime: IRenderMimeRegistry | null
+    rendermime: IRenderMimeRegistry | null,
+    palette: ICommandPalette | null
   ) => {
     let settings: ISettings = { ...DEFAULT_SETTINGS };
     if (registry) {
@@ -289,6 +291,11 @@ const plugin: JupyterFrontEndPlugin<void> = {
       execute: () => current()?.rewindToActive(),
       isEnabled: () => !!current() && !current()?.running
     });
+    app.commands.addCommand('cellmate:clean-up', {
+      label: 'Clean up notebook (remove dead ends, tidy, keep results)',
+      execute: () => current()?.cleanUp(),
+      isEnabled: () => !!current() && !current()?.running
+    });
     app.commands.addCommand('cellmate:audit', {
       label: 'Check notebook reproducibility',
       execute: () => {
@@ -346,6 +353,26 @@ const plugin: JupyterFrontEndPlugin<void> = {
       },
       isEnabled: () => !!chatPanel
     });
+
+    if (palette) {
+      for (const command of [
+        'cellmate:ask',
+        'cellmate:to-prompt',
+        'cellmate:focus',
+        'cellmate:stop',
+        'cellmate:reset',
+        'cellmate:fork',
+        'cellmate:checkpoint',
+        'cellmate:extract',
+        'cellmate:rewind',
+        'cellmate:clean-up',
+        'cellmate:audit',
+        'cellmate:drawer',
+        'cellmate:chat'
+      ]) {
+        palette.addItem({ command, category: 'Cellmate' });
+      }
+    }
 
     // Ensure Ctrl/Cmd+Shift+L (Drawer) and Ctrl/Cmd+Shift+I (Chat) work even when
     // focus is inside AskLine, ResearchDrawer, or ChatPanel (which set data-lm-suppress-shortcuts).
