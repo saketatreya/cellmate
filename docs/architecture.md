@@ -136,9 +136,9 @@ sequenceDiagram
 
 Step by step:
 
-1. **The browser builds context** (`NotebookAgent.gatherContext`). It gets the kernel's variables by running `VARS_CODE` silently, when the kernel is idle. It adds stale cells, cells you ran since the last turn, attached cells, an outline of every cell, and flags (`restarted`, `rewound`, `forked_from`).
+1. **The browser builds context** (`NotebookAgent.gatherContext`). It gets the kernel's variables by running `VARS_CODE` silently, when the kernel is idle. It adds stale cells, cells you ran since the last turn, attached cells, an outline of every cell, and flags (`restarted`, `rewound`, `cleaned`, `forked_from`).
 2. **`prompt`** goes over the WebSocket. `Hub.dispatch` routes it to the notebook's `NotebookSession.run_turn`. Only one turn per session runs at a time; the browser queues the rest.
-3. **`run_turn`** gets or starts the agent (one adapter per agent per session). It calls `outputs.context_block()`, which adds the server-side parts: lab notes and the outline on the first turn, `@notebook` digests, `@file.py:Symbol` sources, and the rewound/restarted notes. It appends `TARGET_NOTE` or `VERIFY_NOTE` where needed, keeps up to 6 allowed images, and calls `agent.turn(text, model, effort, images, emit)`.
+3. **`run_turn`** gets or starts the agent (one adapter per agent per session). It calls `outputs.context_block()`, which adds the server-side parts: lab notes and the outline on the first turn, `@notebook` digests, `@file.py:Symbol` sources, and the rewound/cleaned/restarted notes. It appends `TARGET_NOTE`, `VERIFY_NOTE` or `CLEAN_NOTE` where needed, keeps up to 6 allowed images, and calls `agent.turn(text, model, effort, images, emit)`.
 4. **The adapter** writes the message to the CLI and converts the CLI's output into the [common event set](#agent-adapters). `_on_event` forwards each event to the window, tagged with `turn`, `agent` and `nb`. The browser turns `text` into note cells, `break` (a tool call is starting) ends the current note, `thought` feeds the status line and **N steps**, and `activity` adds a step.
 5. **Tool calls** arrive at the MCP endpoint as `tools/call`, with the session's token in the URL. `NotebookSession.call_tool`:
    - validates the arguments;
@@ -169,9 +169,9 @@ One WebSocket per JupyterLab window, at `/cellmate/ws`, authenticated like any J
 | `attach` | `nb, path, sessions` | Create or re-attach the notebook's session. If saved session ids are already in use by another open notebook, they're dropped and a `notice` is sent. |
 | `detach` | `nb` | Close the session (panel closed). |
 | `path` | `nb, path` | The notebook was renamed. |
-| `prompt` | `nb, turn, text, agent, model?, effort?, images?, context, target?, verify?` | Run a turn. |
+| `prompt` | `nb, turn, text, agent, model?, effort?, images?, context, target?, verify?, cleanup?` | Run a turn. `cleanup` adds the clean-up instructions. |
 | `stop` | `nb, turn` | Stop it. |
-| `reset` | `nb, agent?` | Close the agent(s) and forget their session ids. With no `agent`, both are reset and the agent's created-files list is cleared too. |
+| `reset` | `nb, agent?` | Close the agent(s) and forget their session ids. With no `agent`, both are reset and the agent's created-files list is cleared too. A `prompt` that arrives meanwhile waits for it to finish. |
 | `tool_result` | `nb, call, status, …` | Answer to a `tool` message. |
 | `warm` | `nb, agent` | Start an agent early (Antigravity takes a few seconds, and its model list comes with the session). |
 | `files` | | List project files for `@` mentions (`git ls-files`, else a directory walk). |
@@ -296,6 +296,7 @@ stop(); close(); alive(); session_id
 - **The ask line and the inline ask line** (`askline.ts`), with the request queue, image attachments, history and `@`/`/` autocomplete (`mentions.ts`).
 - **Turns:** a `Turn` object tracks `created`, `edits`, `deleted`, `moved`, `modules`, approvals, activity and the text of the note currently being written. At `done` it is written into the request cell's metadata.
 - **Tool execution** (`runTool`): insertion position (`cursorId`), approval bars, in-editor merge diffs (`mergediff.ts`, CodeMirror's unified merge view), choice chips, and kernel execution through `CodeCell.execute` (for `run_cell`/`edit_cell`) or a silent `requestExecute` (for `peek`).
+- **Waiting on the researcher:** each open approval bar or question is recorded on the turn (`Turn.approvals`: cancel function → status text, cell id, bar). The live status line and the request footer show the latest one's text ("Waiting for your OK to run a cell", "…review a change", "…your answer") with a **Show** link. `revealWait()` expands a collapsed turn or folded helper that hides the cell, scrolls with `Notebook.scrollToItem` (which works when the cell is windowed out of the DOM, and doesn't move the active cell), then scrolls the bar itself into view. Stopping the turn calls every cancel function.
 - **Context gathering**, the variable listing (`VARS_CODE` in `util.ts`), telemetry, desktop notifications and tab badges.
 
 The Drawer (`drawer.ts`), Research Chat (`chat.ts`), inspector (`inspector.ts`), figure comparator (`comparator.ts`), selection/crop-to-ask (`selection.ts`) and usage popover (`usage.ts`) are separate widgets that talk to the active `NotebookAgent` and the `Connection`.
@@ -309,10 +310,12 @@ The Drawer (`drawer.ts`), Research Chat (`chat.ts`), inspector (`inspector.ts`),
 
 - before a turn's first edit, delete or move of your cells (`Before: <request>`);
 - before the doctor's **Fix with agent** and before Extract to .py;
+- before a `/clean` turn starts (`Before clean up`);
 - before every delete and rewind;
 - before a toast's **Undo** puts the notebook back (`Before undo`);
 - on the server before a restore (`Before restore`). Restoring rebuilds the cell list inside one guarded operation: a temporary guard cell keeps the Yjs cell list from ever being empty.
-- **Context reset:** the CLIs can't truncate a conversation, so going back means starting a new one. `purgeAgentContext()` sends `reset` (both agents' processes are closed and their session ids forgotten), clears `sessions` in the notebook metadata, and sets a `rewound` flag. The next turn's context carries `rewound: true`, and `context_block` adds the note that the notebook was rewound. The agent then grounds itself on the outline of the remaining cells, like any first turn. Undo, Retry, Delete, Rewind, `/rewind`, checkpoint restore, and deleting a request cell by hand all call it.
+- **Context reset:** the CLIs can't truncate a conversation, so going back means starting a new one. `purgeAgentContext()` sends `reset` (both agents' processes are closed and their session ids forgotten), clears `sessions` in the notebook metadata, and records why (`rewound`, or `cleaned` after `/clean`). The next turn's context carries that flag, and `context_block` adds the matching note. The agent then grounds itself on the outline of the remaining cells, like any first turn. Undo, Retry, Delete, Rewind, `/rewind`, checkpoint restore, deleting a request cell by hand, and a finished `/clean` all call it. The server handles socket messages concurrently, so `NotebookSession.reset()` holds a lock while it closes the agents, and `run_turn` waits for it. That way a prompt sent right after a reset (Retry, or a queued request) can't land on the old conversation.
+- **Clean-up** (`/clean`) is a turn with `cleanup: true`. Before it starts, the browser keeps the notebook's JSON for the toast's Undo and saves a checkpoint. During the turn, `toolEditCell` and `toolDeleteCell` skip the per-cell review (risky code still asks), and the agent's text is collected for the toast instead of becoming note cells. When it ends `ok`, `flattenTurns()` deletes every request cell and blank cell in one transaction (with `suppressTurnCascade`, so no orphan-cleanup offer appears), and `plainCellMeta()` strips everything but `helper`, `helper_folded` and `telemetry` from the remaining cells' metadata. Then `purgeAgentContext('cleaned')` runs.
 - **Deleting a request cell by hand** is detected in `onCellsModelChanged`. It doesn't cascade: the turn's answer cells stay, and a toast offers to delete them (after its own checkpoint).
 
 ---

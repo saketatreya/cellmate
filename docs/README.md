@@ -9,7 +9,7 @@ These pages go from installing it to how it works inside.
 | Page | Read it when… |
 |---|---|
 | [Getting started](getting-started.md) | You're installing cellmate and want a guided first session. |
-| [User manual](usage.md) | You want a tour of everything the notebook, the Research Drawer and Research Chat can do. |
+| [User guide](usage.md) | You want the complete manual: every button, shortcut, slash command, panel, message and setting, explained step by step. |
 | [Recipes](recipes.md) | You have a task in mind (a first look at a dataset, a paper reproduction, an ablation, a long training run, a dead end to back out of) and want a workflow for it. |
 | [`cm` command reference](cli.md) | You need every flag of the launcher, what it prints and what it writes. |
 | [Configuration](configuration.md) | You want to change a setting or a shortcut, or find where cellmate keeps its files. |

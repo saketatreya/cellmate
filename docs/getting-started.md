@@ -92,7 +92,7 @@ Hover over the request cell to see the controls under it:
 | **Undo** | Removes the cells the turn added and restores the cells (and `.py` files) it changed. |
 | **Delete** | Removes the request and its answer, and clears it from the agent's context. |
 
-Undo, Retry, Delete and Rewind also reset the agent's conversation, so the turns you removed stop steering it. See [Going back](usage.md#9-going-back-delete-rewind--a-clean-agent-context).
+Undo, Retry, Delete and Rewind also reset the agent's conversation, so the turns you removed stop steering it. See [Going back](usage.md#going-back-undo-retry-delete-and-rewind).
 
 ## 6. Ask about a specific cell
 
@@ -110,6 +110,7 @@ Ordinary analysis runs straight away. The agent stops and waits for **Run** or *
 - **Run `cm` again** in the same project and a new notebook opens as a tab in the JupyterLab window you already have, without starting another server.
 - **Untouched dated notebooks are cleaned up.** If you ran `cm` and never typed into the notebook, the next `cm` deletes it once it's closed. Named notebooks are never deleted.
 - **The server stops by itself** an hour after the last kernel goes away. `cm --stop` stops it now.
+- **When the notebook gets messy**, type `/clean`. The agent removes dead ends, scratch cells and your request cells, adds headings, and orders the cells to run top to bottom. One **Undo** puts it all back. See [Cleaning up a notebook](usage.md#cleaning-up-a-notebook-clean).
 
 ## 9. Updating and uninstalling
 
@@ -128,6 +129,6 @@ Project `.venv` folders that `cm` created are ordinary virtualenvs. They stay un
 
 ## Next
 
-- [User manual](usage.md): every feature, in order.
+- [User guide](usage.md): the complete manual, every feature step by step.
 - [Recipes](recipes.md): workflows for common research tasks.
 - [Troubleshooting](troubleshooting.md): if something didn't work.

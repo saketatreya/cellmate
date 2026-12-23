@@ -225,6 +225,7 @@ Each request starts with a `<notebook_context>` block that the browser and serve
 | GPU memory (`NVIDIA H100 — 14.2 / 80.0 GB allocated (cuda:0)`) | When `torch` is already imported and CUDA is active |
 | "Branch lineage: forked from …" | First turn of a forked notebook |
 | "The researcher rewound the notebook to here…" | First turn after a delete, rewind or Undo reset the conversation |
+| "The researcher cleaned up this notebook…" (dead ends, scratch and requests were removed; the cells now in the notebook are the record) | First turn after `/clean` |
 | "The kernel was restarted since your last turn…" | After a restart |
 | Cells edited since they last ran | When there are any |
 | **Variables in the kernel**: name, type, shape, dtype, device, `requires_grad`, `[HAS NaN!]`/`[HAS Inf!]` for float tensors and arrays up to 1M elements; DataFrame shapes and columns; `nn.Module` parameter counts, device and train/eval mode | When the kernel is idle. When it's busy, a note says so and that the agent's code will queue behind the running cell. |
@@ -240,6 +241,7 @@ Then:
 - **Images** you pasted or dropped: up to 6, PNG, JPEG or WebP. They're sent as native image blocks.
 - **A `Ctrl/Cmd+K` request** adds a note that "this", "it" and "here" mean the target cell. It also tells the agent to change that cell with `edit_cell` (you'll see a diff) rather than add a corrected copy, and to add follow-up steps right below it.
 - **A verification turn** adds the peer-review instructions (see below).
+- **A clean-up turn** (`/clean`) adds the clean-up instructions (see below).
 
 The variable listing runs a small snippet in your kernel that doesn't store history and doesn't import `torch` unless your notebook already has.
 
@@ -247,19 +249,30 @@ The variable listing runs a small snippet in your kernel that doesn't store hist
 
 ## Slash commands and buttons that send prompts
 
-Some slash commands act directly: `/chat`, `/checkpoint`, `/extract`, `/drawer`, `/rewind`, `/reset`, `/fork` and `/export`. These ones send a prompt to the agent, with your text substituted:
+Some slash commands act directly: `/chat`, `/checkpoint`, `/extract`, `/drawer`, `/rewind`, `/reset`, `/fork` and `/export`. `/clean` is a special turn, described after the table. These ones send a prompt to the agent, with your text substituted:
 
 | Command | Prompt |
 |---|---|
 | `/verify` (no text, after a turn) | Same as **Verify with …** on the last turn (below). |
 | `/verify <focus>` | "Peer-review this notebook (*focus*): verify shapes, leakage, NaNs, eval/seeds, and equations via peek()." Sent to the *other* agent, as a verification turn. |
-| `/clean [extra]` | "Call check_reproducibility() on this notebook and fix any ghost variables, out-of-order cells, stale edits, or missing random seeds so it runs cleanly top to bottom." |
 | `/distill [focus]` | "Distill the experiments and results in this notebook so far into a concise, self-contained markdown summary cell (key setup, metrics/findings, and caveats/next steps)." |
 | `/paper <spec>` | "Reproduce from paper specification: *spec*. First state the equations, tensor shapes, and hyperparameters; call ask_researcher for any ambiguity that affects results; then implement step by step with explicit shape/invariant assertions and a toy sanity check." |
 | `/ablate <factor>` | "Run a controlled ablation varying: *factor*. Keep all baseline settings fixed, compare against the baseline in a concise table/plot, and record the takeaway with log_finding." |
 | `/modularize [pkg]` | First forks the notebook into `<name>-driver.ipynb` and opens it. Then, in the driver: "Modularize this branched driver notebook into `pkg/`: extract reusable data loaders, model/math components, metrics, and plotting utilities into clean `pkg/*.py` modules using `write_module`, replace the bulky cells in this driver notebook with concise imports + experiment driver steps (removing dead-end scratch cells via `delete_cell`), and execute the driver cells top to bottom to verify reproduction." `pkg` defaults to the project's package folder (`src/<pkg>` if there's exactly one, otherwise `src`). |
 
 **Verify with Claude / Antigravity** (or `/verify` with no text) sends "Verify *Agent*'s turn (“*request*”): check shapes, leakage, NaNs, eval/seed invariants, and assumptions." to the other agent. The turn's request, created cells and edited cells are attached, and the reply is placed right after the turn. The server adds: audit like a rigorous reviewer; don't rely on prose claims; run `peek` checks for shapes and silent broadcasting, leakage, NaNs and silent row drops, `eval()`/`no_grad()`/device consistency, seeds and equation fidelity; don't add cells unless asked to fix something; write one concise, evidence-backed verdict.
+
+**`/clean [instructions]`** (also **Clean up** in the Drawer and *Clean up notebook* in the command palette) sends "Clean up this notebook." plus your instructions as a clean-up turn. The server adds instructions to:
+
+- start with `read_notebook`;
+- remove dead ends (failed, abandoned or superseded attempts), scratch (quick looks, duplicates, empty cells) and notes that narrate debugging or are out of date;
+- merge cells that belong to one step, and gather imports, constants and seeds into a setup cell near the top;
+- order cells to run top to bottom, pass `run=false` when only cosmetics of a slow cell change, and finish with `check_reproducibility()`;
+- add a title, a short intro, section headings and a line under each key result;
+- keep every result that matters and the findings in the notes; change nothing that is computed, add no analysis, and touch no `.py` files;
+- leave the request cells alone, since they're removed automatically, and end with one to three sentences on what changed.
+
+During a clean-up turn, deleting and editing your cells (or earlier turns' cells) doesn't ask first, because a single Undo restores the whole notebook. Risky code still asks. Text the agent writes outside tool calls is shown in the closing toast's **What changed** instead of becoming note cells. When the turn ends `ok`, every request cell and blank cell is removed and the other cells' turn metadata is stripped (helper folding and telemetry stay). Then the conversation is reset, so the next turn gets the "cleaned up" note above. The browser keeps the notebook from before the clean-up, so the toast's **Undo** restores it exactly. It is also saved as the **Before clean up** checkpoint.
 
 **Fix with Claude / Antigravity** under a traceback sends "Fix the error in this cell." as a request on that cell, so the fix arrives as a diff to accept. **Ask about it** opens the `Ctrl/Cmd+K` ask line on the cell. **Fix with agent** in the doctor's report saves a checkpoint, then asks the agent to call `check_reproducibility()` and fix what it reports.
 
@@ -280,4 +293,4 @@ Some slash commands act directly: `/chat`, `/checkpoint`, `/extract`, `/drawer`,
   - If the CLI can no longer find the conversation (for example, on another machine), cellmate starts a new one and tells you.
   - If you open a *copy* of a notebook while the original is open, the copy gets fresh conversations, so the two don't write into one conversation.
 - **Closing the tab** stops the running turn and cancels pending tool calls. The agent processes are kept for 10 minutes in case you reopen the notebook, then closed.
-- **Resetting the conversation** happens on **New conversation**/`/reset`, and also on **Undo, Retry, Delete, Rewind here, `/rewind`**, restoring a checkpoint, and deleting a request cell yourself. The agent process is closed and the saved ids are cleared, so the next turn starts fresh from what's in the notebook. If the reset came from deleting turns, the next turn's context says the notebook was rewound. The CLIs can't cut a conversation back to an earlier point, so a fresh conversation is the only way to make the agent forget what was removed.
+- **Resetting the conversation** happens on **New conversation**/`/reset`, and also on **Undo, Retry, Delete, Rewind here, `/rewind`**, restoring a checkpoint, deleting a request cell yourself, and after `/clean`. The agent process is closed and the saved ids are cleared, so the next turn starts fresh from what's in the notebook. If the reset came from deleting turns, the next turn's context says the notebook was rewound; after `/clean`, that it was cleaned up. The CLIs can't cut a conversation back to an earlier point, so a fresh conversation is the only way to make the agent forget what was removed.

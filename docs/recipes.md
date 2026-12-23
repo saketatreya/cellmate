@@ -13,6 +13,7 @@ Workflows for common research tasks. Each one lists the steps and the features t
 - [Fix or change one cell](#fix-or-change-one-cell)
 - [Move helper code into a package](#move-helper-code-into-a-package)
 - [Make a notebook run top to bottom](#make-a-notebook-run-top-to-bottom)
+- [Clean up a messy notebook](#clean-up-a-messy-notebook)
 - [Share results](#share-results)
 - [Work on a remote GPU machine](#work-on-a-remote-gpu-machine)
 - [Build on earlier notebooks](#build-on-earlier-notebooks)
@@ -198,9 +199,23 @@ Afterwards:
    - unexecuted cells above executed ones;
    - cells edited since they last ran;
    - missing random seeds.
-2. Click an issue to jump to the cell. Click **Fix with agent**, or type `/clean`, to have the agent fix them.
+2. Click an issue to jump to the cell. Click **Fix with agent** to have the agent fix them.
 3. Prove it: **Kernel → Restart Kernel and Run All Cells**. Request cells don't re-send during Run All.
 4. Add `cm --check` to CI or a pre-commit hook. It exits with status 1 if any notebook has an error.
+
+---
+
+## Clean up a messy notebook
+
+A long session leaves failed attempts, re-runs, `df.head()` looks, debugging notes and a request cell for every turn. To get back to a readable notebook:
+
+1. Type `/clean`, optionally with instructions: `/clean keep the EDA plots, merge the two training sections`. Or click **Clean up** in the Drawer.
+2. Watch it work. It deletes, merges and moves cells and adds a title and headings without asking about each one. Risky code still pauses.
+3. When it's done, the request cells are gone and the notebook reads as a document. Click **What changed** in the toast for the agent's summary.
+4. Click **Restart & Run all** in the toast to prove the cleaned notebook runs from a fresh kernel.
+5. Not what you wanted? **Undo** in the toast puts back the notebook exactly as it was. The **Before clean up** checkpoint in the Drawer does the same later, and **Fork** on it opens the original beside the cleaned one.
+
+The agent starts a fresh conversation after the clean-up, so it's also a good way to shed a long context: clean up, then carry on from the tidy notebook. To share a fixed snapshot instead, see [Share results](#share-results).
 
 ---
 
@@ -211,7 +226,7 @@ Afterwards:
 | A written summary inside the notebook | `/distill` (optionally with a focus): the agent writes a markdown summary of the setup, findings and caveats. |
 | A report | `/export md`, **Report .md** in the Drawer, or `cm --export md eda`: `eda-report.md` plus `eda-report_figures/`. Undone turns are dropped, collapsed turns keep only their concluding note, and helper code goes in an appendix. |
 | A script | `/export py`, **Script .py**, or `cm --export py eda -o train.py`: a `# %%` script with magics commented out. |
-| The notebook | Commit the `.ipynb` as it is. It uses a stock `python3` kernelspec and opens anywhere. See [Notebook format](notebook-format.md) for the metadata it carries. |
+| The notebook | Run `/clean` first to drop dead ends and request cells (see [Clean up a messy notebook](#clean-up-a-messy-notebook)). Commit the `.ipynb` as it is. It uses a stock `python3` kernelspec and opens anywhere. See [Notebook format](notebook-format.md) for the metadata it carries. |
 
 ---
 

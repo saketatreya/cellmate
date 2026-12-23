@@ -114,7 +114,7 @@ The agents' conversations themselves are stored by their CLIs (for example `~/.c
 
 ## Stripping cellmate's metadata
 
-Most tools ignore `metadata.cellmate`. If you want it gone, for example before publishing a notebook, remove it with a short script:
+Most tools ignore `metadata.cellmate`. [`/clean`](usage.md#cleaning-up-a-notebook-clean) already removes the request cells and strips each remaining cell's metadata down to `helper`, `helper_folded` and `telemetry`, and it clears `sessions`. If you want all of it gone, for example before publishing a notebook, remove it with a short script:
 
 ```python
 import json, sys

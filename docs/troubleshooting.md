@@ -102,8 +102,11 @@ The server shut down (an hour after the last kernel went away) or was stopped. R
 **"This notebook has no kernel running, so nothing can run."**
 The notebook's kernel was shut down or never started. Choose a kernel from the toolbar (or **Kernel → Restart Kernel**), then ask again.
 
+**"Claude: Waiting for your OK…" but nothing is asking**
+The approval bar is on a cell somewhere else in the notebook, often an early cell the agent is editing during `/clean`. Click **Show** in the status line above the ask line, or in the request's footer, to scroll to it. Cells in a collapsed turn and folded helper cells are opened automatically so the bar and its diff can be seen.
+
 **Variables from deleted cells are still there**
-Deleting cells doesn't un-run them. After a delete or rewind, click **Restart & Run** in the toast. It restarts the kernel and re-runs the remaining cells. **Check** in the Drawer (or `/clean`) flags cells that depend on such ghost variables.
+Deleting cells doesn't un-run them. After a delete or rewind, click **Restart & Run** in the toast. It restarts the kernel and re-runs the remaining cells. **Check** in the Drawer flags cells that depend on such ghost variables.
 
 **Undo didn't bring back a file**
 Undo restores cells, and `.py` files the agent wrote through `write_module`/`edit_module`. It can't undo what approved code did: files deleted or overwritten, packages installed, data uploaded. After a rewind or delete has reverted `.py` files, the toast's **Undo** restores the cells but doesn't re-apply those `.py` changes.
@@ -166,7 +169,7 @@ Yes. Each notebook has its own agent process and conversation. Within one notebo
 On the first turn of a conversation it gets a one-line-per-cell outline. On every turn it gets the cells you ran since its last turn and the variables in the kernel. It can call `read_notebook` for full cells. See [What the agent sees](agent-tools.md#what-the-agent-sees-each-turn).
 
 **How do I make the agent forget a dead end?**
-Delete the turn, **Rewind here**, or `/rewind`. The conversation is reset, and the next turn starts from the cells that are left. See [Going back](usage.md#9-going-back-delete-rewind--a-clean-agent-context).
+Delete the turn, **Rewind here**, or `/rewind`. The conversation is reset, and the next turn starts from the cells that are left. See [Going back](usage.md#going-back-undo-retry-delete-and-rewind).
 
 **Can it edit my source files?**
 Only `.py` files, only inside the project, and only through `write_module`/`edit_module`. Edits to files that already existed (and that it didn't create) are shown as a diff for you to accept. It never edits other file types directly, but code you approve in a cell can do anything.

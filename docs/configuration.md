@@ -104,7 +104,7 @@ To rebind, open **Settings → Settings Editor → Keyboard Shortcuts** (JSON), 
 
 ## Command palette
 
-All of these are in the command palette (`Ctrl/Cmd+Shift+C`), under the labels shown:
+All of these are in the command palette (`Ctrl/Cmd+Shift+C`) under **Cellmate**, with the labels shown:
 
 | Command id | Label |
 |---|---|
@@ -117,6 +117,7 @@ All of these are in the command palette (`Ctrl/Cmd+Shift+C`), under the labels s
 | `cellmate:checkpoint` | Save notebook checkpoint snapshot |
 | `cellmate:extract` | Extract active cell functions/classes to .py module |
 | `cellmate:rewind` | Rewind notebook & agent context to active cell |
+| `cellmate:clean-up` | Clean up notebook (remove dead ends, tidy, keep results) |
 | `cellmate:audit` | Check notebook reproducibility |
 | `cellmate:drawer` | Toggle Cellmate Research Drawer |
 | `cellmate:chat` | Toggle Cellmate Research Chat |

@@ -13,7 +13,7 @@ The agent's code arrives as ordinary, rerunnable cells along a thread in the mar
 | | |
 |---|---|
 | **[Getting started](docs/getting-started.md)** | Install, open a first notebook, and review a first agent turn |
-| **[User manual](docs/usage.md)** | Every feature of the notebook, the Research Drawer and Research Chat |
+| **[User guide](docs/usage.md)** | The complete manual: every button, shortcut, slash command, panel and setting, step by step |
 | **[Recipes](docs/recipes.md)** | Workflows: first look at a dataset, paper reproduction, debugging a run, ablations, long runs, backing out of dead ends, sharing results, remote GPUs |
 | **[`cm` reference](docs/cli.md)** | Every flag, environment selection, the server lifecycle, SSH, exit codes |
 | **[Configuration](docs/configuration.md)** | Settings, shortcuts, command palette, and every file cellmate writes |
@@ -135,7 +135,7 @@ Type `/` at the start of the ask line to open the keyboard-navigable research co
 | `/verify [focus]` | Cross-agent peer review of the latest turn (or notebook) checking shapes, broadcasting, leakage, NaNs, `model.eval()`, seeds, and equations via live `peek()` calls. |
 | `/paper <spec>` | Structured paper-to-code reproduction: states equations, tensor shapes, and hyperparameters, asks via choice chips for ambiguities, and implements with shape assertions and a toy sanity check. |
 | `/ablate <factor>` | Controlled ablation holding baseline settings fixed, comparing against the baseline in a table/plot, and logging the takeaway to project lab notes. |
-| `/clean` | Calls `check_reproducibility()` and fixes ghost variables, out-of-order cells, stale edits, or missing random seeds so the notebook runs top to bottom. |
+| `/clean [instructions]` | Cleans up the notebook in place: removes dead ends, scratch cells and request cells, gathers imports into a setup cell, adds a title and headings, and orders cells to run top to bottom, keeping every result. The agent then starts a fresh context; one **Undo** restores everything. |
 | `/distill` | Synthesizes experiments, metrics, and caveats so far into a concise markdown executive summary cell. |
 | `/extract [module.py]` | Moves the functions/classes in the active cell(s) into a companion `helpers/<notebook>_helpers.py` or a `src/` module, and replaces the cell with an import. |
 | `/modularize [pkg-dir]` | Extracts the notebook's reusable code into `src/*.py` and opens a clean `<name>-driver.ipynb` that imports it (the original notebook is kept). |
@@ -224,7 +224,7 @@ Type `/` at the start of the ask line to open the keyboard-navigable research co
 
 ### 8. Reproducibility Doctor, Branching (`Fork`) & Distillation
 
-- **Reproducibility & Hidden-State Doctor**: Static AST + execution-order + live kernel audit (`Check` in the drawer, `/clean`, `check_reproducibility` MCP tool, or `cm --check`) detects:
+- **Reproducibility & Hidden-State Doctor**: Static AST + execution-order + live kernel audit (`Check` in the drawer, the `check_reproducibility` MCP tool, or `cm --check`) detects:
   - **Ghost variables**: names used by a cell that only exist in `user_ns` memory from a deleted or overwritten earlier cell.
   - **Used-before-defined & out-of-order runs**: variables defined in a later cell `j > i`, decreasing execution counts (`[5]` above `[2]`), or unexecuted code cells sitting above executed ones.
   - **Stale edits**: code cells modified after their last run (also flagged live under the cell as `Edited since [N]` and noted in `<notebook_context>`).
@@ -248,6 +248,10 @@ Dead ends pollute an agent's context: even after you delete the cells, the agent
 - **Deleting a request cell yourself** (`D, D`, cut): clears that turn from the agent's context. Its answer cells stay where they are; a toast offers to delete them too, and to revert any `.py` edits the turn made.
 - **Undo any of it**: each of these saves a checkpoint first. The toast's **Undo** puts the notebook back exactly as it was, and the checkpoint stays in the Drawer's timeline. **Restart & Run** in the same toast restarts the kernel and re-runs what's left, clearing variables that only deleted cells had made.
 - **Research Chat**: hover one of your messages and click **Edit & rewind** to drop it and everything after it and get it back in the input box to edit, or **×** to drop it and everything after it. The next reply starts a fresh agent session seeded with only the messages you kept.
+
+**Cleaning up (`/clean`)**: when the whole notebook is cluttered, `/clean` (or **Clean up** in the Drawer) has the agent tidy it in place. It removes dead ends, re-runs, scratch looks and debugging notes, gathers imports into a setup cell, adds a title and headings, and orders cells to run top to bottom, keeping every result. It doesn't stop to confirm each cell. When it finishes, the request cells are removed, so the notebook reads as a document, and the agent starts a fresh context. The toast offers **What changed**, **Restart & Run all** and **Undo**, which restores everything exactly. See [Cleaning up a notebook](docs/usage.md#cleaning-up-a-notebook-clean).
+
+![After /clean: a title, one setup cell with the imports, the results, and the clean-up toast](docs/clean-up.png)
 
 ---
 
