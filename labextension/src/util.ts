@@ -20,6 +20,38 @@ export interface IPinnedItem {
   created: number;
 }
 
+const REMOTE = String.raw`(?:https?:|ftp:)?\/\/`;
+const MD_IMAGE = new RegExp(
+  String.raw`!\[([^\]\n]*)\]\(\s*(?:<(${REMOTE}[^>\n]*)>|(${REMOTE}[^)\s]*))(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)`,
+  'gi'
+);
+const REF_DEF = new RegExp(String.raw`^\s{0,3}\[([^\]\n]+)\]:\s*<?${REMOTE}`, 'gim');
+const LOADING_TAG = new RegExp(
+  String.raw`<(?=(?:img|image|video|audio|source|picture|track|input|embed|object|iframe|link|svg)\b[^>]*${REMOTE})`,
+  'gi'
+);
+
+/**
+ * Markdown an agent wrote, with remote images turned into links. A rendered remote image is
+ * fetched with no click, so a prompt injection could send data out in its URL; a link needs
+ * the researcher to click it and shows where it goes. Inline (data:) and project images stay.
+ */
+export function defangRemoteImages(md: string): string {
+  if (!md || !/\/\//.test(md)) {
+    return md;
+  }
+  let out = md.replace(MD_IMAGE, (_m, alt: string, angled: string | undefined, bare: string | undefined) =>
+    angled ? `[image: ${alt || 'remote'}](<${angled}>)` : `[image: ${alt || 'remote'}](${bare})`
+  );
+  const remoteRefs = new Set([...out.matchAll(REF_DEF)].map(m => m[1].trim().toLowerCase()));
+  if (remoteRefs.size) {
+    out = out.replace(/!\[([^\]\n]*)\]\[([^\]\n]*)\]/g, (m, alt: string, ref: string) =>
+      remoteRefs.has((ref || alt).trim().toLowerCase()) ? `[image: ${alt || 'remote'}][${ref}]` : m
+    );
+  }
+  return out.replace(LOADING_TAG, '&lt;');
+}
+
 export interface IDeletedCell {
   id: string;
   index: number;
@@ -27,11 +59,19 @@ export interface IDeletedCell {
   source: string;
   outputs?: any[];
   count?: number | null;
+  /** The whole cell as nbformat JSON (metadata, attachments, raw cells), to restore it exactly. */
+  cell?: any;
+  /** The nearest cell above it that the turn didn't add (null: it was first), and the order of
+   *  the change within the turn: undo replays deletions and moves newest first, by anchor. */
+  after?: string | null;
+  seq?: number;
 }
 
 export interface IMovedCell {
   id: string;
   fromIndex: number;
+  after?: string | null;
+  seq?: number;
 }
 
 export interface ICellTelemetry {
@@ -68,6 +108,9 @@ export interface ICCMeta {
   elapsed?: number;
   cells?: string[];
   edits?: Record<string, string>;
+  /** On a cell whose change by the agent is waiting for review: its text before the change.
+   *  If the page reloads mid-review, the unreviewed change is reverted on load. */
+  pending_review?: string;
   deleted?: IDeletedCell[];
   moved?: IMovedCell[];
   modules?: IModuleEditRecord[];

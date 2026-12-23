@@ -26,7 +26,7 @@ import { UUID } from '@lumino/coreutils';
 import { Widget } from '@lumino/widgets';
 
 import { AskLine } from './askline';
-import { agentLabel, agentOf, IChoice, modelName, modelOf } from './catalog';
+import { agentLabel, agentOf, IChoice, modelName, modelOf, usableAgent } from './catalog';
 import { Connection, Msg } from './connection';
 import { Dataflow } from './flow';
 import { ProjectMemory } from './memory';
@@ -49,6 +49,7 @@ import {
   IModuleEditRecord,
   IVarEntry,
   KEY,
+  defangRemoteImages,
   formatDuration,
   meta,
   parseVarsOutput,
@@ -282,6 +283,7 @@ export class NotebookAgent implements IDrawerNotebook {
     panel.disposed.connect(() => this.dispose());
     void panel.context.ready.then(() => {
       this.contextReady = true;
+      this.revertUnreviewed();
       for (const w of this.nb.widgets) {
         if (w.model.type === 'code' && (w as CodeCell).model.executionCount !== null) {
           this.executedSource.set(w.model.id, w.model.sharedModel.getSource().trim());
@@ -305,6 +307,43 @@ export class NotebookAgent implements IDrawerNotebook {
 
   get path(): string {
     return this.panel.context.path;
+  }
+
+  /** Check the server is reachable (before anything is undone to re-ask); say so if not. */
+  requireConnection(): boolean {
+    if (this.conn.connected) {
+      return true;
+    }
+    Notification.error('Not connected to the notebook server. If it stopped, run `cm` in a terminal again.', {
+      autoClose: 8000
+    });
+    return false;
+  }
+
+  /**
+   * A change the agent proposed sits in the cell (the inline diff needs it there) until it's
+   * reviewed. If the page went away mid-review and the notebook was saved meanwhile, put
+   * back the text it had: nothing unreviewed stays in the researcher's cells.
+   */
+  private revertUnreviewed(): void {
+    const reverted: number[] = [];
+    this.nb.widgets.forEach((w, i) => {
+      const before = meta(w).pending_review;
+      if (typeof before !== 'string') {
+        return;
+      }
+      if (w.model.sharedModel.getSource() !== before) {
+        w.model.sharedModel.setSource(before);
+        reverted.push(i + 1);
+      }
+      setMeta(w, { pending_review: undefined });
+    });
+    if (reverted.length) {
+      Notification.info(
+        `Put back cell${reverted.length > 1 ? 's' : ''} ${reverted.join(', ')}: an agent's change there was never reviewed.`,
+        { autoClose: 8000 }
+      );
+    }
   }
 
   get title(): string {
@@ -769,7 +808,7 @@ export class NotebookAgent implements IDrawerNotebook {
   choice(agentOverride?: string): IChoice {
     const m = this.nbMeta();
     const s = this.settings();
-    const agent = agentOverride || m.agent || s.agent || 'claude';
+    const agent = agentOverride || usableAgent(this.conn.agents, m.agent || s.agent || 'claude');
     const saved = this.remembered()[agent];
     if (saved) {
       return { agent, ...saved };
@@ -930,7 +969,14 @@ export class NotebookAgent implements IDrawerNotebook {
         for (const modName of (m.modules || []) as string[]) {
           void this.pyModules.hotReloadModule(modName);
         }
-        Notification.info(`Reverted module changes (${(m.paths || []).join(', ')})`, { autoClose: 3500 });
+        if ((m.paths || []).length) {
+          Notification.info(`Reverted module changes (${(m.paths || []).join(', ')})`, { autoClose: 3500 });
+        }
+        if ((m.kept || []).length) {
+          Notification.warning(`Kept ${(m.kept as string[]).join(', ')}: changed since the agent wrote it, so it wasn't reverted.`, {
+            autoClose: 8000
+          });
+        }
         return;
       case 'checkpoints':
         this.checkpointList = Array.isArray(m.checkpoints) ? m.checkpoints : [];
@@ -1224,11 +1270,7 @@ export class NotebookAgent implements IDrawerNotebook {
       Notification.info('The agent is still working on the last request. Stop it first.', { autoClose: 4000 });
       return false;
     }
-    if (!this.conn.connected) {
-      Notification.error(
-        'Not connected to the notebook server. If it stopped, run `cm` in a terminal again.',
-        { autoClose: 8000 }
-      );
+    if (!this.requireConnection()) {
       return false;
     }
     if (!this.nb.model) {
@@ -1320,6 +1362,13 @@ export class NotebookAgent implements IDrawerNotebook {
       context = await this.gatherContext(attachedIds);
     } catch (e) {
       console.warn('cellmate: context', e);
+    }
+    if (this.turn !== t || t.stopping) {
+      // stopped while the context was being gathered: never send it
+      if (this.turn === t) {
+        this.finish({ type: 'done', turn: tid, status: 'stopped' });
+      }
+      return false;
     }
     this.ranSince.clear();
     this.restarted = false;
@@ -1485,7 +1534,7 @@ export class NotebookAgent implements IDrawerNotebook {
     }
   }
 
-  /** Ctrl/Cmd+Shift+K: the line at the end. */
+  /** Ctrl/Cmd+Shift+Enter: the line at the end. */
   focusEnd(): void {
     this.askLine.node.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     this.askLine.focusInput();
@@ -1586,6 +1635,9 @@ export class NotebookAgent implements IDrawerNotebook {
       Notification.info('The agent is still working on the last request. Stop it first.', { autoClose: 4000 });
       return;
     }
+    if (!this.requireConnection()) {
+      return;
+    }
     if (this.timeline.hasUndoableChanges(m)) {
       this.timeline.undo(cell, true);
     }
@@ -1653,7 +1705,7 @@ export class NotebookAgent implements IDrawerNotebook {
       return;
     }
     if (!t.noteId) {
-      const cell = this.insertForTurn(t, 'markdown', t.noteText.trim(), { note: true });
+      const cell = this.insertForTurn(t, 'markdown', defangRemoteImages(t.noteText.trim()), { note: true });
       t.noteId = cell.model.id;
       this.scrollTo(cell);
       return;
@@ -1673,7 +1725,7 @@ export class NotebookAgent implements IDrawerNotebook {
     const c = this.cellById(t.noteId);
     if (c) {
       const sm = c.model.sharedModel as any;
-      const next = t.noteText.trim();
+      const next = defangRemoteImages(t.noteText.trim());
       if (typeof sm.transact === 'function') {
         sm.transact(() => sm.setSource(next), false);
       } else {
@@ -1898,21 +1950,28 @@ export class NotebookAgent implements IDrawerNotebook {
 
   private handlePanelKeyDown(e: KeyboardEvent): void {
     if (this.activeApproval) {
-      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'Enter') {
+      // Only from the waiting cell itself (focus inside it, or selected in command mode):
+      // Alt+Enter is also JupyterLab's "run and insert below", and must never approve a
+      // change the researcher is not looking at.
+      const waitingCell = this.cellById(this.activeApproval.cellId);
+      const inWaiting = !!waitingCell && e.target instanceof Node && waitingCell.node.contains(e.target);
+      const inAskLine = e.target instanceof Element && !!e.target.closest('.mate-ask');
+      const atWaiting =
+        inWaiting || inAskLine || (!!waitingCell && this.nb.mode === 'command' && this.nb.activeCell === waitingCell);
+      if (atWaiting && e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'Enter') {
         e.preventDefault();
         e.stopPropagation();
         this.activeApproval.accept();
         return;
       }
-      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'Backspace') {
+      if (atWaiting && e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'Backspace') {
         e.preventDefault();
         e.stopPropagation();
         this.activeApproval.reject();
         return;
       }
       if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key === 'Enter') {
-        const waitingCell = this.cellById(this.activeApproval.cellId);
-        if (waitingCell && e.target instanceof Node && waitingCell.node.contains(e.target)) {
+        if (inWaiting) {
           e.preventDefault();
           e.stopPropagation();
           this.activeApproval.accept();

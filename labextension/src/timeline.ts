@@ -10,7 +10,7 @@ import { Widget } from '@lumino/widgets';
 
 import { agentLabel } from './catalog';
 import { Msg } from './connection';
-import { ICCMeta, IModuleEditRecord, KEY, el, meta, plainCellMeta, setMeta } from './util';
+import { ICCMeta, IDeletedCell, IModuleEditRecord, IMovedCell, KEY, el, meta, plainCellMeta, setMeta } from './util';
 import { Turn } from './turn';
 import type { NotebookAgent } from './agent';
 
@@ -101,22 +101,7 @@ export class Timeline {
           }
         });
       }
-      for (const del of [...(m.deleted || [])].sort((a, b) => a.index - b.index)) {
-        const idx = Math.min(Math.max(0, del.index), this.agent.nb.widgets.length);
-        const restored = this.agent.insertCell(idx, del.type, del.source, {});
-        if (del.type === 'code' && del.outputs) {
-          const cm = (restored as CodeCell).model;
-          cm.outputs.fromJSON(del.outputs);
-          cm.executionCount = del.count ?? null;
-        }
-      }
-      for (const mv of [...(m.moved || [])].reverse()) {
-        const curIdx = this.agent.indexOf(mv.id);
-        if (curIdx >= 0 && curIdx !== mv.fromIndex) {
-          const to = Math.min(Math.max(0, mv.fromIndex), this.agent.nb.widgets.length - 1);
-          sm.moveCell(curIdx, to);
-        }
-      }
+      this.restoreStructure(m.deleted || [], m.moved || []);
       for (const [id, before] of Object.entries(m.edits || {})) {
         const c = this.agent.cellById(id);
         if (!c) {
@@ -157,6 +142,67 @@ export class Timeline {
     }
     this.agent.decor.decorateAll();
     this.agent.onChanged();
+  }
+
+  /** Put back the cells a turn deleted and moved. */
+  private restoreStructure(deleted: IDeletedCell[], moved: IMovedCell[]): void {
+    const sm = this.agent.nb.model!.sharedModel;
+    const n = () => this.agent.nb.widgets.length;
+    const restore = (del: IDeletedCell, idx: number) => {
+      if (del.cell && typeof del.cell === 'object' && !this.agent.cellById(del.cell.id)) {
+        // the cell exactly as it was: same id (findings cite it), type, metadata, attachments
+        sm.insertCell(idx, del.cell);
+        return;
+      }
+      const restored = this.agent.insertCell(idx, del.type, del.source, {});
+      if (del.type === 'code' && del.outputs) {
+        const cm = (restored as CodeCell).model;
+        cm.outputs.fromJSON(del.outputs);
+        cm.executionCount = del.count ?? null;
+      }
+    };
+    // right below the anchor when it's still there; else the recorded index
+    const slot = (after: string | null | undefined, fallback: number): number => {
+      if (after === null) {
+        return 0;
+      }
+      const a = after ? this.agent.indexOf(after) : -1;
+      return a >= 0 ? a + 1 : Math.min(Math.max(0, fallback), n());
+    };
+    if (![...deleted, ...moved].every(x => typeof x.seq === 'number')) {
+      // records written before anchors were kept
+      for (const del of [...deleted].sort((a, b) => a.index - b.index)) {
+        restore(del, Math.min(Math.max(0, del.index), n()));
+      }
+      for (const mv of [...moved].reverse()) {
+        const curIdx = this.agent.indexOf(mv.id);
+        if (curIdx >= 0 && curIdx !== mv.fromIndex) {
+          sm.moveCell(curIdx, Math.min(Math.max(0, mv.fromIndex), n() - 1));
+        }
+      }
+      return;
+    }
+    const ops = [
+      ...deleted.map(d => ({ seq: d.seq as number, del: d as IDeletedCell | null, mv: null as IMovedCell | null })),
+      ...moved.map(mv => ({ seq: mv.seq as number, del: null as IDeletedCell | null, mv: mv as IMovedCell | null }))
+    ].sort((a, b) => b.seq - a.seq);
+    for (const op of ops) {
+      if (op.del) {
+        restore(op.del, slot(op.del.after, op.del.index));
+      } else if (op.mv) {
+        const cur = this.agent.indexOf(op.mv.id);
+        if (cur < 0) {
+          continue;
+        }
+        let to = slot(op.mv.after, op.mv.fromIndex);
+        if (cur < to) {
+          to -= 1;
+        }
+        if (to !== cur) {
+          sm.moveCell(cur, Math.min(Math.max(0, to), n() - 1));
+        }
+      }
+    }
   }
 
   purgeAgentContext(why: 'rewound' | 'cleaned' = 'rewound'): void {
@@ -490,7 +536,7 @@ export class Timeline {
   }
 
   retry(prompt: Cell): void {
-    if (this.agent.turn) {
+    if (this.agent.turn || !this.agent.requireConnection()) {
       return;
     }
     const m = meta(prompt);

@@ -50,7 +50,7 @@ test('five messy turns are recorded', async () => {
 test('the Drawer has a Clean up button', async () => {
   await h.openDrawer();
   assert.equal(await h.page.locator('.mate-drawer-actions button', { hasText: 'Clean up' }).count(), 1);
-  await h.page.keyboard.press('Control+Shift+L');
+  await h.page.keyboard.press('Control+Shift+Y');
 });
 
 test('/clean tidies the notebook without per-cell confirmations', async () => {

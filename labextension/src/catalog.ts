@@ -33,6 +33,16 @@ export interface IChoice {
   effort: string;
 }
 
+/** `wanted`, unless its CLI isn't installed here and another agent's is (an Antigravity-only
+ *  machine, or a notebook last used with an agent this machine doesn't have). */
+export function usableAgent(agents: IAgentInfo[], wanted: string): string {
+  const info = agents.find(a => a.id === wanted);
+  if (!info || info.available) {
+    return wanted;
+  }
+  return agents.find(a => a.available)?.id ?? wanted;
+}
+
 export function agentOf(agents: IAgentInfo[], id: string): IAgentInfo | undefined {
   return agents.find(a => a.id === id);
 }

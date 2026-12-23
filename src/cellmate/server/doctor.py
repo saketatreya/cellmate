@@ -20,6 +20,7 @@ from __future__ import annotations
 import ast
 import builtins
 import json
+import re
 from pathlib import Path
 
 _BUILTINS = set(dir(builtins)) | {
@@ -43,7 +44,42 @@ def _join(x) -> str:
     return "".join(x) if isinstance(x, list) else (x or "")
 
 
+# cell magics whose body is ordinary Python, and `%time stmt` / `x = %time expr`
+_BODY_MAGIC = re.compile(r"\A\s*%%(time|timeit|capture)(?!\w)([^\n]*)")
+_LINE_TIME = re.compile(r"(?m)^([ \t]*(?:[A-Za-z_][\w.\[\], \t]*=[ \t]*)?)%time[ \t]+(?=\S)")
+_TIMEIT_OPTS = re.compile(r"\A(?:\s*(?:-[nrpv]\s*\d+|-[tcqo])(?!\S))*\s*")
+
+
+def _unwrap_magics(code: str) -> tuple[str, bool]:
+    """Replace timing/capture magics with the Python they run, keeping line numbers.
+    The flag is set for `%%timeit`, whose names don't reach the notebook's namespace."""
+    head, timeit = "", False
+    while m := _BODY_MAGIC.match(code):
+        magic, args = m[1], m[2].strip()
+        line = "pass"
+        if magic == "timeit":
+            timeit = True
+            line = _TIMEIT_OPTS.sub("", args) or line  # what's left is the setup statement
+        elif magic == "capture":
+            out = next((a for a in args.split() if a.isidentifier()), None)
+            line = f"{out} = None" if out else line
+        head += "\n" * m[0].count("\n") + line
+        code = code[m.end():]
+    return _LINE_TIME.sub(r"\1", head + code), timeit
+
+
+def _parse(code: str) -> ast.Module:
+    """AST of a cell. Raises SyntaxError or ValueError (e.g. NUL bytes) if it can't be parsed."""
+    tree = ast.parse(_transform(code))
+    if _unwrap_magics(code)[1]:
+        fn = ast.parse("def _(): pass").body[0]  # a scope of its own: uses count, defs don't
+        fn.body = tree.body or fn.body
+        tree.body = [fn]
+    return tree
+
+
 def _transform(code: str) -> str:
+    code = _unwrap_magics(code)[0]
     try:
         from IPython.core.inputtransformer2 import TransformerManager
         return TransformerManager().transform_cell(code)
@@ -57,6 +93,8 @@ class _ScopeAnalyzer(ast.NodeVisitor):
     def __init__(self):
         self.defined: set[str] = set()
         self.used_before_def: set[str] = set()
+        self.assigned: set[str] = set()  # top-level names bound other than by `import`
+        self.imports: dict[str, str] = {}  # top-level name -> what it was imported from
         self._local_scopes: list[set[str]] = []
 
     def _in_local(self, name: str) -> bool:
@@ -69,6 +107,14 @@ class _ScopeAnalyzer(ast.NodeVisitor):
             self._local_scopes[-1].add(name)
         else:
             self.defined.add(name)
+            self.assigned.add(name)
+
+    def _import(self, name: str, target: str):
+        if self._local_scopes:
+            self._local_scopes[-1].add(name)
+        else:
+            self.defined.add(name)
+            self.imports[name] = target
 
     def _bind_target(self, target: ast.AST):
         if isinstance(target, ast.Name):
@@ -92,12 +138,14 @@ class _ScopeAnalyzer(ast.NodeVisitor):
 
     def visit_Import(self, node: ast.Import):
         for alias in node.names:
-            self._define(alias.asname or alias.name.split(".")[0])
+            top = alias.name.split(".")[0]
+            self._import(alias.asname or top, alias.name if alias.asname else top)
 
     def visit_ImportFrom(self, node: ast.ImportFrom):
         for alias in node.names:
             if alias.name != "*":
-                self._define(alias.asname or alias.name)
+                self._import(alias.asname or alias.name,
+                             f"{'.' * node.level}{node.module or ''}:{alias.name}")
 
     def visit_Assign(self, node: ast.Assign):
         self.visit(node.value)
@@ -273,14 +321,15 @@ def audit_cells(
         if "import *" in py:
             has_star_import = True
         try:
-            tree = ast.parse(py)
-        except SyntaxError as e:
+            tree = _parse(src)
+        except (SyntaxError, ValueError) as e:
             issues.append({
                 "kind": "syntax_error",
                 "severity": "error",
                 "cell_id": c.get("id", ""),
                 "cell_num": idx,
-                "message": f"Cell {idx} has a syntax error on line {e.lineno}: {e.msg}",
+                "message": f"Cell {idx} has a syntax error on line {getattr(e, 'lineno', None) or '?'}: "
+                           f"{getattr(e, 'msg', e)}",
             })
             continue
         sa = _ScopeAnalyzer()

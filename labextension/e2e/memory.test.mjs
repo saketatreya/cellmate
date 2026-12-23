@@ -68,7 +68,7 @@ test('changing the evidence cell flags the finding', async () => {
   await h.drawerTab('Project');
   assert.match(await h.page.locator('.mate-finding').first().textContent(), /evidence changed/);
   await h.shot('finding-flagged');
-  await h.page.keyboard.press('Control+Shift+L');
+  await h.page.keyboard.press('Control+Shift+Y');
 });
 
 test('a new conversation starts with the project memory, flags included', async () => {

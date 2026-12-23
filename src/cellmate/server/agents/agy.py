@@ -9,12 +9,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import shutil
 
 from . import AgentError, child_env
 from .. import catalog
 
 LIMIT = 64 * 1024 * 1024
+SETUP_TIMEOUT = 120.0  # starting or loading a session, changing the model
+
+log = logging.getLogger("cellmate")
 ALLOW_KINDS = {"read", "search", "fetch", "think"}
 CHANGE_KINDS = {"edit", "delete", "move"}
 
@@ -41,6 +45,7 @@ class Antigravity:
         self._emit = None
         self._stopping = False
         self._stderr: list = []
+        self._starting = False
         self._lock = asyncio.Lock()
 
     def alive(self) -> bool:
@@ -52,13 +57,25 @@ class Antigravity:
         self.proc.stdin.write((json.dumps(obj) + "\n").encode())
         await self.proc.stdin.drain()
 
-    async def _call(self, method, params):
+    async def _call(self, method, params, timeout: float | None = None):
+        """A JSON-RPC request. `timeout` for setup calls (a hung agy mustn't hang the turn);
+        none for session/prompt, which lasts as long as the agent works."""
         self._next += 1
         mid = self._next
         fut = asyncio.get_running_loop().create_future()
         self._pending[mid] = fut
-        await self._write({"jsonrpc": "2.0", "id": mid, "method": method, "params": params})
-        return await fut
+        try:
+            await self._write({"jsonrpc": "2.0", "id": mid, "method": method, "params": params})
+        except (BrokenPipeError, ConnectionResetError, AttributeError) as e:
+            self._pending.pop(mid, None)
+            raise AgentError("agy exited") from e
+        if timeout is None:
+            return await fut
+        try:
+            return await asyncio.wait_for(fut, timeout)
+        except asyncio.TimeoutError:
+            self._pending.pop(mid, None)
+            raise AgentError(f"agy didn't answer {method} within {int(timeout)} s") from None
 
     async def _reply(self, mid, result=None, error=None):
         msg = {"jsonrpc": "2.0", "id": mid}
@@ -69,27 +86,40 @@ class Antigravity:
             pass
 
     async def _read(self, proc):
-        async for line in proc.stdout:
-            try:
-                m = json.loads(line)
-            except ValueError:
-                continue
-            if "method" not in m and "id" in m:
-                fut = self._pending.pop(m["id"], None)
-                if fut and not fut.done():
-                    if "error" in m:
-                        fut.set_exception(AgentError((m["error"] or {}).get("message", "agy error")))
-                    else:
-                        fut.set_result(m.get("result") or {})
-            elif "method" in m and "id" in m:
-                asyncio.ensure_future(self._request(m))
-            elif m.get("method") == "session/update":
-                self._update((m.get("params") or {}).get("update") or {})
-        err = AgentError("agy exited: " + " ".join(self._stderr[-5:]).strip())
-        for fut in self._pending.values():
-            if not fut.done():
-                fut.set_exception(err)
-        self._pending.clear()
+        why = ""
+        try:
+            async for line in proc.stdout:
+                try:
+                    m = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(m, dict):
+                    continue
+                try:
+                    if "method" not in m and "id" in m:
+                        fut = self._pending.pop(m["id"], None)
+                        if fut and not fut.done():
+                            if "error" in m:
+                                fut.set_exception(AgentError((m["error"] or {}).get("message", "agy error")))
+                            else:
+                                fut.set_result(m.get("result") or {})
+                    elif "method" in m and "id" in m:
+                        asyncio.ensure_future(self._request(m))
+                    elif m.get("method") == "session/update":
+                        self._update((m.get("params") or {}).get("update") or {})
+                except Exception:  # noqa: BLE001 - one odd message mustn't end the conversation
+                    log.exception("agy: handling %s", str(m)[:200])
+        except (ValueError, asyncio.LimitOverrunError, OSError) as e:  # a line over LIMIT, a closed pipe
+            why = f"{type(e).__name__}: {e}"
+            log.warning("agy: reading stopped: %s", why)
+            if proc.returncode is None:
+                proc.kill()
+        finally:
+            err = AgentError("agy exited: " + (why or " ".join(self._stderr[-5:]).strip()))
+            for fut in self._pending.values():
+                if not fut.done():
+                    fut.set_exception(err)
+            self._pending.clear()
 
     async def _drain_stderr(self, proc):
         async for line in proc.stderr:
@@ -163,7 +193,7 @@ class Antigravity:
             await self._call("initialize", {
                 "protocolVersion": 1,
                 "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False},
-                                       "terminal": False}})
+                                       "terminal": False}}, timeout=SETUP_TIMEOUT)
             params = {"cwd": self.cwd,
                       "mcpServers": [{"type": "http", "name": "notebook", "url": self.mcp_url,
                                       "headers": []}],
@@ -171,13 +201,14 @@ class Antigravity:
             r = None
             if self.session_id:
                 try:  # replays history as session/update, which we ignore (no emit yet)
-                    r = await self._call("session/load", {"sessionId": self.session_id, **params})
+                    r = await self._call("session/load", {"sessionId": self.session_id, **params},
+                                         timeout=SETUP_TIMEOUT)
                 except AgentError:
                     emit({"type": "notice", "text": "Couldn't resume the earlier Antigravity "
                                                     "conversation; started a new one."})
                     r = None
             if r is None:
-                r = await self._call("session/new", params)
+                r = await self._call("session/new", params, timeout=SETUP_TIMEOUT)
                 self.session_id = r["sessionId"]
                 emit({"type": "session", "id": self.session_id})
             self._read_config(r)
@@ -204,13 +235,15 @@ class Antigravity:
             return
         try:
             r = await self._call("session/set_config_option",
-                                 {"sessionId": self.session_id, "configId": key, "value": value})
+                                 {"sessionId": self.session_id, "configId": key, "value": value},
+                                 timeout=SETUP_TIMEOUT)
             self._read_config(r or {})
         except AgentError:
             if key != "model":
                 raise
             # an agy without config options: the flat model id
-            await self._call("session/set_model", {"sessionId": self.session_id, "modelId": value})
+            await self._call("session/set_model", {"sessionId": self.session_id, "modelId": value},
+                             timeout=SETUP_TIMEOUT)
             self.config["model"] = value
 
     @property
@@ -222,6 +255,7 @@ class Antigravity:
 
     async def turn(self, text: str, model=None, effort=None, images: list | None = None,
                    emit=lambda ev: None) -> dict:
+        self._stopping, self._starting = False, True
         try:
             # Also when a warm-up start is still under way: wait for its session.
             await self.start(emit)
@@ -238,7 +272,10 @@ class Antigravity:
                         reset_to = "high" if "high" in supported else supported[-1]
                     await self._configure("thought_level", reset_to)
                     self._custom_effort = False
-            self._emit, self._stopping = emit, False
+            self._starting = False
+            if self._stopping:  # Stop pressed while the session was starting
+                return {"status": "stopped", "error": None, "model": self.model}
+            self._emit = emit
             prompt_blocks = [
                 {"type": "image", "data": img["data"], "mimeType": img["media_type"]}
                 for img in (images or [])
@@ -253,7 +290,7 @@ class Antigravity:
                 return {"status": "stopped", "error": None, "model": self.model}
             return {"status": "error", "error": str(e), "model": self.model}
         finally:
-            self._emit = None
+            self._emit, self._starting = None, False
         stop = r.get("stopReason")
         if stop == "cancelled" or self._stopping:
             return {"status": "stopped", "error": None, "model": self.model}
@@ -263,6 +300,16 @@ class Antigravity:
         return res
 
     async def stop(self):
+        if self._starting:
+            # still starting: the prompt won't be sent; a start that hangs is ended
+            self._stopping = True
+            proc = self.proc
+
+            def end_stuck_start():
+                if self._starting and proc is not None and proc is self.proc and proc.returncode is None:
+                    proc.kill()
+            asyncio.get_running_loop().call_later(15, end_stuck_start)
+            return
         if not self.alive() or self._emit is None:
             return
         self._stopping = True

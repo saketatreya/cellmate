@@ -226,6 +226,8 @@ def mentioned(prompt_text: str, root: str) -> list[tuple[str, int | None, int | 
 
 
 def context_for(prompt_text: str, root: str) -> list[str]:
+    from .outputs import attr, neutralize  # outputs imports this module
+
     blocks = []
     idx = index(root)
     for rel, first, last in mentioned(prompt_text, root):
@@ -234,8 +236,8 @@ def context_for(prompt_text: str, root: str) -> list[str]:
         pages = rec.get("pages") or _pdfinfo(full).get("pages") or 0
         title = rec.get("title") or Path(rel).stem
         who = ", ".join(x for x in (rec.get("authors"), rec.get("year")) if x)
-        head = (f'<paper path="{rel}" title="{title}"' + (f' by="{who}"' if who else "")
-                + (f' pages="{pages}"' if pages else "") + ">")
+        head = (f'<paper path="{attr(rel)}" title="{attr(title)}"' + (f' by="{attr(who)}"' if who else "")
+                + (f' pages="{attr(pages)}"' if pages else "") + ">")
         focus = (f"The researcher points at page {first}." if first and first == last
                  else f"The researcher points at pages {first}-{last}." if first else "")
         cite = f"[{title}{', p. N' if pages else ''}]({rel}#page=N)"
@@ -251,7 +253,7 @@ def context_for(prompt_text: str, root: str) -> list[str]:
                 text = text[:PER_PAPER_CHARS] + "\n[... truncated: read the file for the rest]"
             span = (f"page {first}" if first == last else f"pages {first}-{last}") if first else "the opening pages"
             body.append(f"Text of {span}:\n{text}")
-        blocks.append(head + "\n" + "\n".join(body) + "\n</paper>")
+        blocks.append(head + "\n" + neutralize("\n".join(body)) + "\n</paper>")
     return blocks
 
 

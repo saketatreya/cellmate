@@ -899,3 +899,21 @@ def test_project_memory_runs_findings_search_and_digest(server):
         ws.close()
 
     asyncio.run(flow())
+
+
+def test_mcp_token_stays_out_of_the_log_and_the_log_is_private(server):
+    info, _ = server
+    import stat
+    import urllib.error
+    import urllib.request
+    secret = "deadbeef" * 4
+    try:
+        urllib.request.urlopen(f"http://127.0.0.1:{info['port']}/cellmate/mcp/{secret}", timeout=5)
+    except urllib.error.HTTPError as e:
+        assert e.code == 405
+    time.sleep(0.5)
+    log = Path(info["log"])
+    text = log.read_text()
+    assert "/cellmate/mcp/<token>" in text and secret not in text
+    assert stat.S_IMODE(log.stat().st_mode) == 0o600
+    assert stat.S_IMODE(log.parent.stat().st_mode) == 0o700

@@ -77,6 +77,42 @@ def kinds(code, cwd, created=None):
     ("!git remote set-url origin https://example.com/x.git", ["shell"]),
     # nested in a cell magic body
     ("%%time\nimport shutil\nshutil.rmtree('out')", ["delete"]),
+    # line and cell magics that run Python
+    ("import shutil\n%time shutil.rmtree('out')", ["delete"]),
+    ("import os\nx = %time os.remove('data.csv')", ["delete"]),
+    ("%timeit -n 1 -r 1 os.remove('data.csv')", ["delete"]),
+    ("%prun -q -l 5 os.remove('data.csv')", ["delete"]),
+    ("%time !rm data.csv", ["delete"]),
+    ("%prun -T data.csv f()", ["overwrite"]),
+    ("%time df.describe()", []),
+    ("%%time\n!rm data.csv\n", ["delete"]),
+    ("%%timeit os.remove('data.csv')\npass\n", ["delete"]),
+    ("%%prun -q\n%pip install torch\n", ["install"]),
+    ("%%capture out\n!rm data.csv\n", ["delete"]),
+    # only the /dev/null redirect itself is ignored
+    ("!echo hi > data.csv 2>/dev/null", ["overwrite"]),
+    ("!echo hi >/dev/null > data.csv", ["overwrite"]),
+    ("!echo hi &>/dev/null", []),
+    ("!ls > /dev/null 2>&1", []),
+    ("!ls &> data.csv", ["overwrite"]),
+    ("!ls 2> data.csv", ["overwrite"]),
+    # quoted or commented '>' is not a redirect
+    ("!grep '>' data.csv", []),
+    ('!grep "a > b" data.csv  # x > y', []),
+    ('!echo "$(date > data.csv)"', ["overwrite"]),
+    # Path held in a variable
+    ("from pathlib import Path\np = Path('data.csv')\np.open('w')", ["overwrite"]),
+    ("from pathlib import Path\np = Path('data.csv')\np.write_text('x')", ["overwrite"]),
+    ("from pathlib import Path\np = Path('data.csv')\np.write_bytes(b'x')", ["overwrite"]),
+    ("from pathlib import Path\nD = Path('.')\n(D / 'data.csv').open('w')", ["overwrite"]),
+    ("(D / 'data.csv').open('w')", ["overwrite"]),        # D from an earlier cell: computed
+    ("from pathlib import Path\np = Path('data.csv')\np.open()", []),
+    # installs with flags before the verb, or through python -m
+    ("%pip -q install x", ["install"]),
+    ("!pip -q install x", ["install"]),
+    ("!python -m pip install x", ["install"]),
+    ("!python3 -m pip install x", ["install"]),
+    ("!{sys.executable} -m pip install x", ["install"]),
     # syntax errors are not our problem
     ("def (:", []),
 ])
@@ -88,6 +124,11 @@ def test_peek_disallows_append(cwd):
     assert check("open('data.csv', 'a').write('x')", cwd)[0] == []
     risks, _ = check("open('data.csv', 'a').write('x')", cwd, allow_append=False)
     assert [r["kind"] for r in risks] == ["overwrite"]
+
+
+def test_path_variable_new_file_is_tracked(cwd):
+    code = "from pathlib import Path\np = Path('results.csv')\np.open('w')"
+    assert check(code, cwd) == ([], [os.path.join(cwd, "results.csv")])
 
 
 def test_agent_created_files_are_not_overwrites(cwd):

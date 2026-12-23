@@ -1,12 +1,12 @@
 /**
- * Multi-Tab General Research Chat Window (Ctrl/Cmd+Shift+I).
+ * Multi-Tab General Research Chat Window (Ctrl/Cmd+Shift+O).
  *
  * Persisted auto-titled chat tabs (`~/.local/state/cellmate/...`) for
  * brainstorming, literature/equation derivations, and read-only kernel
  * inquiries (`peek` + `read_notebook`), plus 1-click "Open as notebook"
  * promotion into alternating Markdown & runnable Python code cells.
  */
-import { Notification } from '@jupyterlab/apputils';
+import { Dialog, Notification, showDialog } from '@jupyterlab/apputils';
 import { IRenderMimeRegistry } from '@jupyterlab/rendermime';
 import { LabIcon } from '@jupyterlab/ui-components';
 import { UUID } from '@lumino/coreutils';
@@ -14,11 +14,11 @@ import { Widget } from '@lumino/widgets';
 
 import { ISettings, NotebookAgent } from './agent';
 import { AskLine } from './askline';
-import { agentLabel, IChoice, modelName, modelOf } from './catalog';
+import { agentLabel, IChoice, modelName, modelOf, usableAgent } from './catalog';
 import { Connection, IChatTabMeta, Msg } from './connection';
 import { IMentionCandidate } from './mentions';
 import { openModelMenu } from './modelmenu';
-import { IImageAttachment, el } from './util';
+import { IImageAttachment, defangRemoteImages, el } from './util';
 
 export const chatIcon = new LabIcon({
   name: 'cellmate:chat',
@@ -75,6 +75,8 @@ interface IChatEntry {
 
 export class ChatPanel extends Widget {
   private activeChatId = 'main';
+  /** A chat_attach is on its way (to pick up an answer another window started). */
+  private catchingUp = false;
   private tabs: IChatTabMeta[] = [];
   private tabsRow: HTMLDivElement;
   private askLine: AskLine;
@@ -96,7 +98,7 @@ export class ChatPanel extends Widget {
     super();
     this.id = 'cellmate-chat-panel';
     this.title.icon = chatIcon;
-    this.title.caption = 'Cellmate Research Chat (Ctrl/Cmd+Shift+I)';
+    this.title.caption = 'Cellmate Research Chat (Ctrl/Cmd+Shift+O)';
     this.addClass('mate-chat');
     this.loadStoredChoice();
 
@@ -127,7 +129,13 @@ export class ChatPanel extends Widget {
     this.clearBtn = el('button', 'mate-btn', 'Clear');
     this.clearBtn.type = 'button';
     this.clearBtn.title = 'Clear messages in this chat tab';
-    this.clearBtn.addEventListener('click', () => this.resetChat());
+    this.clearBtn.addEventListener('click', () => {
+      if (this.entries.length) {
+        void this.confirm('Clear this chat?', 'Its messages and the agent\'s memory of them are deleted.', 'Clear', () =>
+          this.resetChat()
+        );
+      }
+    });
 
     controls.append(this.ctxBtn, this.promoteBtn, this.dockBtn, this.clearBtn);
     top.append(titleWrap, controls);
@@ -270,6 +278,13 @@ export class ChatPanel extends Widget {
     });
   }
 
+  private async confirm(title: string, body: string, label: string, go: () => void): Promise<void> {
+    const r = await showDialog({ title, body, buttons: [Dialog.cancelButton(), Dialog.warnButton({ label })] });
+    if (r.button.accept) {
+      go();
+    }
+  }
+
   private rewindFrom(turnId: string, edit: boolean): void {
     if (this.liveTurn) {
       this.stop();
@@ -322,7 +337,9 @@ export class ChatPanel extends Widget {
         close.title = 'Close chat tab';
         close.addEventListener('click', e => {
           e.stopPropagation();
-          this.host.conn.send({ type: 'chat_close', chat: tab.id });
+          void this.confirm(`Close “${tab.title || 'Chat'}”?`, 'The tab and its messages are deleted.', 'Close', () =>
+            this.host.conn.send({ type: 'chat_close', chat: tab.id })
+          );
         });
         pill.append(close);
       }
@@ -503,7 +520,7 @@ export class ChatPanel extends Widget {
 
   private choice(): IChoice {
     const s = this.host.settings();
-    const agent = this.selectedAgent || s.agent || 'claude';
+    const agent = this.selectedAgent || usableAgent(this.host.conn.agents, s.agent || 'claude');
     const saved = this.rememberedModels[agent];
     if (saved) {
       return { agent, ...saved };
@@ -608,8 +625,10 @@ export class ChatPanel extends Widget {
       this.tabs = m.tabs || [];
       this.renderTabs();
       if (prevActive !== this.activeChatId) {
+        // another window switched tabs: show (and follow) the tab this window now acts on
         this.liveTurn = null;
         this.askLine.setRunning(false);
+        this.host.conn.send({ type: 'chat_attach', chat: this.activeChatId });
       }
       return;
     }
@@ -630,7 +649,9 @@ export class ChatPanel extends Widget {
 
     switch (m.type) {
       case 'chat_history':
-        if (!this.liveTurn) {
+        this.catchingUp = false;
+        if (!this.liveTurn || (m.live && m.live.turn === this.liveTurn.turn)) {
+          this.liveTurn = null;
           this.entries = (m.messages || []).map((x: any) => ({
             turn: String(x.turn || ''),
             role: x.role === 'user' ? 'user' : 'assistant',
@@ -645,10 +666,29 @@ export class ChatPanel extends Widget {
             error: x.error,
             streaming: false
           }));
+          if (m.live && m.live.turn) {
+            // an answer still streaming (switched back to this tab, or another window asked)
+            const live: IChatEntry = {
+              turn: String(m.live.turn),
+              role: 'assistant',
+              agent: m.live.agent,
+              text: String(m.live.text || ''),
+              thought: String(m.live.thought || ''),
+              activities: Array.isArray(m.live.activities) ? m.live.activities : [],
+              streaming: true
+            };
+            this.entries.push(live);
+            this.liveTurn = live;
+            this.askLine.setRunning(true, live.activities?.length ? live.activities[live.activities.length - 1] : 'Answering…');
+          }
           this.renderAll();
         }
         return;
       case 'chat_text':
+        if (!this.liveTurn && !this.catchingUp) {
+          this.catchingUp = true;
+          this.host.conn.send({ type: 'chat_attach', chat: this.activeChatId });
+        }
         if (this.liveTurn && m.turn === this.liveTurn.turn) {
           this.liveTurn.text += String(m.text || '');
           this.scheduleMarkdownRender(this.liveTurn, false);
@@ -686,6 +726,11 @@ export class ChatPanel extends Widget {
 
   private finishTurn(m: Msg): void {
     const entry = this.liveTurn;
+    if (!entry && m.type === 'chat_done' && m.chat === this.activeChatId && m.status !== 'error') {
+      // an answer this window wasn't streaming (asked from another window): show it
+      this.host.conn.send({ type: 'chat_attach', chat: this.activeChatId });
+      return;
+    }
     if (!entry || (m.turn && m.turn !== entry.turn)) {
       return;
     }
@@ -752,7 +797,11 @@ export class ChatPanel extends Widget {
       const delBtn = el('button', 'mate-link mate-link-danger', '×');
       delBtn.type = 'button';
       delBtn.title = 'Delete this message and everything below it (purges polluted agent context)';
-      delBtn.addEventListener('click', () => this.rewindFrom(entry.turn, false));
+      delBtn.addEventListener('click', () =>
+        void this.confirm('Delete this message?', 'It and everything after it are deleted, and the agent forgets them.', 'Delete', () =>
+          this.rewindFrom(entry.turn, false)
+        )
+      );
       acts.append(editBtn, delBtn);
       row.append(acts);
     }
@@ -904,7 +953,7 @@ export class ChatPanel extends Widget {
       return;
     }
     this.updateAssistantMetaDom(entry);
-    const md = entry.text;
+    const md = defangRemoteImages(entry.text);
     if (!md.trim()) {
       dom.body.textContent = '';
       return;

@@ -257,8 +257,8 @@ cellmate adds the following to JupyterLab:
 - **The request footer.** A line under each request with the model, time taken and number of cells, plus buttons (Collapse, Steps, Verify, Rewind here, Fork, Retry, Undo, Delete). The buttons appear when you hover over the request.
 - **Output actions.** A line under code cells. It shows the run time and, when relevant, **Edited since [N]**, **Out of date**, **Fold as helper**, **Extract to .py**, **Pin**, **Crop & Ask** and **Ask about output**. It also appears on hover.
 - **Fix bar.** Under a cell whose output is an error: **Fix with Claude** and **Ask about it**.
-- **The Research Drawer.** A side panel for the turn outline, checkpoints, live variables, pinned figures, findings, runs, papers, lab notes, project modules and notebooks. Open it with Ctrl/Cmd+Shift+L or the thread icon in the right sidebar.
-- **Research Chat.** A side conversation that never adds cells. Open it with Ctrl/Cmd+Shift+I or the chat-bubble icon in the right sidebar.
+- **The Research Drawer.** A side panel for the turn outline, checkpoints, live variables, pinned figures, findings, runs, papers, lab notes, project modules and notebooks. Open it with Ctrl/Cmd+Shift+Y or the thread icon in the right sidebar.
+- **Research Chat.** A side conversation that never adds cells. Open it with Ctrl/Cmd+Shift+O or the chat-bubble icon in the right sidebar.
 - **The status bar item.** Bottom left: GPU or RAM use, and Claude and Antigravity quota. Click it for details.
 - **The browser tab title.** While you're looking at another tab, the title gets a prefix: ● while the agent works, ? when it's waiting for you, ✓ when it finished, ! when it stopped with an error.
 
@@ -274,7 +274,7 @@ The ask line at the bottom of the notebook asks for *the next step*: the agent's
 
 ### Using the ask line
 
-1. Click the ask line, or press **Ctrl/Cmd+Shift+K** from anywhere in the notebook. The placeholder reads *Ask Claude for the next step (@ files/vars, / commands, paste images)*.
+1. Click the ask line, or press **Ctrl/Cmd+Shift+Enter** from anywhere in the notebook. The placeholder reads *Ask Claude for the next step (@ files/vars, / commands, paste images)*.
 2. Type your request. The box grows as you type, up to about ten lines.
 3. Press **Enter** to send it. **Shift+Enter** adds a new line instead.
 
@@ -1189,7 +1189,7 @@ The original notebook isn't changed.
 
 ## The Research Drawer
 
-Open and close the Drawer with **Ctrl/Cmd+Shift+L** (which works even while you type in the ask line or Chat), with `/drawer`, with the thread icon in JupyterLab's right sidebar, or with *Toggle Cellmate Research Drawer* in the palette. It always shows the notebook you're looking at.
+Open and close the Drawer with **Ctrl/Cmd+Shift+Y** (which works even while you type in the ask line or Chat), with `/drawer`, with the thread icon in JupyterLab's right sidebar, or with *Toggle Cellmate Research Drawer* in the palette. It always shows the notebook you're looking at.
 
 The top of the Drawer, titled **Research Workbench**, holds:
 
@@ -1272,7 +1272,7 @@ Inspection runs small, silent snippets in the kernel and only works while the ke
 
 ### Pinning
 
-Under any cell with a plot or text output, click **Pin** (it becomes **Pinned ✓**; click again to unpin). A toast says *Pinned to Research Drawer (Ctrl/Cmd+Shift+L).* The pin is a copy of the output, labelled with the cell number and first line, and it stays visible in the Inspect tab while you scroll elsewhere. Pins are saved in the notebook's metadata.
+Under any cell with a plot or text output, click **Pin** (it becomes **Pinned ✓**; click again to unpin). A toast says *Pinned to Research Drawer (Ctrl/Cmd+Shift+Y).* The pin is a copy of the output, labelled with the cell number and first line, and it stays visible in the Inspect tab while you scroll elsewhere. Pins are saved in the notebook's metadata.
 
 Each pin card has:
 
@@ -1301,7 +1301,7 @@ Research Chat is a side conversation for brainstorming, derivations and conceptu
 
 ### Opening it
 
-Open it with **Ctrl/Cmd+Shift+I** (which also works from the ask line), with the chat-bubble icon in the right sidebar, with `/chat`, or with *Toggle Cellmate Research Chat* in the palette. `/chat <question>` opens it and sends the question.
+Open it with **Ctrl/Cmd+Shift+O** (which also works from the ask line), with the chat-bubble icon in the right sidebar, with `/chat`, or with *Toggle Cellmate Research Chat* in the palette. `/chat <question>` opens it and sends the question.
 
 It opens in the right sidebar. **Split** docks it in the main area next to your notebook, 50/50. **Sidebar** (or closing the split tab) puts it back.
 
@@ -1452,11 +1452,11 @@ A notebook's own model choice (from the chip) overrides the defaults. More on se
 | Shortcut | Where | Does |
 |---|---|---|
 | **Ctrl/Cmd+K** | Notebook | Ask about the active or selected cells (the ask line opens on the cell) |
-| **Ctrl/Cmd+Shift+K** | Notebook | Jump to the ask line at the end |
+| **Ctrl/Cmd+Shift+Enter** | Notebook | Jump to the ask line at the end |
 | **P** | Command mode | Turn the active cell into a request cell |
 | **Shift+Enter** | A request cell | Send it (or re-send it if you changed the text) |
-| **Ctrl/Cmd+Shift+L** | Anywhere | Open or close the Research Drawer |
-| **Ctrl/Cmd+Shift+I** | Anywhere | Open or close Research Chat |
+| **Ctrl/Cmd+Shift+Y** | Anywhere | Open or close the Research Drawer |
+| **Ctrl/Cmd+Shift+O** | Anywhere | Open or close Research Chat |
 | **I, I** | Command mode | Interrupt the kernel, which also stops the agent |
 
 **In an ask line**
@@ -1501,7 +1501,7 @@ Open the palette with **Ctrl/Cmd+Shift+C**. These commands are under **Cellmate*
 |---|---|
 | Ask the agent about this cell | Ctrl/Cmd+K |
 | Turn this cell into a request to the agent | P |
-| Ask the agent for the next step | Ctrl/Cmd+Shift+K |
+| Ask the agent for the next step | Ctrl/Cmd+Shift+Enter |
 | Stop the agent | **Stop** (only while a turn runs) |
 | Start a new agent conversation | `/reset` (only when there's a conversation and no turn running) |
 | Fork notebook from active cell | `/fork` |
@@ -1510,8 +1510,8 @@ Open the palette with **Ctrl/Cmd+Shift+C**. These commands are under **Cellmate*
 | Rewind notebook & agent context to active cell | `/rewind here` (not while a turn runs) |
 | Clean up notebook (remove dead ends, tidy, keep results) | `/clean` (not while a turn runs) |
 | Check notebook reproducibility | **Check** in the Drawer |
-| Toggle Cellmate Research Drawer | Ctrl/Cmd+Shift+L |
-| Toggle Cellmate Research Chat | Ctrl/Cmd+Shift+I |
+| Toggle Cellmate Research Drawer | Ctrl/Cmd+Shift+Y |
+| Toggle Cellmate Research Chat | Ctrl/Cmd+Shift+O |
 
 ---
 

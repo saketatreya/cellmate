@@ -28,7 +28,7 @@ Something else is listening on the port you passed with `--port`. Pick another p
 The project's server is already running on a different port. Run `cm --stop`, then `cm --port 8888`.
 
 **`cm: JupyterLab didn't start. Last lines of …log:`**
-The server didn't answer within 60 seconds (`cm` tries 3 ports). The printed log lines usually say why: a broken JupyterLab installation, a full disk, or a port problem. Reinstall with `uv tool install --force .` if JupyterLab itself fails to import.
+The server didn't answer within 60 seconds (`cm` tries 3 ports). The printed log lines usually say why: a broken JupyterLab installation, a full disk, or a port problem. Reinstall with `uv tool install --force git+https://github.com/saketatreya/cellmate` if JupyterLab itself fails to import.
 
 **The browser doesn't open**
 `cm` opens `http://127.0.0.1:<port>/lab/tree/…` with Python's `webbrowser`. On a machine without a desktop session, or over SSH, nothing opens. Copy the printed URL instead, or use `--no-open`.

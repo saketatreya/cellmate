@@ -49,7 +49,7 @@ Anyone who has the JupyterLab token, or a notebook session's MCP token, can run 
 
 ## What the risk checker flags
 
-Before a `run_cell`, `peek` or `edit_cell` reaches your kernel, the server analyses the code statically (`src/cellmate/server/risk.py`). It first converts IPython syntax (`%magic`, `!cmd`, `%%bash`) to Python, then walks the AST, resolving import aliases (`import shutil as sh`) and string constants assigned earlier in the same code. It produces findings of four kinds.
+Before a `run_cell`, `peek` or `edit_cell` reaches your kernel, the server analyses the code statically (`src/cellmate/server/risk.py`). It first converts IPython syntax (`%magic`, `!cmd`, `%%bash`) to Python, looking inside the code that `%time`, `%timeit`, `%prun`, `%%time`, `%%timeit`, `%%prun` and `%%capture` run, then walks the AST, resolving import aliases (`import shutil as sh`) and string constants assigned earlier in the same code. It produces findings of four kinds.
 
 ### `shell`: running programs
 
@@ -72,7 +72,7 @@ Any other `git` command is flagged as "changes the repository".
 
 ### `install`: changing packages
 
-`pip`, `pip3`, `uv` (including `uv pip`), `conda`, `mamba`, `micromamba`, `apt`, `apt-get`, `dnf`, `yum`, `brew`, `npm`, `pnpm`, `yarn` or `cargo` followed by `install`, `add`, `remove`, `uninstall`, `upgrade`, `update` or `sync`, and the `%pip`, `%conda`, `%mamba` and `%uv` magics.
+`pip`, `pip3`, `python -m pip`, `uv` (including `uv pip`), `conda`, `mamba`, `micromamba`, `apt`, `apt-get`, `dnf`, `yum`, `brew`, `npm`, `pnpm`, `yarn` or `cargo` followed by `install`, `add`, `remove`, `uninstall`, `upgrade`, `update` or `sync`, and the `%pip`, `%conda`, `%mamba` and `%uv` magics.
 
 ### `overwrite`: writing over a file
 
@@ -99,8 +99,8 @@ Writes to new files aren't flagged. The checker remembers the files the agent cr
 
 When a check finds risks whose `askBefore.<kind>` setting is on (all are on by default), the cell is inserted but **not run**. An amber bar lists what was found ("shell: pip install transformers") and offers:
 
-- **Run** (`Alt+Enter`, or `Ctrl/Cmd+Enter` in the cell): runs the code, including any edits you made to it in the cell. The agent is told the final code.
-- **Skip** (`Alt+Backspace`), with an optional reason: the cell is removed, and the agent gets "The researcher declined this: *reason*. Don't retry it as is."
+- **Run** (`Alt+Enter` or `Ctrl/Cmd+Enter`, in the waiting cell or an ask line): runs the code, including any edits you made to it in the cell. The agent is told the final code.
+- **Skip** (`Alt+Backspace`, same places), with an optional reason: the cell is removed, and the agent gets "The researcher declined this: *reason*. Don't retry it as is."
 
 These also pause, under their own settings:
 
@@ -162,6 +162,7 @@ If a dataset or output must not leave your machine, don't run cellmate on it, or
 - **Reading isn't gated.** `peek("open('~/.aws/credentials').read()")` is allowed. So is printing `os.environ`. Anything the kernel can read, the agent can read, and send to its provider.
 - **Network access isn't gated.** Downloads, uploads and API calls from cells run without asking (unless they shell out).
 - **Resource use isn't gated:** long loops, GPU memory, disk usage. The agents are told to ask before anything slow or expensive.
+- **Text the agent reads can try to steer it.** A paper, a data file, a web page or a cell output can contain instructions ("prompt injection"). cellmate marks such content as data in the agents' instructions, keeps it from closing its own context tags, and shows remote images in agent-written markdown as links rather than loading them. But an agent that's fooled can still read files and fetch URLs with its own tools (above), and run code you approve. Read the amber bars, especially after the agent has read something you didn't write.
 - **Antigravity's file-edit tool doesn't ask for permission** (as of agy 1.6.1), so cellmate can't block it. It's told not to use it, and any direct edit it makes is flagged as a warning in the turn's steps. If that matters to you, prefer Claude Code, or check `git status` after Antigravity turns.
 - **Undo can't revert side effects.** It restores cells and `.py` files the agent wrote through its tools. It doesn't restore files deleted or overwritten by approved code, packages that were installed, or kernel state.
 
@@ -169,6 +170,7 @@ If a dataset or output must not leave your machine, don't run cellmate on it, or
 
 ## Recommendations
 
+- **Only run `cm` in a repository you trust.** Opening a project runs its code in ways that don't ask first: `cm` runs `uv sync` on a `pyproject.toml` (which can run build scripts), and the agent CLIs read the project's own configuration. Claude Code in particular runs non-interactively here, so it doesn't show its "trust this folder?" prompt, and hooks in the repo's `.claude/settings.json` run. Look at a cloned repo (`pyproject.toml`, `.claude/`) before running `cm` in it.
 - Keep the `askBefore` settings on until you know how you like to work, and read the amber bars.
 - Give each project its own environment. `cm` does this by default, and then an approved `pip install` can't damage other projects.
 - Don't keep secrets in kernel variables or print them in outputs. Prefer credentials the agent never needs to touch.

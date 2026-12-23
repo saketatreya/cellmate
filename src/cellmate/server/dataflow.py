@@ -20,7 +20,7 @@ import time
 from dataclasses import dataclass, field
 
 from . import risk
-from .doctor import _ScopeAnalyzer, _transform
+from .doctor import _ScopeAnalyzer, _parse
 
 MAX_READS = 20  # files fingerprinted per cell (size + mtime only: cheap for multi-GB data)
 
@@ -30,6 +30,7 @@ class Analysis:
     defs: set[str] = field(default_factory=set)
     uses: set[str] = field(default_factory=set)
     reads: list[str] = field(default_factory=list)  # absolute paths of existing files
+    imports: dict[str, str] = field(default_factory=dict)  # names only bound by `import`
 
 
 class _Mutations(ast.NodeVisitor):
@@ -83,17 +84,16 @@ def _string_literals(tree: ast.AST) -> list[str]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             s = node.value.strip()
-            if 0 < len(s) < 500 and "\n" not in s:
+            if 0 < len(s) < 500 and "\n" not in s and "\0" not in s:
                 out.append(s)
     return out
 
 
 def analyze(source: str, cwd: str) -> Analysis:
     """Names a cell defines and reads from earlier cells, and existing files it reads."""
-    py = _transform(source)
     try:
-        tree = ast.parse(py)
-    except SyntaxError:
+        tree = _parse(source)
+    except (SyntaxError, ValueError):  # ValueError: NUL bytes
         return Analysis()
     sa = _ScopeAnalyzer()
     sa.visit(tree)
@@ -101,6 +101,7 @@ def analyze(source: str, cwd: str) -> Analysis:
     mut.visit(tree)
     # mutating a name the cell itself defined is not a read from an earlier cell
     a = Analysis(defs=set(sa.defined) | mut.names, uses=set(sa.used_before_def) | (mut.names - sa.defined))
+    a.imports = {n: t for n, t in sa.imports.items() if n not in sa.assigned and n not in mut.names}
     try:
         _, written = risk.check(source, cwd)
     except Exception:  # noqa: BLE001 - analysis is best effort
@@ -133,6 +134,7 @@ class Run:
     digest: str
     analysis: Analysis
     stamps: dict[str, tuple[int, int] | None]
+    since: dict[str, float] = field(default_factory=dict)  # imports unchanged since an earlier run
 
 
 def _digest(source: str) -> str:
@@ -163,7 +165,11 @@ class Tracker:
         # strictly increasing even if two runs land in the same clock tick
         self._clock = max(time.monotonic(), self._clock + 1e-6)
         a = self._analysis(source, cwd)
-        self.runs[cell_id] = Run(self._clock, _digest(source), a, {p: stamp(p) for p in a.reads})
+        # re-importing gives the same module, so it doesn't count as a change
+        prev = self.runs.get(cell_id)
+        since = {n: prev.since.get(n, prev.at) for n, t in a.imports.items()
+                 if prev and prev.analysis.imports.get(n) == t}
+        self.runs[cell_id] = Run(self._clock, _digest(source), a, {p: stamp(p) for p in a.reads}, since)
 
     def forget(self, cell_ids):
         for cid in cell_ids:
@@ -185,7 +191,7 @@ class Tracker:
             for n in sorted(r.analysis.uses):
                 for other in order:
                     o = self.runs[other]
-                    if other != cid and pos[other] < pos[cid] and n in o.analysis.defs and o.at > r.at:
+                    if other != cid and pos[other] < pos[cid] and n in o.analysis.defs and o.since.get(n, o.at) > r.at:
                         names.append(n)
                         if other not in by:
                             by.append(other)
@@ -204,6 +210,6 @@ class Tracker:
             if files:
                 why["files"] = [os.path.relpath(p, root) if root else p for p in files]
             out[cid] = why
-            for n in r.analysis.defs:
+            for n in r.analysis.defs - r.analysis.imports.keys():
                 dirty.setdefault(n, cid)
         return out

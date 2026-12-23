@@ -98,7 +98,7 @@ test('the Drawer lists papers, and Mention adds one to the ask line', async () =
   assert.match(await h.input.inputValue(), /@papers\/1706\.03762-attention-is-all-you-need\.pdf $/);
   await h.input.fill('');
   await h.shot('papers-drawer');
-  await h.page.keyboard.press('Control+Shift+L');
+  await h.page.keyboard.press('Control+Shift+Y');
 });
 
 test('the report lists the papers the notebook cites', async () => {

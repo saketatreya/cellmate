@@ -19,8 +19,7 @@ To log in, run `claude` (or `agy`) once in a terminal and follow its prompts. ce
 ## 2. Install
 
 ```bash
-git clone https://github.com/saketatreya/cellmate && cd cellmate
-uv tool install .
+uv tool install git+https://github.com/saketatreya/cellmate
 ```
 
 This puts two identical commands on your `PATH`: `cm` and `cellmate`. The JupyterLab extension comes prebuilt in the wheel, so installing doesn't need Node.
@@ -59,7 +58,7 @@ To open or create a named notebook instead, run `cm eda` (it opens `eda.ipynb`).
 
 ## 4. Ask something
 
-At the bottom of the notebook is the **ask line**. Click it, or press `Ctrl/Cmd+Shift+K` from anywhere in the notebook. Type a request and press `Enter`:
+At the bottom of the notebook is the **ask line**. Click it, or press `Ctrl/Cmd+Shift+Enter` from anywhere in the notebook. Type a request and press `Enter`:
 
 ```text
 Load sales.csv and show total revenue by region
@@ -115,9 +114,11 @@ Ordinary analysis runs straight away. The agent stops and waits for **Run** or *
 ## 9. Updating and uninstalling
 
 ```bash
-cd cellmate && git pull && uv tool install --force .   # update
-uv tool uninstall cellmate                              # uninstall
+uv tool upgrade jupyterlab-cellmate     # update
+uv tool uninstall jupyterlab-cellmate   # uninstall
 ```
+
+If you installed cellmate before the package was renamed from `cellmate`, run `uv tool uninstall cellmate` first, then install it again.
 
 Uninstalling leaves cellmate's state behind. Delete it by hand if you want it gone:
 

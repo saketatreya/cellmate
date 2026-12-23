@@ -249,3 +249,12 @@ def test_modules_ast_extract_dependency_closure_symbols_and_helper_appendix(tmp_
     md_txt = md_path.read_text()
     assert "Appendix: Helper Definitions" in md_txt
     assert md_txt.index("result = 42") < md_txt.index("giant_plot_helper")
+
+
+def test_audit_sees_definitions_under_magics():
+    for first in ("%%time\nmodel = 1", "%%capture\nmodel = 1", "%time model = int()", "model = %time int()"):
+        cells = [{"cell_type": "code", "id": "a", "source": first, "execution_count": 1},
+                 {"cell_type": "code", "id": "b", "source": "print(model)", "execution_count": 2}]
+        assert doctor.audit_cells(cells)["issues"] == [], first
+    bad = [{"cell_type": "code", "id": "a", "source": "x = '\0'", "execution_count": 1}]
+    assert [i["kind"] for i in doctor.audit_cells(bad)["issues"]] == ["syntax_error"]

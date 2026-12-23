@@ -4,13 +4,23 @@
  * Part of one notebook's NotebookAgent (agent.ts), which owns the shared state.
  */
 import { Cell, CodeCell, MarkdownCell } from '@jupyterlab/cells';
-import { KernelMessage } from '@jupyterlab/services';
+import { Kernel, KernelMessage } from '@jupyterlab/services';
 
 import { agentLabel } from './catalog';
 import { Msg } from './connection';
 import { lineDiff } from './diff';
 import { hideDiff, showDiff } from './mergediff';
-import { ICCMeta, IDeletedCell, el, extractPythonSignatures, meta, outputsText, parseVarsOutput, setMeta } from './util';
+import {
+  ICCMeta,
+  IDeletedCell,
+  defangRemoteImages,
+  el,
+  extractPythonSignatures,
+  meta,
+  outputsText,
+  parseVarsOutput,
+  setMeta
+} from './util';
 import { RISK, IToolResult, IDecision, Turn } from './turn';
 import { IPlan, planBody } from './plan';
 import type { NotebookAgent } from './agent';
@@ -176,8 +186,13 @@ export class ToolRunner {
         return { status: 'declined', note: d.reason };
       }
     }
-    const now = cell.model.sharedModel.getSource();
-    const r = await this.execute(t, cell as CodeCell);
+    const live = this.agent.cellById(cid);
+    if (!live) {
+      t.created = t.created.filter(id => id !== cid);
+      return { status: 'declined', note: 'the researcher deleted the cell' };
+    }
+    const now = live.model.sharedModel.getSource();
+    const r = await this.execute(t, live as CodeCell);
     return { ...r, cell_id: cid, edited: now !== code ? now : undefined };
   }
 
@@ -188,15 +203,15 @@ export class ToolRunner {
       return { status: 'failed', note: 'This notebook has no kernel running, so nothing can run. Ask the researcher to start one.' };
     }
     this.agent.kernelState.startCellTiming(cell.model.id);
-    t.executing = true;
     this.agent.decor.renderLive();
+    const unwatch = this.watchStart(t, sc.session.kernel, () => cell.outputArea.future?.msg.header.msg_id);
     let reply: KernelMessage.IExecuteReplyMsg | void = undefined;
     try {
       reply = await CodeCell.execute(cell, sc);
     } catch (e) {
       return { status: 'failed', note: `The run was cut off: ${e}`, outputs: cell.model.outputs.toJSON() };
     } finally {
-      t.executing = false;
+      unwatch();
       this.agent.varsCachedAt = 0;
       this.agent.inspectCache.clear();
       void this.agent.kernelState.finishCellTiming(cell, false);
@@ -217,6 +232,30 @@ export class ToolRunner {
     return { status: interrupted ? 'interrupted' : ok ? 'ok' : 'error', outputs };
   }
 
+  /**
+   * `t.executing` goes true only once the kernel actually starts the agent's request, not
+   * while it is queued behind the researcher's own running cell: Stop interrupts the kernel
+   * when it is set, and must never cut off their work. Stopped while queued, the agent's
+   * code is interrupted the moment it starts. Returns the clean-up.
+   */
+  private watchStart(t: Turn, kernel: Kernel.IKernelConnection, msgId: () => string | undefined): () => void {
+    const onMsg = (_: unknown, msg: KernelMessage.IIOPubMessage) => {
+      const id = msgId();
+      if (msg.header.msg_type !== 'execute_input' || !id || (msg.parent_header as any)?.msg_id !== id) {
+        return;
+      }
+      t.executing = true;
+      if (t.stopping) {
+        void kernel.interrupt();
+      }
+    };
+    kernel.iopubMessage.connect(onMsg);
+    return () => {
+      kernel.iopubMessage.disconnect(onMsg);
+      t.executing = false;
+    };
+  }
+
   private async toolPeek(t: Turn, code: string): Promise<IToolResult> {
     const sc = this.agent.panel.sessionContext;
     await sc.ready;
@@ -229,10 +268,12 @@ export class ToolRunner {
     t.live = `Looking at ${short}`;
     this.agent.decor.renderLive();
     const outputs: any[] = [];
-    t.executing = true;
     let reply: any;
+    let msgId: string | undefined;
+    const unwatch = this.watchStart(t, k, () => msgId);
     try {
       const f = k.requestExecute({ code, silent: false, store_history: false, allow_stdin: false, stop_on_error: false });
+      msgId = f.msg.header.msg_id;
       f.onIOPub = msg => {
         const ty = msg.header.msg_type;
         const c: any = msg.content;
@@ -248,7 +289,7 @@ export class ToolRunner {
     } catch (e) {
       return { status: 'failed', note: `The look was cut off: ${e}`, outputs };
     } finally {
-      t.executing = false;
+      unwatch();
     }
     t.activity.push({ title: `Looked at ${short}`, code, output: outputsText(outputs) });
     const interrupted = outputs.some(o => o.output_type === 'error' && o.ename === 'KeyboardInterrupt');
@@ -256,13 +297,16 @@ export class ToolRunner {
   }
 
   private async toolEditCell(t: Turn, id: string, code: string, run: boolean, risks: any[]): Promise<IToolResult> {
-    const cell = this.agent.cellById(String(id));
+    let cell = this.agent.cellById(String(id));
     if (!cell) {
       return { status: 'missing' };
     }
     const cid = cell.model.id;
     if (meta(cell).role === 'prompt') {
       return { status: 'failed', note: "That cell is the researcher's request; it can't be edited." };
+    }
+    if (cell.model.type === 'markdown') {
+      code = defangRemoteImages(String(code ?? ''));
     }
     if (!t.promptId && cid !== t.target) {
       this.agent.ensureRequest(t);
@@ -287,6 +331,9 @@ export class ToolRunner {
         this.agent.beforeEdit.set(`${t.id}:${cid}`, { outputs: cm.outputs.toJSON(), count: cm.executionCount });
       }
     }
+    if (review) {
+      setMeta(cell, { pending_review: before });
+    }
     cell.model.sharedModel.setSource(code);
     if (review) {
       // the diff must be visible: open a collapsed turn or folded helper that hides this cell
@@ -302,6 +349,16 @@ export class ToolRunner {
       }
       const d = await this.approveEdit(t, cell, before, code, needs, inEditor, run);
       hideDiff(cell);
+      const live = this.agent.cellById(cid);
+      if (!live) {
+        if (firstEdit) {
+          delete t.edits[cid];
+          this.agent.beforeEdit.delete(`${t.id}:${cid}`);
+        }
+        return { status: 'declined', note: d.reason || 'the researcher deleted the cell' };
+      }
+      cell = live;
+      setMeta(cell, { pending_review: undefined });
       if (!d.ok) {
         cell.model.sharedModel.setSource(before);
         if (cell.model.type === 'markdown') {
@@ -330,6 +387,7 @@ export class ToolRunner {
   }
 
   private toolInsertMarkdown(t: Turn, markdown: string, afterCellId?: string): IToolResult {
+    markdown = defangRemoteImages(String(markdown ?? ''));
     if (afterCellId === undefined) {
       const cell = this.agent.insertForTurn(t, 'markdown', markdown);
       this.agent.scrollTo(cell);
@@ -354,7 +412,7 @@ export class ToolRunner {
   }
 
   private async toolDeleteCell(t: Turn, id: string): Promise<IToolResult> {
-    const cell = this.agent.cellById(String(id));
+    let cell = this.agent.cellById(String(id));
     if (!cell) {
       return { status: 'missing' };
     }
@@ -377,13 +435,20 @@ export class ToolRunner {
         if (!d.ok) {
           return { status: 'declined', note: d.reason || 'they kept the cell' };
         }
+        cell = this.agent.cellById(cid) ?? cell;
+        if (cell.isDisposed) {
+          return { status: 'ok', cell_id: cid, note: 'the researcher had already deleted it' };
+        }
       }
       const idx = this.agent.indexOf(cid);
       const snap: IDeletedCell = {
         id: cid,
         index: idx,
         type: cell.model.type === 'markdown' ? 'markdown' : 'code',
-        source: cell.model.sharedModel.getSource()
+        source: cell.model.sharedModel.getSource(),
+        cell: cell.model.sharedModel.toJSON(),
+        after: this.anchorAbove(t, idx),
+        seq: t.deleted.length + t.moved.length
       };
       if (cell.model.type === 'code') {
         const cm = (cell as CodeCell).model;
@@ -402,6 +467,17 @@ export class ToolRunner {
     }
     this.agent.decor.scheduleDecorate();
     return { status: 'ok', cell_id: cid };
+  }
+
+  /** The id of the nearest cell above `index` that this turn didn't add (undo removes those). */
+  private anchorAbove(t: Turn, index: number): string | null {
+    for (let i = index - 1; i >= 0; i--) {
+      const id = this.agent.nb.widgets[i]?.model.id;
+      if (id && !t.created.includes(id)) {
+        return id;
+      }
+    }
+    return null;
   }
 
   private toolMoveCell(t: Turn, id: string, afterCellId: string): IToolResult {
@@ -427,7 +503,7 @@ export class ToolRunner {
         t.autoCheckpointed = true;
         this.agent.snapshots.saveCheckpoint(`Before: ${t.text.slice(0, 36)}`, 'auto');
       }
-      t.moved.push({ id: cid, fromIndex });
+      t.moved.push({ id: cid, fromIndex, after: this.anchorAbove(t, fromIndex), seq: t.deleted.length + t.moved.length });
     }
     const toIndex = afterIdx < 0 ? 0 : fromIndex > afterIdx ? afterIdx + 1 : afterIdx;
     this.agent.nb.model!.sharedModel.moveCell(fromIndex, toIndex);
@@ -622,11 +698,11 @@ export class ToolRunner {
       const row = el('div', 'mate-bar-actions');
       const ok = el('button', 'mate-btn mate-btn-primary');
       ok.type = 'button';
-      ok.title = 'Shortcut: Alt+Enter (or Ctrl/Cmd+Enter inside this cell)';
+      ok.title = 'Shortcut: Alt+Enter or Ctrl/Cmd+Enter, in this cell';
       ok.append(el('span', '', yes), el('span', 'mate-btn-kbd', 'Alt+↵'));
       const skip = el('button', 'mate-btn');
       skip.type = 'button';
-      skip.title = 'Shortcut: Alt+Backspace';
+      skip.title = 'Shortcut: Alt+Backspace, in this cell';
       skip.append(el('span', '', no), el('span', 'mate-btn-kbd', 'Alt+⌫'));
       const reason = el('input', 'mate-reason');
       reason.placeholder = reasonPlaceholder;
@@ -636,12 +712,41 @@ export class ToolRunner {
       for (const ev of ['keydown', 'focusin', 'mousedown']) {
         bar.addEventListener(ev, e => e.stopPropagation());
       }
+      let host = cell;
+      let settled = false;
+      // a move disposes the cell widget and inserts a copy with the same id: follow it there;
+      // if the cell is gone for good, the researcher deleted it
+      const onGone = () => {
+        requestAnimationFrame(() => {
+          if (settled) {
+            return;
+          }
+          const again = this.agent.cellById(cellId);
+          if (!again || again.isDisposed) {
+            done({ ok: false, reason: 'the researcher deleted the cell' });
+            return;
+          }
+          host = again;
+          again.addClass('mate-waiting');
+          again.disposed.connect(onGone);
+          const slot = this.agent.slot(again, where) ?? again.node;
+          if (where === 'header') {
+            slot.prepend(bar);
+          } else {
+            slot.append(bar);
+          }
+        });
+      };
+      const cellId = cell.model.id;
+      cell.disposed.connect(onGone);
       const done = (d: IDecision) => {
+        settled = true;
+        host.disposed.disconnect(onGone);
         if (this.agent.activeApproval?.owner === bar) {
           this.agent.activeApproval = null;
         }
         bar.remove();
-        cell.removeClass('mate-waiting');
+        host.removeClass('mate-waiting');
         t.approvals.delete(cancel);
         t.waiting = t.approvals.size > 0;
         this.agent.setTabBadge(this.agent.turn ? (t.waiting ? 'waiting' : 'working') : null);
@@ -664,11 +769,11 @@ export class ToolRunner {
           rejectFn();
         }
       });
-      const host = this.agent.slot(cell, where) ?? cell.node;
+      const into = this.agent.slot(cell, where) ?? cell.node;
       if (where === 'header') {
-        host.prepend(bar);
+        into.prepend(bar);
       } else {
-        host.append(bar);
+        into.append(bar);
       }
       this.agent.decor.renderLive();
       this.agent.revealWait(cell, bar);

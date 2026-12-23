@@ -110,7 +110,7 @@ while True:
         mcp_url = p["mcpServers"][0]["url"]
         mcp_name = p["mcpServers"][0]["name"]
         assert p["_meta"]["antigravity"]["systemPrompt"]["append"]
-        time.sleep(0.4)  # like the real one, a session takes a moment to start
+        time.sleep(float(__import__("os").environ.get("FAKE_AGY_START_SECS", "0.4")))  # a session takes a moment
         session = "agy-fake-1"
         send({"jsonrpc": "2.0", "id": mid, "result": {
             "sessionId": session,

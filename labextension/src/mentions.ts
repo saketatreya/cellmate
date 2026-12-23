@@ -101,7 +101,7 @@ export const SLASH_COMMANDS: ISlashCommand[] = [
   },
   {
     name: 'drawer',
-    summary: 'Toggle the right-side Research Drawer (Ctrl/Cmd+Shift+L)',
+    summary: 'Toggle the right-side Research Drawer (Ctrl/Cmd+Shift+Y)',
     immediate: true
   },
   {

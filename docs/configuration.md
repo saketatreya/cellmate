@@ -69,9 +69,9 @@ The model chip at the right end of the ask line opens a menu listing each instal
 |---|---|---|---|
 | `Ctrl/Cmd+K` | Notebook | `cellmate:ask` | Ask about the active cell or the selected cells, on a line in the cell header |
 | `P` | Notebook, command mode | `cellmate:to-prompt` | Turn the active cell into an editable request cell |
-| `Ctrl/Cmd+Shift+K` | Notebook | `cellmate:focus` | Focus the ask line at the end of the notebook |
-| `Ctrl/Cmd+Shift+L` | Anywhere | `cellmate:drawer` | Toggle the Research Drawer |
-| `Ctrl/Cmd+Shift+I` | Anywhere | `cellmate:chat` | Toggle Research Chat |
+| `Ctrl/Cmd+Shift+Enter` | Notebook | `cellmate:focus` | Focus the ask line at the end of the notebook |
+| `Ctrl/Cmd+Shift+Y` | Anywhere | `cellmate:drawer` | Toggle the Research Drawer |
+| `Ctrl/Cmd+Shift+O` | Anywhere | `cellmate:chat` | Toggle Research Chat |
 
 These keys are built in and can't be rebound:
 
@@ -81,14 +81,16 @@ These keys are built in and can't be rebound:
 | `Alt+↑` / `Alt+↓` | Ask line | Previous / next request from history |
 | `@`, `/` | Ask line | Mention autocomplete / slash commands (`↑`/`↓`, `Enter` or `Tab` to pick) |
 | `Esc`, or `↑` in an empty ask line | Ask line | Back to the notebook in command mode |
-| `Alt+Enter` (`Ctrl/Cmd+Enter` in the waiting cell) | Pending diff or risky run | Accept (and run) |
-| `Alt+Backspace` | Pending diff or risky run | Reject or skip |
+| `Alt+Enter` (or `Ctrl/Cmd+Enter`) in the waiting cell or an ask line | Pending diff or risky run | Accept (and run) |
+| `Alt+Backspace` in the waiting cell or an ask line | Pending diff or risky run | Reject or skip |
 | `1`–`6` | Choice chips showing | Pick that option |
 | `Alt`+drag | Over a figure | Crop a region and ask about it |
 | `Shift+Enter` | Request cell (edit mode) | Send it; on an already-answered request, undo the old answer and ask again |
 | `I, I` | Notebook, command mode | Interrupt the kernel **and** stop the agent |
 
-`Ctrl/Cmd+Shift+L` and `Ctrl/Cmd+Shift+I` also work while focus is in the ask line, the Drawer or the chat input.
+The approval keys work only from the waiting cell (focused, or selected in command mode) or from an ask line. Elsewhere `Alt+Enter` keeps its JupyterLab meaning (run the selected cell and insert one below), so it can never approve a change you aren't looking at.
+
+`Ctrl/Cmd+Shift+Y` and `Ctrl/Cmd+Shift+O` also work while focus is in the ask line, the Drawer or the chat input.
 
 To rebind, open **Settings → Settings Editor → Keyboard Shortcuts** (JSON), and in `shortcuts` disable the default and add your own:
 
@@ -96,7 +98,7 @@ To rebind, open **Settings → Settings Editor → Keyboard Shortcuts** (JSON), 
 {
   "shortcuts": [
     { "command": "cellmate:ask", "keys": ["Accel K"], "selector": ".jp-Notebook", "disabled": true },
-    { "command": "cellmate:ask", "keys": ["Accel Shift J"], "selector": ".jp-Notebook" }
+    { "command": "cellmate:ask", "keys": ["Accel ;"], "selector": ".jp-Notebook" }
   ]
 }
 ```

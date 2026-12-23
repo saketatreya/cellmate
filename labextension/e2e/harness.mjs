@@ -238,7 +238,7 @@ export async function start({ scenario, notebook = 'e2e', files = {}, env: extra
     async openDrawer() {
       const open = await page.evaluate(() => !!document.querySelector('#cellmate-research-drawer:not(.lm-mod-hidden)'));
       if (!open) {
-        await page.keyboard.press('Control+Shift+L');
+        await page.keyboard.press('Control+Shift+Y');
         await page.waitForSelector('#cellmate-research-drawer:not(.lm-mod-hidden)', { timeout: 5000 });
       }
     },

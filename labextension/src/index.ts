@@ -3,11 +3,12 @@
  *
  * Ask on the line at the end of a notebook, or on any cell with Ctrl/Cmd+K. The
  * agent's code and notes arrive as ordinary cells; its changes to your cells
- * show as diffs inside them; a toggleable Research Drawer (Ctrl/Cmd+Shift+L)
+ * show as diffs inside them; a toggleable Research Drawer (Ctrl/Cmd+Shift+Y)
  * holds the turn outline, pinned comparison figures, and shared project notes;
- * and a General Research Chat window (Ctrl/Cmd+Shift+I) lets you brainstorm or
+ * and a General Research Chat window (Ctrl/Cmd+Shift+O) lets you brainstorm or
  * inspect the active notebook read-only without adding cells.
  */
+import { CommandRegistry } from '@lumino/commands';
 import { ILabShell, JupyterFrontEnd, JupyterFrontEndPlugin } from '@jupyterlab/application';
 import { ICommandPalette } from '@jupyterlab/apputils';
 import { INotebookTracker, NotebookPanel } from '@jupyterlab/notebook';
@@ -400,22 +401,27 @@ const plugin: JupyterFrontEndPlugin<void> = {
       }
     }
 
-    // Ensure Ctrl/Cmd+Shift+L (Drawer) and Ctrl/Cmd+Shift+I (Chat) work even when
-    // focus is inside AskLine, ResearchDrawer, or ChatPanel (which set data-lm-suppress-shortcuts).
+    // The Drawer and Chat shortcuts also work while focus is inside AskLine, ResearchDrawer
+    // or ChatPanel (which set data-lm-suppress-shortcuts). Reads the live key bindings, so
+    // shortcuts changed in Settings work there too.
     window.addEventListener(
       'keydown',
       e => {
-        if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey) {
-          const k = e.key.toLowerCase();
-          if (k === 'l' && drawer) {
-            e.preventDefault();
-            e.stopPropagation();
-            void app.commands.execute('cellmate:drawer');
-          } else if (k === 'i' && chatPanel) {
-            e.preventDefault();
-            e.stopPropagation();
-            void app.commands.execute('cellmate:chat');
-          }
+        if (!(e.target as HTMLElement | null)?.closest?.('[data-lm-suppress-shortcuts]')) {
+          return; // JupyterLab handles it
+        }
+        const stroke = CommandRegistry.keystrokeForKeydownEvent(e);
+        const hit = app.commands.keyBindings.find(
+          b =>
+            (b.command === 'cellmate:drawer' || b.command === 'cellmate:chat') &&
+            b.keys.length === 1 &&
+            b.keys[0] === stroke
+        );
+        // a bare key would swallow typing: only take ones with a modifier
+        if (hit && (e.ctrlKey || e.metaKey || e.altKey)) {
+          e.preventDefault();
+          e.stopPropagation();
+          void app.commands.execute(hit.command);
         }
       },
       true

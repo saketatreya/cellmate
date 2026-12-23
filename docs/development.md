@@ -155,7 +155,7 @@ A tool touches four places, plus the fakes and the docs:
 1. Add an entry to `SLASH_COMMANDS` in `labextension/src/mentions.ts` (`name`, `args`, `summary`, and `immediate: true` only if it takes no arguments and should run as soon as it's picked from the menu; a command with arguments is put in the line for the user to finish).
 2. Handle it in `agent.ts`: in `handleImmediateSlash` for direct actions, or in `expandSlashPrompt` to turn it into a prompt (optionally with `agentOverride`/`verify` options).
 3. Add a parsing assertion to `labextension/test/unit.test.mjs`.
-4. Document it in the slash tables in `README.md` and `docs/usage.md` (and the prompt text in `docs/agent-tools.md`).
+4. Document it in the slash table in `docs/usage.md` (and the prompt text in `docs/agent-tools.md`).
 
 ### Add a setting
 
@@ -203,4 +203,5 @@ Write an adapter in `server/agents/` that keeps one process per conversation, im
 - There's no linter or formatter configured. Match the surrounding style. Python uses `from __future__ import annotations` and type hints where they help. TypeScript is strict (see `tsconfig.json`).
 - Keep `.ipynb` files portable: cellmate state goes under the `cellmate` metadata key, and bulky or private state goes under `$XDG_STATE_HOME`, never into the project.
 - Anything that executes agent code must go through `risk.check` and the approval path. Anything that writes files from the server must validate paths with `modules.safe_module_path` (or an equivalent check that the path stays inside the root).
+- `docs/demo.gif` is recorded by `cd labextension && node e2e/demo.mjs` (needs ffmpeg). Re-record it when the ask line or turn UI changes.
 - Update the docs in `docs/` and the README in the same change as the behaviour.

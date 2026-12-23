@@ -21,6 +21,21 @@ _OPAQUE_REPR = re.compile(
 _IMAGE_MIMES = ("image/png", "image/jpeg", "image/webp")
 
 
+# the tags cellmate wraps context in; text from files, papers and outputs mustn't open or close them
+_WRAPPER_TAG = re.compile(
+    r"<(?=/?(?:notebook_context|paper|project_memory|project_research_notes|referenced_notebook|"
+    r"referenced_symbol|prior_chat_transcript)(?![\w-]))", re.I)
+
+
+def neutralize(text) -> str:
+    return _WRAPPER_TAG.sub("‹", str(text))
+
+
+def attr(value) -> str:
+    """An untrusted value for a double-quoted attribute of a wrapper tag."""
+    return neutralize(value).replace('"', "&quot;").replace("\n", " ").replace("\r", " ")
+
+
 def _join(x) -> str:
     return "".join(x) if isinstance(x, list) else (x or "")
 
@@ -277,8 +292,7 @@ def read_notes(root: str) -> tuple[str, str]:
     full = notes_path(root)
     rel = os.path.relpath(full, root).replace(os.sep, "/")
     try:
-        with open(full, encoding="utf-8") as f:
-            return rel, f.read()
+        return rel, memory.read_text(full)
     except OSError:
         return rel, ""
 
@@ -342,16 +356,16 @@ def referenced_notebooks(prompt_text: str, root: str, current_path: str) -> list
 def context_block(ctx: dict, *, path: str, kernel_cwd: str, root: str, first_turn: bool,
                   prompt_text: str = "") -> str:
     """The <notebook_context> block prepended to each request."""
-    parts = [f"Notebook: {path}  (kernel working directory: {kernel_cwd}; project root: {root})"]
+    parts = [neutralize(f"Notebook: {path}  (kernel working directory: {kernel_cwd}; project root: {root})")]
     if ctx.get("kernel"):
-        parts.append(f"Kernel: {ctx['kernel']}")
+        parts.append(f"Kernel: {neutralize(ctx['kernel'])}")
     if ctx.get("gpu"):
-        parts.append(f"GPU: {ctx['gpu']}")
+        parts.append(f"GPU: {neutralize(ctx['gpu'])}")
     if first_turn and ctx.get("forked_from"):
         ff = ctx["forked_from"]
         src_p = ff.get("path") if isinstance(ff, dict) else str(ff)
         if src_p:
-            parts.append(f"Branch lineage: forked from {src_p}")
+            parts.append(f"Branch lineage: forked from {neutralize(src_p)}")
     if first_turn and ctx.get("rewound"):
         parts.append("The researcher rewound the notebook to here: later turns were deleted to clear "
                      "context, and this is a fresh conversation. The cells now in the notebook are the "
@@ -368,14 +382,14 @@ def context_block(ctx: dict, *, path: str, kernel_cwd: str, root: str, first_tur
                      "gone (cells are still in the notebook; re-run what you need).")
     if ctx.get("stale"):
         parts.append("Note: these cells were edited after their last run (their displayed outputs "
-                     "and kernel variables reflect the older code): " + ", ".join(ctx["stale"]))
+                     "and kernel variables reflect the older code): " + neutralize(", ".join(ctx["stale"])))
     if ctx.get("out_of_date"):
         parts.append("Out of date: these cells ran before something they depend on changed, so their "
                      "outputs and the variables they made may not match the notebook. Re-run them (or "
                      "say so) before relying on their results:\n"
-                     + "\n".join(f"- {line}" for line in ctx["out_of_date"][:20]))
+                     + "\n".join(f"- {neutralize(line)}" for line in ctx["out_of_date"][:20]))
     if ctx.get("variables") is not None:
-        parts.append("Variables in the kernel:\n" + (ctx["variables"].strip() or "(none)"))
+        parts.append("Variables in the kernel:\n" + (neutralize(ctx["variables"].strip()) or "(none)"))
     elif ctx.get("busy"):
         parts.append("The kernel is busy running a cell, so variables aren't listed; your code "
                      "will queue behind it.")
@@ -383,18 +397,18 @@ def context_block(ctx: dict, *, path: str, kernel_cwd: str, root: str, first_tur
         rel_notes, notes_text = read_notes(root)
         if notes_text.strip():
             parts.append(f"<project_research_notes path={rel_notes!r}>\n"
-                         f"{notes_excerpt(notes_text.strip(), rel_notes)}\n</project_research_notes>")
+                         f"{neutralize(notes_excerpt(notes_text.strip(), rel_notes))}\n</project_research_notes>")
         mem = memory.digest(root)
         if mem:
             parts.append("<project_memory>\nWhat this project has established so far (findings and "
                          "logged runs, from .cellmate/; search_project finds more):\n"
-                         f"{mem}\n</project_memory>")
+                         f"{neutralize(mem)}\n</project_memory>")
     parts.extend(papers.context_for(prompt_text, root))
     cells = ctx.get("cells") or []
     if first_turn and cells:
-        parts.append("Notebook outline (read_notebook for full cells):\n" + outline(cells))
+        parts.append("Notebook outline (read_notebook for full cells):\n" + neutralize(outline(cells)))
     for rel_nb, digest in referenced_notebooks(prompt_text, root, path):
-        parts.append(f"<referenced_notebook path={rel_nb!r}>\n{digest}\n</referenced_notebook>")
+        parts.append(f"<referenced_notebook path={rel_nb!r}>\n{neutralize(digest)}\n</referenced_notebook>")
     from . import modules as proj_modules
     for sym in proj_modules.referenced_symbols(prompt_text, root):
         parts.append(
@@ -406,17 +420,17 @@ def context_block(ctx: dict, *, path: str, kernel_cwd: str, root: str, first_tur
     if ran:
         shown = []
         for c in ran[-12:]:
-            t = cell_to_text(c)
+            t = neutralize(cell_to_text(c))
             if budget - len(t) < 0:
-                shown.append(f"{_cell_line(c)} (not shown: context full; use read_notebook)")
+                shown.append(f"{neutralize(_cell_line(c))} (not shown: context full; use read_notebook)")
                 continue
             budget -= len(t)
             shown.append(t)
         parts.append("Since your last turn the researcher ran:\n\n" + "\n\n".join(shown))
     attached = ctx.get("attached") or []
     if len(attached) > 1:
-        body = "\n\n".join(cell_to_text(c, limit=6000) for c in attached)
+        body = "\n\n".join(neutralize(cell_to_text(c, limit=6000)) for c in attached)
         parts.append(f"The researcher selected these {len(attached)} cells to ask about:\n\n" + body)
     elif len(attached) == 1:
-        parts.append("The researcher is asking about this cell:\n" + cell_to_text(attached[0], limit=8000))
+        parts.append("The researcher is asking about this cell:\n" + neutralize(cell_to_text(attached[0], limit=8000)))
     return "<notebook_context>\n" + "\n\n".join(parts) + "\n</notebook_context>"

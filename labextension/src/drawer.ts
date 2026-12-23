@@ -1,5 +1,5 @@
 /**
- * Toggleable right-side Research Drawer (Ctrl/Cmd+Shift+L) organized into 3
+ * Toggleable right-side Research Drawer (Ctrl/Cmd+Shift+Y) organized into 3
  * focused tabs so it never feels crowded:
  *  - Fixed Top Bar: Quick Hygiene Actions (Check, Fork, + Checkpoint, Report .md, Script .py) + Audit banner
  *  - Tab 1 ("Notebook"): Turns & Outline + Checkpoints Timeline (Restore & Fork)
@@ -139,6 +139,8 @@ export class ResearchDrawer extends Widget {
   private notebooksBody: HTMLDivElement;
   private saveTimer: number | null = null;
   private editingNotes = false;
+  /** The server's text that the notes box's content is based on (see flushNotesSave). */
+  private notesBase: string | null = null;
 
   private findingsBody!: HTMLDivElement;
   private findingsCount!: HTMLSpanElement;
@@ -156,7 +158,7 @@ export class ResearchDrawer extends Widget {
     super();
     this.id = 'cellmate-research-drawer';
     this.title.icon = drawerIcon;
-    this.title.caption = 'Cellmate Research Drawer (Ctrl/Cmd+Shift+L)';
+    this.title.caption = 'Cellmate Research Drawer (Ctrl/Cmd+Shift+Y)';
     this.addClass('mate-drawer');
     this.node.setAttribute('data-lm-suppress-shortcuts', '');
     for (const ev of ['keydown', 'keyup', 'keypress', 'paste', 'copy', 'cut']) {
@@ -674,7 +676,9 @@ export class ResearchDrawer extends Widget {
         const del = el('button', 'mate-link', '×');
         del.type = 'button';
         del.title = 'Delete checkpoint';
-        del.addEventListener('click', () => this.active?.deleteCheckpoint(ck.id));
+        del.addEventListener('click', () =>
+          this.confirmDelete(`Delete checkpoint “${ck.label}”?`, () => this.active?.deleteCheckpoint(ck.id))
+        );
         top.append(del);
 
         const bottom = el('div', 'mate-ckpt-foot');
@@ -869,9 +873,22 @@ export class ResearchDrawer extends Widget {
 
   refreshNotes(): void {
     this.notesPathBadge.textContent = this.conn.notes.path;
-    if (!this.editingNotes && this.notesEditor.value !== this.conn.notes.text) {
-      this.notesEditor.value = this.conn.notes.text;
+    const incoming = this.conn.notes.text;
+    const box = this.notesEditor;
+    const dirty = this.notesBase !== null && box.value !== this.notesBase;
+    if (!this.editingNotes && !dirty) {
+      box.value = incoming;
+    } else if (this.notesBase !== null && incoming !== this.notesBase) {
+      // edited here while the file changed (the agent logged a finding): keep both
+      const known = new Set([...this.notesBase.split('\n'), ...box.value.split('\n')]);
+      const extra = incoming.split('\n').filter(l => l.trim() && !known.has(l));
+      if (extra.length) {
+        const [a, b] = [box.selectionStart, box.selectionEnd];
+        box.value = box.value.replace(/\n*$/, '\n') + extra.join('\n') + '\n';
+        box.setSelectionRange(a, b);
+      }
     }
+    this.notesBase = incoming;
   }
 
   refreshModulesList(): void {
@@ -992,8 +1009,10 @@ export class ResearchDrawer extends Widget {
       this.notesStatus.textContent = '';
       return;
     }
+    const base = this.notesBase ?? this.conn.notes.text;
     this.conn.notes = { ...this.conn.notes, text: this.notesEditor.value };
-    if (this.conn.send({ type: 'notes_save', text: this.notesEditor.value })) {
+    this.notesBase = this.notesEditor.value;
+    if (this.conn.send({ type: 'notes_save', text: this.notesEditor.value, base })) {
       this.notesStatus.textContent = 'Saved';
       window.setTimeout(() => {
         if (this.notesStatus.textContent === 'Saved') {

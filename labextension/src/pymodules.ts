@@ -163,7 +163,8 @@ export class PyModules {
     }
     const hostCell = (t.promptId && this.agent.cellById(t.promptId)) || (t.target && this.agent.cellById(t.target)) || null;
     if (!hostCell) {
-      return { status: 'ok' };
+      // nowhere to show the review (the request cell was deleted): never change it unseen
+      return { status: 'declined', note: `the review of ${args.path} couldn't be shown, so it wasn't changed` };
     }
     const who = agentLabel(this.agent.conn.agents, t.agent);
     const bar = el('div', 'mate-bar mate-bar-review mate-mod-review');

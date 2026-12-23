@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import time
 
 log = logging.getLogger("cellmate")
@@ -132,6 +133,21 @@ def _ckpt_path(root: str, nb_path: str) -> Path:
     key = hashlib.sha1(norm.encode("utf-8")).hexdigest()[:16]
     stem = re.sub(r"[^a-zA-Z0-9._-]+", "-", Path(norm).stem or "nb").strip("-")[:32]
     return project_state_dir(root) / "checkpoints" / f"{stem}-{key}.json"
+
+
+def move_checkpoints(root: str, old_nb: str, new_nb: str, *, keep_old: bool = False) -> bool:
+    """A notebook was renamed (or saved under a new name, `keep_old`): its checkpoints go too."""
+    src, dst = _ckpt_path(root, old_nb), _ckpt_path(root, new_nb)
+    if src == dst or not src.exists() or dst.exists():
+        return False
+    try:
+        if keep_old:
+            shutil.copyfile(src, dst)
+        else:
+            src.replace(dst)
+    except OSError:
+        return False
+    return True
 
 
 def _ckpt_summary(item: dict) -> dict:

@@ -3,9 +3,9 @@ requires = ["hatchling>=1.21"]
 build-backend = "hatchling.build"
 
 [project]
-name = "cellmate"
+name = "jupyterlab-cellmate"  # "cellmate" on PyPI is an unrelated Excel library; the import stays `cellmate`
 version = "0.3.0"
-description = "A research notebook with Claude Code and Antigravity agents built into JupyterLab"
+description = "Claude Code in Jupyter, where the notebook is the chat"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -38,6 +38,11 @@ dependencies = [
     "matplotlib",
 ]
 
+[project.urls]
+Homepage = "https://github.com/saketatreya/cellmate"
+Documentation = "https://github.com/saketatreya/cellmate/blob/main/docs/README.md"
+Issues = "https://github.com/saketatreya/cellmate/issues"
+
 [project.optional-dependencies]
 api = ["anthropic>=2.23"]  # only for the legacy %%claude -b api magic
 test = ["pytest"]
@@ -56,7 +61,10 @@ packages = ["src/cellmate"]
 "jupyter-config/lab-overrides" = "share/jupyter/lab/settings/overrides.d"
 
 [tool.hatch.build.targets.sdist]
-exclude = ["labextension/node_modules", "labextension/lib", ".venv"]
+# an explicit list: never sweep in untracked scratch files (data, notebooks) from a checkout
+only-include = ["src", "jupyter-config", "labextension", "tests", "docs", "README.md", "LICENSE", "pyproject.toml"]
+exclude = ["labextension/node_modules", "labextension/lib", "labextension/.yarn/cache", "**/__pycache__",
+           "labextension/e2e/scenarios/__pycache__", "*.tsbuildinfo"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

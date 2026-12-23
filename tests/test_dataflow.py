@@ -83,3 +83,31 @@ def test_reset_forgets_runs(tmp_path):
     tr.ran("A", "x = 1", str(tmp_path))
     tr.reset()
     assert tr.stale(_cells(("A", "x = 1"), ("B", "y = x"))) == {}
+
+
+def test_magic_cells_are_analyzed(tmp_path):
+    for src in ("%%time\nmodel = 1", "%%capture out\nmodel = 1", "%time model = f()", "model = %time f()"):
+        assert "model" in dataflow.analyze(src, str(tmp_path)).defs, src
+    assert "out" in dataflow.analyze("%%capture out\npass", str(tmp_path)).defs
+    # %%timeit reads names but what it binds stays inside the timing loop
+    a = dataflow.analyze("%%timeit -n 10 -r 3\ny = model + 1", str(tmp_path))
+    assert a.uses == {"model"} and not a.defs
+
+
+def test_rerunning_an_import_is_not_a_change(tmp_path):
+    t = dataflow.Tracker()
+    cells = [{"id": "a", "source": "import numpy as np"}, {"id": "b", "source": "x = np.arange(3)"}]
+    for c in cells:
+        t.ran(c["id"], c["source"], str(tmp_path))
+    t.ran("a", cells[0]["source"], str(tmp_path))
+    t.ran("a", cells[0]["source"], str(tmp_path))
+    assert t.stale(cells) == {}
+    cells[0]["source"] = "import jax.numpy as np"
+    t.ran("a", cells[0]["source"], str(tmp_path))
+    assert t.stale(cells)["b"]["names"] == ["np"]
+
+
+def test_nul_characters_do_not_raise(tmp_path):
+    dataflow.analyze("x = '\0'", str(tmp_path))
+    a = dataflow.analyze("parts = x.split('\\0')", str(tmp_path))
+    assert a.defs == {"parts"}

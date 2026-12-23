@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 from typing import Any
 
+from .outputs import neutralize
+
 _SKIP_DIRS = {
     ".git", ".venv", "venv", "env", "node_modules", "__pycache__", ".ipynb_checkpoints",
     ".pytest_cache", ".mypy_cache", ".ruff_cache", "dist", "build", "target", ".cellmate",
@@ -79,6 +81,11 @@ def safe_module_path(root: str, rel_path: str) -> tuple[Path, str]:
     parts = [p for p in raw.split("/") if p and p != "."]
     if not parts or any(p == ".." or p in _SKIP_DIRS for p in parts):
         raise ValueError(f"disallowed module path: {rel_path!r}")
+    real_root = Path(root).resolve()
+    # An existing file is used under its own name (e.g. `train-model.py`)
+    exact = (real_root / "/".join(parts)).resolve()
+    if real_root in exact.parents and exact.is_file():
+        return exact, exact.relative_to(real_root).as_posix()
     # Sanitize leaf module filename if user passed hyphens or leading digits
     stem = Path(parts[-1]).stem
     if stem != "__init__":
@@ -86,7 +93,6 @@ def safe_module_path(root: str, rel_path: str) -> tuple[Path, str]:
         if clean_stem[0].isdigit():
             clean_stem = f"mod_{clean_stem}"
         parts[-1] = f"{clean_stem}.py"
-    real_root = Path(root).resolve()
     full = (real_root / "/".join(parts)).resolve()
     if full == real_root or real_root not in full.parents:
         raise ValueError(f"path escapes project root: {rel_path!r}")
@@ -241,7 +247,7 @@ def referenced_symbols(prompt_text: str, root: str) -> list[dict]:
                     "symbol": sym_name,
                     "start_line": start,
                     "end_line": end,
-                    "source": snippet,
+                    "source": neutralize(snippet),
                 })
                 break
         if len(found) >= 5:
@@ -303,6 +309,8 @@ def extract_cells_to_module(
     import & constant closure from earlier cells, returning replacement cell code
     and undo snapshot info."""
     full_dest, norm_rel = safe_module_path(root, dest_rel_path)
+    if not full_dest.stem.isidentifier():
+        raise ValueError(f"{norm_rel} can't be imported (not a valid module name); choose another file")
     target_set = {str(cid) for cid in target_cell_ids if cid}
 
     # Locate target cells in notebook order
@@ -328,7 +336,7 @@ def extract_cells_to_module(
         raw = _clean_ipython_source(_join(c.get("source")))
         try:
             tree = ast.parse(raw)
-        except SyntaxError:
+        except (SyntaxError, ValueError):
             continue
         src_lines = raw.splitlines()
         for stmt in tree.body:
@@ -343,7 +351,7 @@ def extract_cells_to_module(
     # 2. Split target cell(s) into extracted definitions vs remaining driver statements
     extracted_blocks: list[tuple[str, str]] = []  # (symbol_name, source_text)
     extracted_nodes: list[ast.AST] = []
-    local_imports: list[str] = []
+    local_imports: dict[str, set[str]] = {}  # import statement in a target cell -> names it binds
     driver_Remainder_by_cell: dict[str, list[str]] = {}
 
     for idx in matched_indices:
@@ -355,6 +363,12 @@ def extract_cells_to_module(
             tree = ast.parse(cleaned)
         except SyntaxError as e:
             raise ValueError(f"syntax error in cell: {e.msg} (line {e.lineno})") from e
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                bound = _import_bindings(stmt)
+                # a star import binds unknown names, marked "*" so that it is always kept
+                local_imports[ast.unparse(stmt)] = set(bound) | ({"*"} if any(
+                    a.name == "*" for a in stmt.names) else set())
         orig_lines = raw.splitlines()
         rem_chunks: list[str] = []
         for stmt in tree.body:
@@ -371,12 +385,7 @@ def extract_cells_to_module(
                 cname = _is_constant_assign(stmt)[0]
                 extracted_blocks.append((cname, chunk))
                 extracted_nodes.append(stmt)
-            elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
-                for b_stmt in _import_bindings(stmt).values():
-                    if b_stmt not in local_imports:
-                        local_imports.append(b_stmt)
-                rem_chunks.append(chunk)
-            else:
+            elif not isinstance(stmt, (ast.Import, ast.ImportFrom)):
                 rem_chunks.append(chunk)
         driver_Remainder_by_cell[cid] = rem_chunks
 
@@ -456,15 +465,23 @@ def extract_cells_to_module(
             pass
 
     new_imports = [imp for imp in needed_imports if imp not in existing_imports]
-    pieces: list[str] = []
-    if kept_existing_body:
-        if new_imports:
-            # Insert missing imports right after any module docstring / existing imports, or at top
-            pieces.append("\n".join(new_imports))
-        pieces.append(kept_existing_body)
-    else:
-        if new_imports:
-            pieces.append("\n".join(new_imports))
+    head, body = "", kept_existing_body
+    if new_imports and body:
+        # new imports go below the module docstring and `from __future__` imports
+        try:
+            stmts = ast.parse(body).body
+        except (SyntaxError, ValueError):
+            stmts = []
+        end = 0
+        for i, stmt in enumerate(stmts):
+            docstring = (i == 0 and isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant)
+                         and isinstance(stmt.value.value, str))
+            if not (docstring or isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__"):
+                break
+            end = stmt.end_lineno
+        body_lines = body.splitlines()
+        head, body = "\n".join(body_lines[:end]), "\n".join(body_lines[end:])
+    pieces: list[str] = [head, "\n".join(new_imports), body]
     if needed_consts:
         pieces.append("\n".join(needed_consts))
     pieces.append("\n\n\n".join(block for _, block in extracted_blocks))
@@ -485,11 +502,21 @@ def extract_cells_to_module(
     trailing_driver: list[str] = []
     for idx in matched_indices:
         cid = str(all_cells[idx].get("id") or idx)
-        for chunk in driver_Remainder_by_cell.get(cid, []):
-            # Keep non-import execution lines (or imports still used by those lines)
-            if not chunk.lstrip().startswith(("import ", "from ")):
-                trailing_driver.append(chunk)
-    replacement_code = import_stmt + ("\n\n" + "\n".join(trailing_driver) if trailing_driver else "")
+        trailing_driver.extend(driver_Remainder_by_cell.get(cid, []))
+    # Keep the imports that the remaining statements or later cells still use
+    later = trailing_driver + [
+        _join(c.get("source")) for i, c in enumerate(all_cells)
+        if i > matched_indices[0] and i not in matched_indices and c.get("cell_type") == "code"
+    ]
+    still_used: set[str] = {"*"}
+    for code in later:
+        try:
+            still_used |= _collect_free_names([ast.parse(_clean_ipython_source(code))])
+        except (SyntaxError, ValueError):
+            continue
+    kept_imports = [stmt for stmt, names in local_imports.items() if names & still_used]
+    replacement_code = "\n".join(kept_imports + [import_stmt]) + (
+        "\n\n" + "\n".join(trailing_driver) if trailing_driver else "")
 
     return {
         "rel_path": norm_rel,
@@ -509,7 +536,7 @@ def cell_local_module_imports(root: str, code: str) -> list[str]:
     cleaned = _clean_ipython_source(code or "")
     try:
         tree = ast.parse(cleaned)
-    except SyntaxError:
+    except (SyntaxError, ValueError):
         return []
     known = {m["module"]: m["path"] for m in index_project_modules(root)}
     matched: list[str] = []

@@ -124,7 +124,7 @@ test('a checkpoint restores the notebook to before later turns', async () => {
   }
   await h.page.waitForTimeout(1500);
   assert.ok(!(await sources()).some(s => s.includes('i * 3')), 'plot turn gone');
-  await h.page.keyboard.press('Control+Shift+L');
+  await h.page.keyboard.press('Control+Shift+Y');
   await h.closeToasts();
 });
 
@@ -158,9 +158,68 @@ test('a plot can be pinned to the Research Drawer', async () => {
   await h.page.waitForTimeout(500);
   await h.drawerTab('Inspect');
   assert.ok((await h.page.locator('#cellmate-research-drawer img').count()) >= 1);
-  await h.page.keyboard.press('Control+Shift+L');
+  await h.page.keyboard.press('Control+Shift+Y');
+});
+
+test('Undo restores several deleted cells in their order, with their ids', async () => {
+  await h.ask('make abc');
+  await h.save();
+  const ids = Object.fromEntries(
+    h.readNb().cells.filter(c => /^[abc]_val = /.test(srcOf(c))).map(c => [srcOf(c)[0], c.id])
+  );
+  await h.send('delete b and c');
+  for (let i = 0; i < 2; i++) {
+    await h.page.waitForSelector('.mate-bar-review', { timeout: 30000 });
+    await h.page.keyboard.press('Alt+Enter');
+    await h.page.waitForTimeout(300);
+  }
+  await h.idle();
+  assert.ok(!(await sources()).some(s => /^[bc]_val/.test(s)), 'deleted');
+  assert.ok(await h.requestButton(-1, 'Undo'));
+  await h.page.waitForTimeout(800);
+  await h.save();
+  const cells = h.readNb().cells.filter(c => /^[abc]_val = /.test(srcOf(c)));
+  assert.deepEqual(cells.map(c => srcOf(c)[0]), ['a', 'b', 'c'], 'original order');
+  assert.deepEqual(cells.map(c => c.id), [ids.a, ids.b, ids.c], 'same cell ids');
+  await h.closeToasts();
+});
+
+test('Alt+Enter in another cell never approves a pending change', async () => {
+  await h.send('delete the x cell');
+  await h.page.waitForSelector('.mate-bar-review', { timeout: 30000 });
+  // edit-mode focus in a different cell, as when running your own code
+  const other = h.page.locator('.jp-CodeCell', { hasText: 'a_val = 1' }).locator('.cm-content');
+  await other.click();
+  await h.page.keyboard.press('Alt+Enter');
+  await h.page.waitForTimeout(600);
+  assert.equal(await h.page.locator('.mate-bar-review').count(), 1, 'still waiting');
+  await h.page.locator('.mate-bar-review button', { hasText: 'Keep' }).click();
+  await h.idle();
+  await h.closeToasts();
 });
 
 test('no page errors', () => {
   assert.deepEqual(h.errors, []);
+});
+
+test('shortcuts: ask line, Drawer and Chat, without taking over the JupyterLab launcher', async () => {
+  const { page } = h;
+  const shown = id => page.evaluate(i => !!document.querySelector(`#${i}:not(.lm-mod-hidden)`), id);
+  await h.save(); // focus the notebook, in command mode
+  await page.keyboard.press('Control+Shift+Enter');
+  await page.waitForTimeout(300);
+  assert.ok(await page.evaluate(() => !!document.activeElement?.closest('.mate-ask-end')), 'ask line focused');
+  // from inside the ask line, which suppresses JupyterLab's shortcuts
+  const drawer = await shown('cellmate-research-drawer');
+  await page.keyboard.press('Control+Shift+Y');
+  await page.waitForTimeout(400);
+  assert.equal(await shown('cellmate-research-drawer'), !drawer, 'Drawer toggled');
+  const chat = await page.locator('.mate-chat-panel:visible, .mate-chat:visible').count();
+  await page.locator('.mate-ask-end .mate-ask-input:visible').first().click();
+  await page.keyboard.press('Control+Shift+O');
+  await page.waitForTimeout(600);
+  assert.notEqual(await page.locator('.mate-chat-panel:visible, .mate-chat:visible').count(), chat, 'Chat toggled');
+  await h.save();
+  await page.keyboard.press('Control+Shift+L');
+  await page.waitForSelector('.jp-Launcher', { state: 'visible', timeout: 5000 });
 });

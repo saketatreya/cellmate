@@ -96,7 +96,7 @@ export class Pinboard {
     this.agent.setNbMeta({ pins: [...cur, pin] });
     this.agent.decor.updateOutputActions(cell);
     this.agent.onChanged();
-    Notification.info('Pinned to Research Drawer (Ctrl/Cmd+Shift+L).', { autoClose: 2500 });
+    Notification.info('Pinned to Research Drawer (Ctrl/Cmd+Shift+Y).', { autoClose: 2500 });
   }
 
   unpin(pinId: string): void {

@@ -33,6 +33,8 @@ cm eda.ipynb          # same as `cm eda`
 cm ~/research/x/eda   # absolute paths work too, as long as they're inside the project
 ```
 
+The project is the git repository you're in, or the current folder outside one. `cm` won't open a notebook when that is your home folder or `/` (cellmate watches the whole project folder, so it must be a real project); a dotfiles repository at your home folder doesn't count as the project for the folders below it. The folder must be writable. Two `cm` runs in one project at the same moment take turns, so they share one server.
+
 - **The project** is the git root of the current folder (`git rev-parse --show-toplevel`), or the current folder itself outside git. A notebook outside the project is refused with `cm: … is outside this project (…); run cm from its folder`.
 - **New notebooks** have a single empty code cell and a stock `python3` kernelspec, so they open anywhere.
 - **Dated notebooks** (no `NAME`) are tracked so that untouched ones can be cleaned up later (see [Dated-notebook cleanup](#dated-notebook-cleanup)). **Named notebooks** are never tracked or deleted.
@@ -69,6 +71,7 @@ The middle part describes the kernel environment. Examples: `sales-study/.venv (
 | `--usage` | Print Antigravity's quota. |
 | `--logs` | Print the last 60 lines of this project's server log. |
 | `--stop [all]` | Stop this project's server, or every cellmate server. |
+| `--version` | Print cellmate's version. |
 | `-h`, `--help` | Help. |
 
 ---
@@ -83,7 +86,9 @@ Every `cm` run that opens a notebook writes the project's kernelspec, then reuse
 4. **An active Conda environment**: `$CONDA_PREFIX/bin/python`. A named env (`$CONDA_DEFAULT_ENV` other than `base`) always counts. `base` counts only if it is the active env.
 5. **A new project `.venv`**, created on first run. It is skipped with `--no-venv` or `--python`, when uv isn't on `PATH`, and when the project root is your home directory or `/`.
    - If `pyproject.toml` has a `[project]` table, `cm` runs `uv sync` in the project root. It prints `cm: initializing .venv from pyproject.toml (once)...` and shows uv's own progress. There's no timeout, because a repository that pins PyTorch can take minutes. If `uv sync` fails, `cm` prints `uv sync failed; creating a plain .venv instead` and continues with the next step.
-   - Otherwise (or after a failed sync), `cm` runs `uv venv --allow-existing --python <cellmate's python> .venv`. It then installs `ipykernel numpy pandas matplotlib`, first with `--offline` (straight from uv's cache), and online if that fails.
+   - Otherwise (or after a failed sync), `cm` runs `uv venv --allow-existing --python <cellmate's python> .venv`. It then installs `ipykernel numpy pandas matplotlib`, first with `--offline` (straight from uv's cache), and online if that fails. If both fail (offline with a cold cache), or you press Ctrl-C, the half-made `.venv` is removed, so the next `cm` tries again, and this run uses cellmate's own environment.
+   - A `requirements.txt` isn't installed automatically; `cm` prints the `uv pip install -r requirements.txt` command to run.
+   - `uv sync` writes a `uv.lock` next to `pyproject.toml` if there wasn't one; commit it or add it to `.gitignore`.
    - uv hard-links or reflinks packages from its cache when the cache is on the same filesystem, so a new venv costs little disk. Across filesystems it copies them (roughly 150 MB for the seed packages).
    - uv writes `.venv/.gitignore`, so the venv never shows up in `git status`.
 6. **cellmate's own environment**, if none of the above applies. It has `numpy`, `pandas`, `matplotlib` and `ipykernel`. The startup line says `no venv in <project>: shared env …`.
@@ -120,7 +125,7 @@ Each project runs one background JupyterLab server.
   | `LabApp.check_for_updates_class` | `NeverCheckForUpdate` | No update pop-ups |
 
 - **Environment of the server:** `CELLMATE_ROOT` is set to the project root, and the project's kernel directory is prepended to `JUPYTER_PATH`.
-- **Log:** `$XDG_STATE_HOME/cellmate/logs/<slug>.log`. Each start appends a `--- <time> cm start <root>` line. Once the log passes 5 MB it is moved to `<slug>.log.1` at the next start.
+- **Log:** `$XDG_STATE_HOME/cellmate/logs/<slug>.log`, readable only by you (the folder is `0700`, the files `0600`, since Jupyter logs its URL with the token). Each start appends a `--- <time> cm start <root>` line. Once the log passes 5 MB it is moved to `<slug>.log.1` at the next start.
 - **Slug:** `<folder-name>-<first 6 hex of sha1(root path)>`, for example `sales-study-3fa2c1`.
 
 ---

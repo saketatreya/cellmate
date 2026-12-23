@@ -65,10 +65,44 @@ def _project_root(start: Path) -> Path:
         out = subprocess.run(["git", "-C", str(start), "rev-parse", "--show-toplevel"],
                              capture_output=True, text=True, timeout=5)
         if out.returncode == 0 and out.stdout.strip():
-            return Path(out.stdout.strip())
+            top = Path(out.stdout.strip())
+            # a dotfiles repo at $HOME (or /) doesn't make every folder below it one project
+            if not _too_broad(top):
+                return top
     except (OSError, subprocess.TimeoutExpired):
         pass
     return start
+
+
+def _too_broad(root: Path) -> bool:
+    """Your home folder or / : far too big to be a project (cellmate scans the project)."""
+    try:
+        r = root.resolve()
+        return r == Path(r.anchor) or r == Path.home().resolve()
+    except OSError:
+        return False
+
+
+class _ProjectLock:
+    """One `cm` at a time per project, so two at once can't start two servers."""
+
+    def __init__(self, root: Path):
+        self.path = STATE / "locks" / f"{_slug(root)}.lock"
+        self.f = None
+
+    def __enter__(self):
+        try:
+            import fcntl
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.f = open(self.path, "w")
+            fcntl.flock(self.f, fcntl.LOCK_EX)
+        except (ImportError, OSError):
+            self.f = None
+        return self
+
+    def __exit__(self, *exc):
+        if self.f is not None:
+            self.f.close()  # releases the lock
 
 
 def _find_python(root: Path, explicit: str | None):
@@ -140,8 +174,15 @@ def _make_overlay(py: Path, d: Path) -> Path:
             shutil.rmtree(d)
     if not opy.exists():
         print("cm: building a kernel overlay for this environment (once)...", flush=True)
-        subprocess.run([uv, "venv", "-q", "--python", str(py), str(d)], check=True)
-        subprocess.run([uv, "pip", "install", "-q", "--python", str(opy), "ipykernel"], check=True)
+        try:
+            subprocess.run([uv, "venv", "-q", "--python", str(py), str(d)], check=True)
+            subprocess.run([uv, "pip", "install", "-q", "--python", str(opy), "ipykernel"], check=True)
+        except (subprocess.CalledProcessError, KeyboardInterrupt) as e:
+            shutil.rmtree(d, ignore_errors=True)
+            if isinstance(e, KeyboardInterrupt):
+                raise
+            sys.exit(f"cm: couldn't install ipykernel for {py} (offline?). "
+                     f"Install it into that environment yourself, or run cm again once online.")
     sp = subprocess.run([str(opy), "-c", "import site; print(site.getsitepackages()[0])"],
                         capture_output=True, text=True, check=True).stdout.strip()
     lines = [f"import site; site.addsitedir({p!r})" for p in info["sp"]]
@@ -176,6 +217,17 @@ def _auto_create_project_venv(root: Path) -> tuple[Path, str] | None:
         return None
     vdir = root / ".venv"
     vpy = vdir / "bin" / "python"
+    existed = vdir.exists()
+    try:
+        return _seed_project_venv(root, uv, vdir, vpy)
+    except KeyboardInterrupt:
+        if not existed:
+            shutil.rmtree(vdir, ignore_errors=True)
+        raise
+
+
+def _seed_project_venv(root: Path, uv: str, vdir: Path, vpy: Path) -> tuple[Path, str] | None:
+    existed = vdir.exists()
     if _has_pyproject_deps(root):
         # No timeout and uv's own progress output: a repo pinning torch can take minutes
         print("cm: initializing .venv from pyproject.toml (once)...", flush=True)
@@ -194,8 +246,18 @@ def _auto_create_project_venv(root: Path) -> tuple[Path, str] | None:
     seeded = subprocess.run([uv, "pip", "install", "-q", "--offline", "--python", str(vpy), *pkgs],
                             capture_output=True, text=True)
     if seeded.returncode != 0:
-        subprocess.run([uv, "pip", "install", "-q", "--python", str(vpy), *pkgs],
-                       capture_output=True, text=True)
+        seeded = subprocess.run([uv, "pip", "install", "-q", "--python", str(vpy), *pkgs],
+                                capture_output=True, text=True)
+    if seeded.returncode != 0:
+        # a .venv without ipykernel would be found (and fail) on every later run
+        if not existed:
+            shutil.rmtree(vdir, ignore_errors=True)
+        print(f"cm: couldn't install {', '.join(pkgs)} into .venv (offline?), so it was removed. "
+              "Using cellmate's own Python for now; run cm again once online.", flush=True)
+        return None
+    if (root / "requirements.txt").is_file():
+        print("cm: this project has a requirements.txt; to install it into the new .venv run\n"
+              f"    uv pip install --python {vdir}/bin/python -r requirements.txt", flush=True)
     return vpy, ".venv/"
 
 
@@ -316,10 +378,15 @@ def _start_server(root: Path, port: int | None = None) -> dict:
         sys.exit(f"cm: port {port} is already in use")
     reg = _registry(root)
     log = STATE / "logs" / f"{_slug(root)}.log"
-    log.parent.mkdir(parents=True, exist_ok=True)
+    # private: Jupyter logs its URL with the access token
+    log.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(log.parent, 0o700)
     reg.parent.mkdir(parents=True, exist_ok=True)
     if log.exists() and log.stat().st_size > 5_000_000:
         log.replace(log.with_suffix(".log.1"))
+    for old in (log.with_suffix(".log.1"),):
+        if old.exists():
+            os.chmod(old, 0o600)
     env = dict(os.environ)
     pdir = DATA / "projects" / _slug(root)
     env["JUPYTER_PATH"] = os.pathsep.join(p for p in (str(pdir), env.get("JUPYTER_PATH", "")) if p)
@@ -344,7 +411,9 @@ def _start_server(root: Path, port: int | None = None) -> dict:
                "--MappingKernelManager.cull_interval=600",
                "--MappingKernelManager.cull_connected=False",
                "--LabApp.check_for_updates_class=jupyterlab.NeverCheckForUpdate"]
-        with open(log, "a") as lf:
+        fd = os.open(log, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "a") as lf:
             lf.write(f"\n--- {dt.datetime.now().isoformat(timespec='seconds')} cm start {root}\n")
             lf.flush()
             proc = subprocess.Popen(cmd, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=lf,
@@ -879,7 +948,11 @@ def main(argv=None):
     ap.add_argument("--logs", action="store_true", help="print recent server log output for this project")
     ap.add_argument("--stop", nargs="?", const="here", metavar="all",
                     help="stop this project's server (or `all`)")
+    from . import __version__
+    ap.add_argument("--version", action="version", version=f"cm (cellmate) {__version__}")
     a = ap.parse_args(argv)
+    if os.name == "nt":
+        sys.exit("cm: Windows isn't supported yet. It works in WSL (Windows Subsystem for Linux).")
 
     _migrate_name()
     _migrate_v2()
@@ -904,6 +977,17 @@ def main(argv=None):
     if a.stop:
         return _stop(None if a.stop == "all" else root)
 
+    if _too_broad(root):
+        sys.exit(f"cm: {root} is too broad to be a project (cellmate watches the whole project folder). "
+                 "Make a folder for the project, or cd into one, and run cm there.")
+    if not os.access(cwd, os.W_OK) or not os.access(root, os.W_OK):
+        sys.exit(f"cm: can't write to {cwd if not os.access(cwd, os.W_OK) else root}: "
+                 "cellmate keeps the notebook and its project memory there.")
+    with _ProjectLock(root):
+        _open_notebook(a, root, cwd)
+
+
+def _open_notebook(a, root: Path, cwd: Path):
     if a.fork:
         nb = _fork_cli(root, cwd, a.fork, a.name, a.up_to)
         cleanup_untouched(keep=nb)
@@ -938,6 +1022,9 @@ def main(argv=None):
     shown = os.path.relpath(nb, cwd)
     extra = f"\n{_ssh_tunnel_hint(info['port'])}" if ssh else ""
     print(f"→ {shown} · {env_desc}{how}\n  {url}{extra}")
+    if not shutil.which("claude") and not shutil.which("agy"):
+        print("cm: no agent CLI found. Install Claude Code (`claude`) or Antigravity (`agy`) and sign "
+              "in, then reload the page: see the README's Install section.", file=sys.stderr)
 
 
 if __name__ == "__main__":

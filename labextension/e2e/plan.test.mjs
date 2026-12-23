@@ -56,7 +56,7 @@ test('Go runs the plan, and the verdict is recorded on the request', async () =>
 test('the Drawer lists the outcome next to the turn', async () => {
   await h.drawerTab('Notebook');
   assert.match(await h.page.locator('.mate-outline-turn').last().textContent(), /Prediction held/);
-  await h.page.keyboard.press('Control+Shift+L');
+  await h.page.keyboard.press('Control+Shift+Y');
 });
 
 test('resolving without a plan is refused', async () => {

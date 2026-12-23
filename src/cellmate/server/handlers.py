@@ -18,6 +18,12 @@ log = logging.getLogger("cellmate")
 class WindowSocket(WebSocketMixin, websocket.WebSocketHandler, JupyterHandler):
     auth_resource = "kernels"
 
+    @property
+    def max_message_size(self):
+        # whole notebooks (checkpoints, export, fork) and PDF uploads travel over this socket;
+        # tornado's default of 10 MiB drops the connection on figure-heavy notebooks
+        return 512 * 1024 * 1024
+
     def initialize(self, hub):
         self.hub = hub
 

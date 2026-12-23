@@ -528,7 +528,7 @@ export class Decorations {
       pinBtn.type = 'button';
       pinBtn.title = isPinned
         ? 'Unpin from the Research Drawer'
-        : 'Pin this plot or output into the Research Drawer (Ctrl/Cmd+Shift+L) to compare while scrolling';
+        : 'Pin this plot or output into the Research Drawer (Ctrl/Cmd+Shift+Y) to compare while scrolling';
       pinBtn.addEventListener('click', () => this.agent.pinboard.togglePin(cell));
       bar.append(pinBtn);
       if (hasImg) {

@@ -468,6 +468,9 @@ class NotebookSession:
             "mtime": mtime,
         })
         verb = "Updated" if existed else "Created"
+        if not all(p.isidentifier() for p in mod_name.split(".")):
+            return _text(f"{verb} {norm_rel}. Its name isn't a valid Python module name, so it can't be "
+                         "imported: run it as a script, or ask before renaming it.")
         return _text(f"{verb} {norm_rel} (importable as `{mod_name}`, hot-reloaded in kernel).")
 
     def tool_result(self, msg: dict):
@@ -561,7 +564,9 @@ class ChatSession:
         history: list[dict] | None = None,
         updated_at: float | None = None,
     ):
-        self.hub, self.cid, self.window = hub, cid, window
+        self.hub, self.cid = hub, cid
+        # every window showing this chat gets its messages (most recent last)
+        self.windows: list = [window] if window is not None else []
         self.title = title
         self.token = secrets.token_hex(16)
         hub.by_token[self.token] = self
@@ -581,20 +586,42 @@ class ChatSession:
             "updated_at": self.updated_at,
         }
 
-    def send(self, msg: dict):
-        if self.window is not None:
-            self.window.send({**msg, "chat": self.cid})
+    @property
+    def window(self):
+        return self.windows[-1] if self.windows else None
 
-    def attach(self, window):
-        self.window = window
+    def send(self, msg: dict):
+        for w in list(self.windows):
+            w.send({**msg, "chat": self.cid})
+
+    def join(self, window):
+        """Make sure `window` gets this chat's messages."""
+        if window in self.windows:
+            self.windows.remove(window)
+        self.windows.append(window)
         if self._reaper is not None:
             self._reaper.cancel()
             self._reaper = None
-        self.send({"type": "chat_history", "title": self.title, "messages": self.history[-60:]})
 
-    def detach(self):
-        self.window = None
-        if self.turn:
+    def history_msg(self) -> dict:
+        m = {"type": "chat_history", "chat": self.cid, "title": self.title, "messages": self.history[-60:]}
+        if self.turn and "reply" in self.turn:
+            # an answer still streaming: a window that (re)opens this tab picks it up mid-way
+            m["live"] = {"turn": self.turn["id"], "agent": self.turn["agent"],
+                         "text": "".join(self.turn["reply"]), "thought": "".join(self.turn["thought"]),
+                         "activities": list(self.turn["activities"])}
+        return m
+
+    def attach(self, window):
+        self.join(window)
+        window.send(self.history_msg())
+
+    def detach(self, window=None):
+        if window is None:
+            self.windows.clear()
+        elif window in self.windows:
+            self.windows.remove(window)
+        if self.turn and not self.windows:
             asyncio.ensure_future(self.stop(self.turn["id"]))
 
     async def close(self):
@@ -635,30 +662,37 @@ class ChatSession:
         nbid = msg.get("nb")
         nb_sess = self.hub.sessions.get(nbid) if nbid else None
         self.turn = {"id": tid, "agent": name, "stopping": False, "nb": nbid}
-        t0 = time.monotonic()
-        raw_text = msg.get("text", "")
-        images = []
-        for img in (msg.get("images") or [])[:6]:
-            if isinstance(img, dict) and isinstance(img.get("data"), str) and img["data"]:
-                mime = img.get("media_type") or out.image_mime(img["data"])
-                if mime in _ALLOWED_IMAGE_MIMES:
-                    data = img["data"].split(",", 1)[-1] if img["data"].startswith("data:") else img["data"]
-                    images.append({"media_type": mime, "data": data.strip(), "name": img.get("name") or "image"})
-        is_first_msg = not self.history
-        self.history.append({
-            "role": "user",
-            "turn": tid,
-            "text": raw_text,
-            "images": [{"media_type": x["media_type"], "data": x["data"], "name": x["name"]} for x in images],
-        })
-        self.updated_at = time.time()
-        if is_first_msg and re.match(r"^Chat \d+$", self.title) and raw_text.strip():
-            self.title = proj_state.auto_chat_title(raw_text, self.title)
-        self.hub.persist_chats()
-        self.hub.broadcast(self.hub.chats_meta())
+        try:
+            t0 = time.monotonic()
+            raw_text = msg.get("text", "")
+            images = []
+            for img in (msg.get("images") or [])[:6]:
+                if isinstance(img, dict) and isinstance(img.get("data"), str) and img["data"]:
+                    mime = img.get("media_type") or out.image_mime(img["data"])
+                    if mime in _ALLOWED_IMAGE_MIMES:
+                        data = img["data"].split(",", 1)[-1] if img["data"].startswith("data:") else img["data"]
+                        images.append({"media_type": mime, "data": data.strip(), "name": img.get("name") or "image"})
+            is_first_msg = not self.history
+            self.history.append({
+                "role": "user",
+                "turn": tid,
+                "text": raw_text,
+                "images": [{"media_type": x["media_type"], "data": x["data"], "name": x["name"]} for x in images],
+            })
+            self.updated_at = time.time()
+            if is_first_msg and re.match(r"^Chat \d+$", self.title) and raw_text.strip():
+                self.title = proj_state.auto_chat_title(raw_text, self.title)
+            self.hub.persist_chats()
+            self.hub.broadcast(self.hub.chats_meta())
+        except Exception as e:  # noqa: BLE001 - never leave the chat stuck busy
+            log.exception("starting a chat turn")
+            self.turn = None
+            return self.send({"type": "chat_done", "turn": tid, "status": "error",
+                              "error": str(e) or type(e).__name__})
         reply_buf: list[str] = []
         thought_buf: list[str] = []
         activities: list[str] = []
+        self.turn.update(reply=reply_buf, thought=thought_buf, activities=activities)
         res = {"status": "error", "error": "unknown"}
 
         def on_ev(ev: dict):
@@ -700,7 +734,7 @@ class ChatSession:
                 kept_lines: list[str] = []
                 for item in self.history[:-1][-20:]:
                     who = "Researcher" if item.get("role") == "user" else f"Assistant ({item.get('model') or item.get('agent') or 'agent'})"
-                    body = out.clean_text(str(item.get("text") or "").strip(), 2500)
+                    body = out.neutralize(out.clean_text(str(item.get("text") or "").strip(), 2500))
                     if body:
                         kept_lines.append(f"[{who}]\n{body}")
                 if kept_lines:
@@ -722,8 +756,8 @@ class ChatSession:
                 rel_notes, notes_text = out.read_notes(self.hub.root)
                 if notes_text.strip():
                     extra_blocks.append(
-                        f"<project_research_notes path={rel_notes!r}>\n"
-                        f"{out.clean_text(notes_text.strip(), 4000)}\n</project_research_notes>"
+                        f'<project_research_notes path="{out.attr(rel_notes)}">\n'
+                        f"{out.neutralize(out.clean_text(notes_text.strip(), 4000))}\n</project_research_notes>"
                     )
                 if prior_block:
                     extra_blocks.append(prior_block)
@@ -1077,8 +1111,12 @@ class Hub:
     def list_project_notebooks(self, limit: int = 25) -> list[dict]:
         open_paths = {s.path for s in self.sessions.values() if s.window is not None and s.path}
         nbs = []
+        seen = 0
         for dirpath, dirnames, filenames in os.walk(self.root):
-            dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+            dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".")]
+            seen += len(filenames) + len(dirnames)
+            if seen > 50_000:  # a huge tree (cm run in $HOME, a data folder): stop looking
+                break
             for fn in filenames:
                 if not fn.endswith(".ipynb"):
                     continue
@@ -1119,7 +1157,17 @@ class Hub:
         rel, text = out.read_notes(self.root)
         return {"path": rel, "text": text}
 
-    def save_notes(self, text: str) -> dict:
+    def save_notes(self, text: str, base: str | None = None) -> dict:
+        """Save the drawer's lab notes. `base` is the text that edit started from: lines
+        added to the file since (a finding the agent logged, an edit in another window or
+        editor) are kept instead of being overwritten by the older copy."""
+        if isinstance(base, str):
+            _, current = out.read_notes(self.root)
+            if current != base:
+                gone = set(base.splitlines()) | set(text.splitlines())
+                extra = [ln for ln in current.splitlines() if ln.strip() and ln not in gone]
+                if extra:
+                    text = text.rstrip("\n") + "\n" + "\n".join(extra) + "\n"
         full = Path(out.notes_path(self.root))
         rel = os.path.relpath(full, self.root).replace(os.sep, "/")
         full.parent.mkdir(parents=True, exist_ok=True)
@@ -1213,12 +1261,17 @@ class Hub:
             return
 
     async def _module_watch_loop(self):
+        interval = 2.5
         try:
             while True:
-                await asyncio.sleep(2.5)
+                await asyncio.sleep(interval)
                 if not self.windows:
                     continue
-                current = proj_modules.index_project_modules(self.root)
+                # off the event loop: in a big tree the walk takes seconds, and a slow
+                # scan backs the watcher off instead of stalling turns and the kernel
+                t0 = time.monotonic()
+                current = await asyncio.to_thread(proj_modules.index_project_modules, self.root)
+                interval = min(60.0, max(2.5, 10 * (time.monotonic() - t0)))
                 cur_map = {m["path"]: m for m in current}
                 changed: list[dict] = []
                 for path, entry in cur_map.items():
@@ -1257,7 +1310,7 @@ class Hub:
             disk = (folder / Path(s.path).name).resolve()
             nb_data = json.loads(disk.read_text(encoding="utf-8"))
         if fmt == "py":
-            dest = folder / f"{stem}.py"
+            dest = nb_export.script_dest(folder / f"{stem}.ipynb")
             res = nb_export.export_python(nb_data, dest, source_name=Path(s.path or "notebook.ipynb").name)
         else:
             dest = folder / f"{stem}-report.md"
@@ -1319,8 +1372,8 @@ class Hub:
             if s.window is w:
                 s.detach()
         for cs in list(self.chats.values()):
-            if cs.window is w:
-                cs.detach()
+            if w in cs.windows:
+                cs.detach(w)
         for fut in list(self._open_waits.values()):
             if not fut.done() and getattr(fut, "window", None) is w:
                 fut.set_result(False)
@@ -1364,7 +1417,14 @@ class Hub:
         elif t == "detach" and s is not None:
             await s.close()
         elif t == "path" and s is not None:
-            s.path = msg.get("path", s.path)
+            old, new = s.path, msg.get("path", s.path)
+            if old and new and old != new and str(new).endswith(".ipynb"):
+                # renamed (the old file is gone) or saved as a new name (it isn't)
+                renamed = not (Path(self.root) / old).exists()
+                proj_state.move_checkpoints(self.root, old, new, keep_old=not renamed)
+                if renamed and memory.rename_notebook(self.root, old, new):
+                    self.broadcast(self.memory_payload())
+            s.path = new
             if s.path:
                 s.send({"type": "checkpoints", "checkpoints": proj_state.list_checkpoints(self.root, s.path)})
         elif t == "prompt" and s is not None:
@@ -1462,6 +1522,7 @@ class Hub:
         elif t == "module_revert":
             reverted_paths: list[str] = []
             reverted_mods: list[str] = []
+            kept: list[str] = []
             for ed in reversed(msg.get("edits") or []):
                 if not isinstance(ed, dict) or not ed.get("path"):
                     continue
@@ -1470,6 +1531,16 @@ class Hub:
                 except ValueError:
                     continue
                 mod_name = proj_modules.rel_to_import_module(self.root, norm_rel)
+                if isinstance(ed.get("after"), str) and full_p.is_file():
+                    try:
+                        current = full_p.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        current = None
+                    if current is not None and current != ed["after"]:
+                        # changed since the agent wrote it (by you, or a later turn): keep it
+                        if norm_rel not in kept:
+                            kept.append(norm_rel)
+                        continue
                 if ed.get("existed"):
                     full_p.parent.mkdir(parents=True, exist_ok=True)
                     full_p.write_text(str(ed.get("before") or ""), encoding="utf-8")
@@ -1493,14 +1564,15 @@ class Hub:
                 "default_pkg": proj_modules.detect_default_package_dir(self.root),
             })
             if s is not None:
-                s.send({"type": "modules_reverted", "paths": reverted_paths, "modules": reverted_mods})
+                s.send({"type": "modules_reverted", "paths": reverted_paths, "modules": reverted_mods,
+                        "kept": kept})
         elif t == "notebooks":
             w.send({"type": "notebooks", "notebooks": self.list_project_notebooks()})
         elif t == "notes_get":
             w.send({"type": "notes", **self.get_notes()})
         elif t == "notes_save":
             if isinstance(msg.get("text"), str):
-                self.save_notes(msg["text"])
+                self.save_notes(msg["text"], msg.get("base"))
         elif t == "audit" and s is not None:
             rep = doctor.audit_cells(
                 msg.get("cells") or [],
@@ -1623,10 +1695,10 @@ class Hub:
                 w.send(self.chats_meta())
                 cs.attach(w)
             elif t == "chat_prompt":
-                cs.window = w
+                cs.join(w)
                 await cs.run_turn(msg)
             elif t == "chat_warm":
-                cs.window = w
+                cs.join(w)
                 await cs.warm(msg.get("agent") or "claude")
             elif t == "chat_stop":
                 await cs.stop(msg.get("turn"))
@@ -1674,7 +1746,6 @@ class Hub:
             self._hw_task.cancel()
         if self._mod_task is not None:
             self._mod_task.cancel()
-        for s in list(self.sessions.values()):
-            await s.close()
-        for cs in list(self.chats.values()):
-            await cs.close()
+        closing = [s.close() for s in list(self.sessions.values())]
+        closing += [cs.close() for cs in list(self.chats.values())]
+        await asyncio.gather(*closing, return_exceptions=True)

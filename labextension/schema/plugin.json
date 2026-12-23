@@ -19,21 +19,21 @@
     {
       "command": "cellmate:focus",
       "keys": [
-        "Accel Shift K"
+        "Accel Shift Enter"
       ],
       "selector": ".jp-NotebookPanel"
     },
     {
       "command": "cellmate:drawer",
       "keys": [
-        "Accel Shift L"
+        "Accel Shift Y"
       ],
       "selector": "body"
     },
     {
       "command": "cellmate:chat",
       "keys": [
-        "Accel Shift I"
+        "Accel Shift O"
       ],
       "selector": "body"
     }

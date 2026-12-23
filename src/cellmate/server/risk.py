@@ -63,6 +63,12 @@ _DELETE_METHODS = {"unlink", "rmdir"}  # pathlib
 _SHELL_MAGICS = {"system", "sx", "sc", "bash", "sh", "script", "perl", "ruby", "rm", "mv",
                  "rmdir", "cp"}
 _INSTALL_MAGICS = {"pip", "conda", "mamba", "uv"}
+# magics that run the Python given to them: name -> options that take a value
+_PYTHON_MAGICS = {"time": set(), "timeit": {"-n", "-r", "-p", "-v"},
+                  "prun": {"-l", "-s", "-D", "-T"}, "capture": set()}
+_PATH_CLASSES = {"Path", "pathlib.Path", "PosixPath", "pathlib.PosixPath"}
+_PATH_METHODS = {"joinpath", "with_name", "with_stem", "with_suffix", "resolve", "absolute",
+                 "expanduser"}  # pathlib methods returning another path
 # write calls: name -> index of the path argument
 _WRITERS = {"to_csv": 0, "to_parquet": 0, "to_excel": 0, "to_json": 0, "to_pickle": 0,
             "to_feather": 0, "to_hdf": 0, "to_stata": 0, "to_netcdf": 0, "to_zarr": 0,
@@ -134,12 +140,27 @@ def _git_readonly(sub: str, args: list[str]) -> bool:
     return False
 
 
+def _unquoted(cmd: str) -> str:
+    """cmd with comments, escapes and quoted text blanked, so a quoted '>' isn't
+    taken for a redirect. Double quotes holding a command substitution are kept."""
+    def blank(m):
+        s = m.group(0)
+        if s.startswith("#"):
+            return ""
+        return s if s.startswith('"') and ("$(" in s or "`" in s) else "_"
+    return re.sub(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?<![^\s;|&])#[^\n]*""", blank, cmd)
+
+
 def shell_risks(cmd: str) -> list:
     """Classify a shell command line. [] if every command in it only reads."""
     risks = []
-    if re.search(r"(?<![0-9&>])>>?\s*[^&\s>]", cmd) and not re.search(r">>?\s*/dev/null\b", cmd):
+    # drop redirects that write no file (2>&1, >/dev/null), then spell &> >& >| as >
+    plain = re.sub(r"""\d*>&\s*[\d-](?![^\s;|&)`])|(?:&|\d+)?>>?[|&]?\s*(["']?)/dev/null\1(?![^\s;|&)`"'])""",
+                   " ", cmd)
+    plain = re.sub(r"&>|>&|>\|", ">", plain)
+    if re.search(r">\s*[^&\s>]", _unquoted(plain)):
         risks.append({"kind": "overwrite", "detail": f"shell redirect: {_shorten(cmd)}"})
-    for part in re.split(r"\|\||&&|[;|&\n]|\$\(|`", cmd):
+    for part in re.split(r"\|\||&&|[;|&\n]|\$\(|`", plain):
         try:
             words = shlex.split(part, comments=True)
         except ValueError:
@@ -150,13 +171,18 @@ def shell_risks(cmd: str) -> list:
         prog = os.path.basename(words[0])
         sub = words[1] if len(words) > 1 else ""
         rest = words[2:]
+        # the installer's verb, past any flags; also `python -m pip install`
+        tool, args = prog, words[1:]
+        if re.fullmatch(r"python[\d.]*|\{sys\.executable\}", prog) and "-m" in args:
+            tool, args = (args[args.index("-m") + 1:] or [""])[0], args[args.index("-m") + 2:]
+        args = [a for a in args if not a.startswith("-")]
+        if tool == "uv" and args[:1] == ["pip"]:
+            args = args[1:]
         if prog in _DELETE_CMDS:
             risks.append({"kind": "delete", "detail": _shorten(part)})
         elif prog in _MOVE_CMDS:
             risks.append({"kind": "delete", "detail": f"moves/overwrites files: {_shorten(part)}"})
-        elif prog in _INSTALLERS and (sub in _INSTALL_VERBS or (prog == "uv" and sub == "pip"
-                                                                and len(words) > 2
-                                                                and words[2] in _INSTALL_VERBS)):
+        elif tool in _INSTALLERS and args and args[0] in _INSTALL_VERBS:
             risks.append({"kind": "install", "detail": _shorten(part)})
         elif prog == "find" and any(w in ("-delete", "-exec", "-execdir") for w in words):
             risks.append({"kind": "delete", "detail": _shorten(part)})
@@ -196,6 +222,7 @@ class _Visitor(ast.NodeVisitor):
         self.aliases: dict = {"np": "numpy", "plt": "matplotlib.pyplot"}
         self.consts: dict[str, str] = {}
         self.mem_buffers: set[str] = set()
+        self.paths: set[str] = set()  # variables holding a pathlib path
         self.risks: list = []
         self.new_files: list = []
 
@@ -217,6 +244,24 @@ class _Visitor(ast.NodeVisitor):
             if left is not None and right is not None:
                 return os.path.join(left, right)
         return None
+
+    def _is_path(self, node) -> bool:
+        if isinstance(node, ast.Name):
+            return node.id in self.paths
+        if isinstance(node, ast.Attribute):
+            return node.attr == "parent" and self._is_path(node.value)
+        if isinstance(node, ast.Call):
+            fn = _dotted(node.func, self.aliases) or ""
+            if fn in _PATH_CLASSES or fn.rsplit(".", 1)[0] in _PATH_CLASSES:  # Path(), Path.home()
+                return True
+            return (isinstance(node.func, ast.Attribute) and node.func.attr in _PATH_METHODS
+                    and self._is_path(node.func.value))
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            # `D / 'x.csv'` is a path even when D comes from an earlier cell
+            return any(self._is_path(n) or isinstance(n, ast.JoinedStr)
+                       or (isinstance(n, ast.Constant) and isinstance(n.value, str))
+                       for n in (node.left, node.right))
+        return False
 
     def _is_mem_buffer(self, node) -> bool:
         if isinstance(node, ast.Name) and node.id in self.mem_buffers:
@@ -250,6 +295,10 @@ class _Visitor(ast.NodeVisitor):
         if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
             var = node.targets[0].id
             s = self._str(node.value)
+            if self._is_path(node.value):
+                self.paths.add(var)
+            else:
+                self.paths.discard(var)
             if s is not None:
                 self.consts[var] = s
                 self.mem_buffers.discard(var)
@@ -313,9 +362,7 @@ class _Visitor(ast.NodeVisitor):
         elif attr in _DELETE_METHODS and not name.startswith(("numpy", "pandas")):
             self.risks.append({"kind": "delete", "detail": f"{_shorten(ast.unparse(node.func), 60)}()"})
         elif name in ("open", "io.open", "builtins.open") or (attr == "open" and (
-                name.endswith("Path.open") or (isinstance(node.func, ast.Attribute)
-                                               and isinstance(node.func.value, ast.Call)
-                                               and _dotted(node.func.value.func, self.aliases) in ("Path", "pathlib.Path")))):
+                name.endswith("Path.open") or self._is_path(node.func.value))):
             is_path_open = attr == "open" and name not in ("io.open", "builtins.open")
             target = node.func.value if is_path_open else (
                 args[0] if args else next((k.value for k in node.keywords if k.arg == "file"), None))
@@ -350,6 +397,29 @@ class _Visitor(ast.NodeVisitor):
                 self._write(kw, attr)
         self.generic_visit(node)
 
+    def _magic_code(self, magic: str, line: str) -> str:
+        """The code on a %time/%timeit/%prun line, after the magic's options."""
+        line = line.strip()
+        while m := re.match(r"(--?[A-Za-z][\w-]*)(?:\s+|$)", line):
+            opt, line = m.group(1), line[m.end():]
+            flag = opt[:2]
+            if flag in _PYTHON_MAGICS[magic]:
+                value = opt[2:]
+                if not value:
+                    value, _, line = line.partition(" ")
+                    line = line.lstrip()
+                if flag in ("-D", "-T"):  # %prun saves its report to this file
+                    self._write(ast.Constant(value), f"%prun {flag}")
+        return line
+
+    def _python(self, code: str):
+        """Analyse code a magic runs, in the same namespace as the rest of the cell."""
+        try:
+            tree = ast.parse(_to_python(code.strip("\n")))
+        except SyntaxError:
+            return
+        self.visit(tree)
+
     def _ipython(self, meth: str, args):
         lit = [self._str(a) for a in args]
         if meth in ("system", "getoutput"):
@@ -358,9 +428,11 @@ class _Visitor(ast.NodeVisitor):
                               [{"kind": "shell", "detail": "shell command"}])
         elif meth == "run_line_magic" and lit and lit[0]:
             magic, line = lit[0], lit[1] if len(lit) > 1 and lit[1] is not None else ""
-            if magic in _INSTALL_MAGICS:
-                words = line.split()
-                if words and words[0] in _INSTALL_VERBS | {"pip"}:
+            if magic in _PYTHON_MAGICS:
+                self._python(self._magic_code(magic, line))
+            elif magic in _INSTALL_MAGICS:
+                args = [w for w in line.split() if not w.startswith("-")]
+                if any(w in _INSTALL_VERBS for w in args):
                     self.risks.append({"kind": "install", "detail": f"%{magic} {_shorten(line)}"})
             elif magic in _SHELL_MAGICS:
                 found = shell_risks(f"{magic} {line}" if magic in ("rm", "mv", "rmdir", "cp") else line)
@@ -369,7 +441,12 @@ class _Visitor(ast.NodeVisitor):
                 self.risks.append({"kind": "shell", "detail": f"%run {_shorten(line)}"})
         elif meth == "run_cell_magic" and lit and lit[0]:
             magic, line, body = lit[0], lit[1] or "", lit[2] if len(lit) > 2 and lit[2] else ""
-            if magic in _SHELL_MAGICS:
+            if magic in _PYTHON_MAGICS:
+                # %%timeit/%%prun also run the code on the magic line; %%capture's is a name
+                if magic != "capture":
+                    self._python(self._magic_code(magic, line))
+                self._python(body)
+            elif magic in _SHELL_MAGICS:
                 self.risks.extend(shell_risks(body) or [])
             elif magic in ("writefile", "file"):
                 path = line.split()[-1] if line.split() else ""
@@ -381,6 +458,7 @@ class _Visitor(ast.NodeVisitor):
                 sub = _Visitor(self.cwd, self.created, allow_append=self.allow_append)
                 sub.aliases = dict(self.aliases)
                 sub.consts = dict(self.consts)
+                sub.paths = set(self.paths)
                 try:
                     sub.visit(ast.parse(body))
                 except SyntaxError:
@@ -389,15 +467,19 @@ class _Visitor(ast.NodeVisitor):
                 self.new_files.extend(sub.new_files)
 
 
+def _to_python(code: str) -> str:
+    """Turn IPython syntax (%magic, !cmd) into the Python calls it stands for."""
+    try:
+        from IPython.core.inputtransformer2 import TransformerManager
+        return TransformerManager().transform_cell(code)
+    except Exception:
+        return code
+
+
 def check(code: str, cwd: str, created: set | None = None, *, allow_append: bool = True):
     created = created or set()
     try:
-        from IPython.core.inputtransformer2 import TransformerManager
-        py = TransformerManager().transform_cell(code)
-    except Exception:
-        py = code
-    try:
-        tree = ast.parse(py)
+        tree = ast.parse(_to_python(code))
     except SyntaxError:
         return [], []
     v = _Visitor(cwd, created, allow_append=allow_append)

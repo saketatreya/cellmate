@@ -11,6 +11,7 @@ finding was logged. The browser compares fingerprints when the notebook is open 
 """
 from __future__ import annotations
 
+import codecs
 import datetime as dt
 import json
 import os
@@ -29,33 +30,73 @@ _SKIP_DIRS = {".git", ".venv", "venv", "env", "node_modules", "__pycache__", ".i
 
 # ---- storage ---------------------------------------------------------------------
 
+def _as_latin1(e: UnicodeDecodeError):
+    return e.object[e.start:e.end].decode("latin-1"), e.end
+
+
+# These files are edited and merged by hand. Bytes that aren't UTF-8 are read as latin-1
+# rather than replaced, so that writing the text back doesn't lose characters.
+codecs.register_error("cellmate_latin1", _as_latin1)
+
+
+def read_text(path) -> str:
+    with open(path, encoding="utf-8", errors="cellmate_latin1") as f:
+        return f.read()
+
+
+def _record(line: str) -> dict | None:
+    try:
+        rec = json.loads(line)
+    except ValueError:
+        return None
+    return rec if isinstance(rec, dict) else None
+
+
 def _read(root: str, rel: str) -> list[dict]:
     try:
-        with open(os.path.join(root, rel), encoding="utf-8") as f:
-            out = []
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(rec, dict):
-                    out.append(rec)
-            return out
+        text = read_text(os.path.join(root, rel))
     except OSError:
         return []
+    return [r for r in map(_record, text.split("\n")) if r is not None]
 
 
-def _write(root: str, rel: str, records: list[dict]):
+def _strings(rec: dict, **defaults: str) -> dict:
+    return {k: rec[k] if isinstance(rec.get(k), str) else v for k, v in defaults.items()}
+
+
+def _rewrite(root: str, rel: str, change) -> bool:
+    """Apply `change(record)` (-> the same record, a new one, or None to delete) to a JSONL
+    file. Lines it leaves alone, including ones that don't parse, are kept as they are."""
     path = os.path.join(root, rel)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        for r in records:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
-    os.replace(tmp, path)
+    try:
+        lines = read_text(path).split("\n")
+    except OSError:
+        return False
+    out, changed = [], False
+    for line in lines:
+        rec = _record(line)
+        new = None if rec is None else change(rec)
+        if rec is not None and new != rec:
+            changed = True
+            if new is None:
+                continue
+            line = json.dumps(new, ensure_ascii=False)
+        out.append(line)
+    if changed:
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("\n".join(out))
+        os.replace(tmp, path)
+    return changed
+
+
+def rename_notebook(root: str, old: str, new: str) -> bool:
+    """A notebook was renamed or moved: its runs and findings follow it."""
+    def follow(rec):
+        return {**rec, "notebook": new} if rec.get("notebook") == old else rec
+    changed_runs = _rewrite(root, RUNS, follow)
+    changed_findings = _rewrite(root, FINDINGS, follow)
+    return changed_runs or changed_findings
 
 
 def _append(root: str, rel: str, record: dict):
@@ -110,7 +151,9 @@ def _flat(d, prefix="") -> dict:
 # ---- runs ------------------------------------------------------------------------
 
 def runs(root: str) -> list[dict]:
-    return _read(root, RUNS)
+    return [{**r, **_strings(r, id="", at="", name="?", notes="", notebook=""),
+             **{k: r[k] if isinstance(r.get(k), dict) else {} for k in ("metrics", "config")}}
+            for r in _read(root, RUNS)]
 
 
 def add_run(root: str, *, name: str, metrics: dict, config: dict | None = None, notes: str = "",
@@ -134,12 +177,7 @@ def add_run(root: str, *, name: str, metrics: dict, config: dict | None = None, 
 
 
 def delete_run(root: str, run_id: str) -> bool:
-    rs = runs(root)
-    keep = [r for r in rs if r.get("id") != run_id]
-    if len(keep) == len(rs):
-        return False
-    _write(root, RUNS, keep)
-    return True
+    return _rewrite(root, RUNS, lambda r: None if r.get("id") == run_id else r)
 
 
 def _numeric_metrics(rs: list[dict]) -> list[str]:
@@ -152,11 +190,18 @@ def _numeric_metrics(rs: list[dict]) -> list[str]:
     return sorted(count, key=lambda k: -count[k])
 
 
-_LOWER_IS_BETTER = re.compile(r"(loss|err|error|rmse|mse|mae|perplexity|ppl|wer|cer|fid|time|latency)", re.I)
+_LOWER_TOKENS = {"loss", "losses", "err", "errs", "error", "errors", "rmse", "mse", "mae",
+                 "perplexity", "ppl", "wer", "cer", "fid", "time", "times", "runtime", "walltime",
+                 "latency"}
+# also as the end of a run-together word (`logloss`, `valerror`); the short ones would
+# match `cancer`, `answer` and the like
+_LOWER_SUFFIXES = ("loss", "error", "rmse", "mse", "mae", "perplexity", "latency")
+_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")
 
 
 def lower_is_better(metric: str) -> bool:
-    return bool(_LOWER_IS_BETTER.search(metric))
+    words = (w.lower() for w in _WORD.findall(metric))
+    return any(w in _LOWER_TOKENS or w.endswith(_LOWER_SUFFIXES) for w in words)
 
 
 def best_runs(rs: list[dict], metric: str, n: int = 3) -> list[dict]:
@@ -167,7 +212,17 @@ def best_runs(rs: list[dict], metric: str, n: int = 3) -> list[dict]:
 # ---- findings --------------------------------------------------------------------
 
 def findings(root: str) -> list[dict]:
-    return _read(root, FINDINGS)
+    """Findings that have a note; other fields that are missing or mistyped get defaults."""
+    out = []
+    for f in _read(root, FINDINGS):
+        if not isinstance(f.get("note"), str) or not f["note"].strip():
+            continue
+        ev = f.get("evidence")
+        rec = {**f, **_strings(f, id="", at="", kind="result", notebook="", status="current")}
+        rec["kind"] = rec["kind"] if rec["kind"] in KINDS else "result"
+        rec["evidence"] = [e for e in ev if isinstance(e, dict)] if isinstance(ev, list) else []
+        out.append(rec)
+    return out
 
 
 def add_finding(root: str, *, note: str, kind: str = "result", notebook: str = "",
@@ -192,31 +247,21 @@ def add_finding(root: str, *, note: str, kind: str = "result", notebook: str = "
 
 def set_finding_status(root: str, updates: dict) -> bool:
     """updates: {finding id: current|changed|gone}. Returns whether anything changed."""
-    fs = findings(root)
-    changed = False
-    for f in fs:
-        st = updates.get(f.get("id"))
-        if st in ("current", "changed", "gone") and f.get("status") != st:
-            f["status"] = st
-            changed = True
-    if changed:
-        _write(root, FINDINGS, fs)
-    return changed
+    def change(f: dict) -> dict:
+        st = updates.get(f.get("id")) if isinstance(f.get("id"), str) else None
+        return {**f, "status": st} if st in ("current", "changed", "gone") else f
+
+    return _rewrite(root, FINDINGS, change)
 
 
 def delete_finding(root: str, finding_id: str) -> bool:
-    fs = findings(root)
-    keep = [f for f in fs if f.get("id") != finding_id]
-    if len(keep) == len(fs):
-        return False
-    _write(root, FINDINGS, keep)
-    return True
+    return _rewrite(root, FINDINGS, lambda f: None if f.get("id") == finding_id else f)
 
 
 def finding_bullet(f: dict) -> str:
     """The lab-notes line for a finding."""
     tag = {"ruled_out": "Ruled out: ", "open_question": "Open question: "}.get(f.get("kind"), "")
-    note = f["note"]
+    note = f.get("note", "")
     ev = f.get("evidence") or []
     where = ""
     if f.get("notebook"):
@@ -322,7 +367,7 @@ def search(root: str, query: str, limit: int = 20) -> list[dict]:
         consider("run", f"run {r.get('id')} ({r.get('notebook') or '?'})", blob, 2)
     for rel in ("RESEARCH.md", ".cellmate/notes.md"):
         try:
-            text = Path(root, rel).read_text(encoding="utf-8")
+            text = read_text(Path(root, rel))
         except OSError:
             continue
         for i, para in enumerate(re.split(r"\n\s*\n", text)):

@@ -34,7 +34,7 @@ cd ~/research/churn && cm eda
    `@` autocompletes project files, so the agent opens the right file straight away instead of searching for it.
 2. Read the note cell under the output. The agent is told to point out what looks suspect, such as duplicated IDs, constant columns, impossible values, or leakage-prone fields.
 3. Follow up in small steps ("Plot the distribution of `tenure` by `churned`", "Is `last_login` ever after `churn_date`?"). Each step becomes its own turn, so each one can be undone on its own.
-4. Hover over a variable name in any code cell for about half a second to see a summary: dtypes, null counts and a three-row preview for DataFrames; min/mean/std and a histogram for arrays. The Drawer's **Inspect** tab (`Ctrl/Cmd+Shift+L`) lists all live variables.
+4. Hover over a variable name in any code cell for about half a second to see a summary: dtypes, null counts and a three-row preview for DataFrames; min/mean/std and a histogram for arrays. The Drawer's **Inspect** tab (`Ctrl/Cmd+Shift+Y`) lists all live variables.
 5. When something is settled, save it for later notebooks:
    ```text
    Save to the lab notes: 3% of rows have tenure < 0 — data entry bug, filter them.
@@ -276,7 +276,7 @@ Tips:
 
 ## Think something through without touching the notebook
 
-Open **Research Chat** (`Ctrl/Cmd+Shift+I`, or `/chat <question>`). It's a side conversation that never adds or changes cells. Use it to derive something in LaTeX, plan an experiment, or ask about your data.
+Open **Research Chat** (`Ctrl/Cmd+Shift+O`, or `/chat <question>`). It's a side conversation that never adds or changes cells. Use it to derive something in LaTeX, plan an experiment, or ask about your data.
 
 - With **+ notebook** on, the chat sees the active notebook's context and can look at your live variables with read-only `peek()` and `read_notebook()`.
 - Every code block in a reply has **Copy**, **Insert cell** and **Run in notebook**. Every reply has **Insert as note**.

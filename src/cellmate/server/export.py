@@ -216,13 +216,30 @@ def export_python(nb_data: dict, dest_py: Path, *, source_name: str = "") -> dic
     return {"path": str(dest_py), "code_cells": code_cells}
 
 
+def script_dest(nb_path: Path) -> Path:
+    """Where a notebook's script export goes: `<stem>.py`, unless that is a file of the
+    researcher's own (not an earlier export), which is never overwritten."""
+    dest = nb_path.with_suffix(".py")
+    n = 1
+    while dest.exists():
+        try:
+            with open(dest, encoding="utf-8", errors="replace") as f:
+                if f.readline().startswith('"""Generated from '):
+                    return dest
+        except OSError:
+            pass
+        dest = nb_path.with_name(f"{nb_path.stem}-script{'' if n == 1 else f'-{n}'}.py")
+        n += 1
+    return dest
+
+
 def export_notebook_file(nb_path: Path, fmt: str, out_path: Path | None = None) -> dict:
     data = json.loads(nb_path.read_text(encoding="utf-8"))
     if fmt in ("md", "markdown"):
         dest = out_path or nb_path.with_name(f"{nb_path.stem}-report.md")
         return export_markdown(data, dest, title=nb_path.stem)
     if fmt in ("py", "python"):
-        dest = out_path or nb_path.with_suffix(".py")
+        dest = out_path or script_dest(nb_path)
         return export_python(data, dest, source_name=nb_path.name)
     raise ValueError(f"unsupported export format {fmt!r} (expected 'md' or 'py')")
 

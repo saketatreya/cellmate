@@ -10,6 +10,14 @@ def handle(t):
     elif "edit my cell" in r:
         res = t.tool("edit_cell", cell_id=t.find("y = x + 1"), code="y = x + 2\ny")
         t.text(f"EDIT RESULT: {res[:120]}")
+    elif "make abc" in r:
+        for v, n in (("a", 1), ("b", 2), ("c", 3)):
+            t.tool("run_cell", code=f"{v}_val = {n}")
+        t.text("Made a, b, c.")
+    elif "delete b and c" in r:
+        t.tool("delete_cell", cell_id=t.find("b_val = 2"))
+        t.tool("delete_cell", cell_id=t.find("c_val = 3"))
+        t.text("Deleted b and c.")
     elif "delete the x cell" in r:
         res = t.tool("delete_cell", cell_id=t.find("x = 41"))
         t.text(f"DELETE RESULT: {res[:80]}")

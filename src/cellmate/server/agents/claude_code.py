@@ -102,17 +102,31 @@ class ClaudeCode:
                                   "request": {"subtype": "set_model", "model": model or "default"}})
                 self.model = model
             self._stopping, self._in_turn = False, True
+            proc = self.proc
             try:
                 await self._send({"type": "user", "message": {"role": "user", "content": content}})
-                res = await self._read_turn(emit)
-            except (BrokenPipeError, ConnectionResetError):
+                res = await self._read_turn(proc, emit)
+            except (BrokenPipeError, ConnectionResetError, AttributeError):
+                # AttributeError: the process was closed under us (reset, rewind)
                 res = {"status": "error", "error": "claude exited", "died": True, "started": False}
             finally:
                 self._in_turn = False
+            started = res.pop("started", True)
+            if proc is not self.proc and self.proc is not None:
+                # a reset replaced the process mid-turn: this turn is over, don't retry it
+                return {"status": "stopped", "error": None, "model": self.current_model}
+            gone = (res.get("status") == "error" and not started
+                    and "no conversation found" in (res.get("error") or "").lower())
+            if gone:
+                # the real CLI reports a missing conversation as an error result, then exits
+                await self.close(keep_config=True)
+                res["died"] = True
             if res.pop("died", False):
                 err = "".join(self._stderr[-8:]).strip()
                 self.proc = None
-                if not res.pop("started") and self.session_id and attempt == 0:
+                if self._stopping and not gone:
+                    return {"status": "stopped", "error": None, "model": self.current_model}
+                if not started and self.session_id and attempt == 0:
                     # e.g. "No conversation found": the saved conversation is gone (another
                     # machine, or cleaned up). Start a new one rather than failing.
                     self.session_id = None
@@ -120,18 +134,16 @@ class ClaudeCode:
                     emit({"type": "notice", "text": "Couldn't resume the earlier Claude "
                                                     "conversation; started a new one."})
                     continue
-                if self._stopping:
-                    return {"status": "stopped", "error": None, "model": self.current_model}
                 return {"status": "error", "error": err or "claude exited unexpectedly",
                         "model": self.current_model}
             return res
         return {"status": "error", "error": "claude couldn't start", "model": None}
 
-    async def _read_turn(self, emit) -> dict:
+    async def _read_turn(self, proc, emit) -> dict:
         started = False
         streamed_thought = False
         while True:
-            line = await self.proc.stdout.readline()
+            line = await proc.stdout.readline()
             if not line:
                 return {"status": "error", "died": True, "started": started}
             try:
@@ -187,7 +199,7 @@ class ClaudeCode:
                 err = None
                 if status == "error":
                     err = m.get("result") or "; ".join(m.get("errors") or []) or m.get("subtype")
-                return {"status": status, "error": err, "model": self.current_model}
+                return {"status": status, "error": err, "model": self.current_model, "started": started}
 
     def _describe(self, name: str, inp: dict) -> str:
         def rel(p):

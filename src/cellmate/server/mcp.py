@@ -19,6 +19,9 @@ class MCPHandler(web.RequestHandler):
         pass
 
     def prepare(self):
+        # keep the token out of the server log (Jupyter logs the URI of every 4xx, and
+        # agents probe with GET, which gets a 405)
+        self.request.uri = self.request.path = self.request.path.rsplit("/", 1)[0] + "/<token>"
         if self.request.remote_ip not in ("127.0.0.1", "::1"):
             raise web.HTTPError(403)
 
